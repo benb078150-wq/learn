@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""单词 FSRS 系统：海纳词表 + ECDICT 释义 + py-fsrs 排复习。
+
+用法（用 learn-system/.venv/bin/python 运行）:
+  vocab.py build <wordlist.txt>   建库（去重、配释义）
+  vocab.py stats                  总量/新词/到期统计
+  vocab.py today [new_count]      今日队列：到期复习 + 新词（只给词，不给义）
+  vocab.py reveal <word>          查某词释义（回忆后揭晓用）
+  vocab.py grade <word> <1-4>     评分：1忘了 2模糊 3想起 4秒答，FSRS 排下次
+  vocab.py grade-rev <word> <1-4> 反向卡（中→英）评分，命令是连字符 grade-rev
+  vocab.py enrich                 从 stdin 读 JSON 给词配例句与记忆钩子（会挂，单独跑、带超时）
+  vocab.py export-week [path]     导出本周数据
+  vocab.py migrate                迁移旧库结构
+注：grade / grade-rev 每次评分同时往 review_log 表落一行流水（2026-11-28 加，
+    列按 fsrs-optimizer 规格），攒够量后做个人参数拟合。
+"""
+import csv
+import json
+import sqlite3
+import sys
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Shanghai")
+
+
+def today_local() -> date:
+    """与 learn.py 同一口径：所有「今天/到期日」按 Asia/Shanghai 算，不用本机 UTC。"""
+    return datetime.now(TZ).date()
+
+BASE = Path(__file__).resolve().parent.parent
+DB = BASE / "data" / "vocab.db"
+ECDICT = BASE / "data" / "dict" / "ecdict.csv"
+sys.path.insert(0, str(BASE / ".venv" / "lib"))
+from fsrs import Card, Rating, Scheduler  # noqa: E402
+
+SCHED = Scheduler(desired_retention=0.9, learning_steps=(), relearning_steps=())
+
+
+def clean_meaning(raw: str) -> str:
+    if not raw:
+        return ""
+    parts = [p.strip() for p in raw.replace("\\n", "\n").split("\n") if p.strip()]
+    text = "；".join(parts[:2])
+    return text[:80]
+
+
+def load_ecdict():
+    d = {}
+    with open(ECDICT, encoding="utf-8", newline="") as f:
+        for row in csv.DictReader(f):
+            w = (row.get("word") or "").strip().lower()
+            if w and w not in d:
+                try:
+                    frq = int(row.get("frq") or 0)
+                except Exception:
+                    frq = 0
+                d[w] = (row.get("phonetic") or "", clean_meaning(row.get("translation") or ""), frq)
+    return d
+
+
+def tier_of(frq) -> int:
+    """旧兜底公式：按 ECDICT 词频分档（≤1000 / 1001–2000 / 2001–4500 / 其余或无词频）。
+    仅 tiers.csv 里没有的词才用；现行层号含义以 tiers.csv 为准（2026-11-20 真题重排，1–7 层）。"""
+    if frq and frq <= 1000:
+        return 1
+    if frq and frq <= 2000:
+        return 2
+    if frq and frq <= 4500:
+        return 3
+    return 4
+
+
+def load_tier_map():
+    """现行分层表（data/tiers.csv）：2026-11-20 按 2021–2026 六年真题年份覆盖重排
+    （1=出现≥3年，2=2年，3=1年，4–7=未在真题原卷出现、按原 ECDICT 词频 A1/A2/B/C 顺序兜底）。
+    分层结果是数据，以这张表为准；表里没有的词才走 tier_of 公式。"""
+    p = BASE / "data" / "tiers.csv"
+    m = {}
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            if "," in line:
+                w, t = line.rsplit(",", 1)
+                try:
+                    m[w.strip()] = int(t)
+                except Exception:
+                    pass
+    return m
+
+
+def fallback_lookup(word, d):
+    if word in d:
+        return d[word]
+    for suf in ("ing", "ed", "es", "s", "d"):
+        if word.endswith(suf) and word[: -len(suf)] in d:
+            return d[word[: -len(suf)]]
+    if word.endswith("ies") and word[:-3] + "y" in d:
+        return d[word[:-3] + "y"]
+    return None
+
+
+def cmd_build(path):
+    lines = [l.strip().lower() for l in open(path, encoding="utf-8") if l.strip()]
+    words = list(dict.fromkeys(lines))
+    d = load_ecdict()
+    con = sqlite3.connect(DB)
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS words (word TEXT PRIMARY KEY, phonetic TEXT, "
+        "meaning TEXT, fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, "
+        "tier INTEGER DEFAULT 4)"
+    )
+    tier_map = load_tier_map()
+    missing = []
+    for w in words:
+        hit = fallback_lookup(w, d)
+        if hit:
+            phon, mean, frq = hit
+        else:
+            phon, mean, frq = "", "", 0
+            missing.append(w)
+        con.execute(
+            "INSERT OR IGNORE INTO words (word, phonetic, meaning, fsrs_card, introduced, due, tier) "
+            "VALUES (?,?,?,?,0,NULL,?)",
+            (w, phon, mean, Card().to_json(), tier_map.get(w, tier_of(frq))),
+        )
+    con.commit()
+    total = con.execute("SELECT COUNT(*) FROM words").fetchone()[0]
+    print(f"总行数 {len(lines)}，去重后 {len(words)}，入库 {total}")
+    print(f"配上释义 {len(words) - len(missing)}，缺失 {len(missing)}: {missing}")
+
+
+def cmd_migrate():
+    con = sqlite3.connect(DB)
+    cols = [r[1] for r in con.execute("PRAGMA table_info(words)")]
+    for col, ddl in [
+        ("example", "ALTER TABLE words ADD COLUMN example TEXT"),
+        ("hook", "ALTER TABLE words ADD COLUMN hook TEXT"),
+        ("rev_card", "ALTER TABLE words ADD COLUMN rev_card TEXT"),
+        ("rev_introduced", "ALTER TABLE words ADD COLUMN rev_introduced INTEGER DEFAULT 0"),
+        ("rev_due", "ALTER TABLE words ADD COLUMN rev_due TEXT"),
+    ]:
+        if col not in cols:
+            con.execute(ddl)
+    if "tier" not in cols:
+        # tier 以前是外部一次性脚本加进活库的，建库/迁移代码里没有——补上，
+        # 并按 ECDICT 词频回填，保证 build+migrate 重建路径完整可用。
+        con.execute("ALTER TABLE words ADD COLUMN tier INTEGER DEFAULT 4")
+        d = load_ecdict()
+        tier_map = load_tier_map()
+        for (w,) in con.execute("SELECT word FROM words").fetchall():
+            hit = fallback_lookup(w, d)
+            frq = hit[2] if hit else 0
+            con.execute("UPDATE words SET tier=? WHERE word=?",
+                        (tier_map.get(w, tier_of(frq)), w))
+    con.execute("UPDATE words SET rev_card=? WHERE rev_card IS NULL", (Card().to_json(),))
+    con.commit()
+    print("迁移完成")
+
+
+def cmd_enrich():
+    data = json.load(sys.stdin)
+    con = sqlite3.connect(DB)
+    cur = con.execute("UPDATE words SET example=?, hook=? WHERE word=?",
+                      (data.get("example", ""), data.get("hook", ""), data["word"].lower()))
+    con.commit()
+    if cur.rowcount == 0:
+        print(f"[失败] 词库里没有 {data['word']}，例句和钩子没存上")
+        return
+    print(f"已给 {data['word']} 配上例句和钩子")
+
+
+def _parse_rating(rating):
+    """评分统一校验（2026-11-28）：必须是 1–4 的整数，否则返回 None。"""
+    try:
+        r = int(rating)
+    except (TypeError, ValueError):
+        return None
+    return r if r in (1, 2, 3, 4) else None
+
+
+def cmd_stats():
+    con = sqlite3.connect(DB)
+    total = con.execute("SELECT COUNT(*) FROM words").fetchone()[0]
+    intro = con.execute("SELECT COUNT(*) FROM words WHERE introduced=1").fetchone()[0]
+    today = today_local().isoformat()
+    due = con.execute(
+        "SELECT COUNT(*) FROM words WHERE introduced=1 AND due<=?", (today,)
+    ).fetchone()[0]
+    print(f"总词数 {total}，已开始学 {intro}，未学 {total - intro}，今日到期 {due}")
+    for t, name in ((1, "真题层1（≥3年）"), (2, "真题层2（2年）"), (3, "真题层3（1年）"),
+                    (4, "未现层·原A1"), (5, "未现层·原A2"), (6, "未现层·原B"), (7, "未现层·原C")):
+        tt = con.execute("SELECT COUNT(*) FROM words WHERE tier=?", (t,)).fetchone()[0]
+        ti = con.execute(
+            "SELECT COUNT(*) FROM words WHERE tier=? AND introduced=1", (t,)).fetchone()[0]
+        print(f"{name}：共 {tt}，已学 {ti}，未学 {tt - ti}")
+
+
+def cmd_today(new_count=14):
+    import random
+    con = sqlite3.connect(DB)
+    today = today_local().isoformat()
+    due = [r[0] for r in con.execute(
+        "SELECT word FROM words WHERE introduced=1 AND due<=? ORDER BY due", (today,))]
+    rev_due = [r[0] for r in con.execute(
+        "SELECT word FROM words WHERE rev_introduced=1 AND rev_due<=?", (today,))]
+    # 新词刹车（两条腿协议第四节，第五轮审计修订）：负载按正向到期+反向到期合计，
+    # 旧版只数正向、低估真实负载约四成。刹车只防真爆仓（如病后积压）：
+    # 总负载 ≤140 正常给 14，141–180 降到 8，>180 停新词先清账。
+    # （稳态总负载约 85–140，阈值按马斯克框架的 FSRS 模拟标定。）
+    load_total = len(due) + len(rev_due)
+    valve = 14 if load_total <= 140 else (8 if load_total <= 180 else 0)
+    eff_new = min(new_count, valve)
+    pool = [r[0] for r in con.execute(
+        "SELECT word FROM words WHERE introduced=0 ORDER BY tier")]
+    random.shuffle(due)
+    window = pool[:60]
+    random.shuffle(window)
+    new = window[:eff_new]
+    # 反向卡限流：只给真题层1（真题出现 ≥3 年）词开，每天新开 ≤10 张（第五轮审计由 6 放宽）
+    rev_pool = [r[0] for r in con.execute(
+        "SELECT word FROM words WHERE introduced=1 AND rev_introduced=0 AND tier=1")]
+    random.shuffle(rev_due)
+    random.shuffle(rev_pool)
+    rev_new = rev_pool[:10]
+    print(json.dumps({"due_reviews": due, "new_words": new,
+                      "rev_due": rev_due, "rev_new": rev_new,
+                      "valve_cap": valve, "due_count": len(due),
+                      "load_count": load_total}, ensure_ascii=False))
+
+
+def cmd_reveal(word):
+    con = sqlite3.connect(DB)
+    row = con.execute("SELECT phonetic, meaning, example, hook FROM words WHERE word=?",
+                      (word.lower(),)).fetchone()
+    if row:
+        print(f"{word} /{row[0]}/ {row[1]}")
+        if row[2]:
+            print(f"例句: {row[2]}")
+        if row[3]:
+            print(f"钩子: {row[3]}")
+    else:
+        print("词库里没有这个词")
+
+
+def _ensure_revlog(con):
+    """评分流水表（2026-11-28 加）：每次评分落一行，列按 fsrs-optimizer 的
+    revlog 规格存，将来做个人参数拟合直接可用。review_state 存 py-fsrs 的
+    State 整数（1=Learning 2=Review 3=Relearning，评分前状态）。"""
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS review_log ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "card_id INTEGER, word TEXT, direction TEXT, "
+        "review_time INTEGER, review_rating INTEGER, "
+        "review_state INTEGER, review_duration INTEGER)")
+
+
+def _log_review(con, rlog, word, direction, prev_state):
+    _ensure_revlog(con)
+    con.execute(
+        "INSERT INTO review_log (card_id, word, direction, review_time,"
+        " review_rating, review_state, review_duration)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (rlog.card_id, word, direction,
+         int(rlog.review_datetime.timestamp() * 1000),
+         int(rlog.rating), int(prev_state),
+         getattr(rlog, "review_duration", None)))
+
+
+def cmd_grade_rev(word, rating):
+    rating = _parse_rating(rating)
+    if rating is None:
+        print("[失败] 评分必须是 1–4 的整数")
+        return
+    con = sqlite3.connect(DB)
+    row = con.execute("SELECT rev_card FROM words WHERE word=?",
+                      (word.lower(),)).fetchone()
+    if not row or not row[0]:
+        print("这个词还没有反向卡")
+        return
+    card = Card.from_json(row[0])
+    prev_state = card.state
+    card, rlog = SCHED.review_card(card, Rating(rating))
+    due = card.due.astimezone(TZ).date().isoformat()
+    con.execute("UPDATE words SET rev_card=?, rev_introduced=1, rev_due=? WHERE word=?",
+                (card.to_json(), due, word.lower()))
+    _log_review(con, rlog, word.lower(), "rev", prev_state)
+    con.commit()
+    print(f"{word}（反向）评分{rating}，下次复习 {due}")
+
+
+def cmd_grade(word, rating):
+    rating = _parse_rating(rating)
+    if rating is None:
+        print("[失败] 评分必须是 1–4 的整数")
+        return
+    con = sqlite3.connect(DB)
+    row = con.execute("SELECT fsrs_card FROM words WHERE word=?",
+                      (word.lower(),)).fetchone()
+    if not row:
+        print("词库里没有这个词")
+        return
+    if not row[0]:
+        print(f"[失败] {word} 还没有正向卡，先走 today 引入再评分")
+        return
+    card = Card.from_json(row[0])
+    prev_state = card.state
+    card, rlog = SCHED.review_card(card, Rating(rating))
+    due = card.due.astimezone(TZ).date().isoformat()
+    con.execute("UPDATE words SET fsrs_card=?, introduced=1, due=? WHERE word=?",
+                (card.to_json(), due, word.lower()))
+    _log_review(con, rlog, word.lower(), "fwd", prev_state)
+    con.commit()
+    print(f"{word} 评分{rating}，下次复习 {due}")
+
+
+def cmd_export_week(path=None):
+    """导出未来 7 天到期词（正向+反向）为一份纸面可用的离线清单：
+    Muse 不可用时照着它自学，不让单词账挂零（降级预案用）。"""
+    con = sqlite3.connect(DB)
+    t = today_local()
+    horizon = (t + timedelta(days=7)).isoformat()
+    fwd = con.execute(
+        "SELECT word, meaning, due FROM words WHERE introduced=1 AND due<=? ORDER BY due",
+        (horizon,)).fetchall()
+    rev = con.execute(
+        "SELECT word, meaning, rev_due FROM words WHERE rev_introduced=1 AND rev_due<=? ORDER BY rev_due",
+        (horizon,)).fetchall()
+    lines = [f"# 离线单词包（{t.isoformat()} 导出，覆盖未来 7 天到期词）", "",
+             f"正向到期 {len(fwd)} 个（先遮住释义自己想，想不出来再看）：", ""]
+    for w, m, d in fwd:
+        lines.append(f"- {w}（到期 {d}）：{m}")
+    lines += ["", f"反向到期 {len(rev)} 个（看中文说英文，再对答案）：", ""]
+    for w, m, d in rev:
+        lines.append(f"- {m} → {w}（到期 {d}）")
+    text = "\n".join(lines) + "\n"
+    if path:
+        Path(path).write_text(text, encoding="utf-8")
+        print(f"已导出 {len(fwd) + len(rev)} 个词到 {path}")
+    else:
+        print(text)
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1]
+    if cmd == "build":
+        cmd_build(sys.argv[2])
+    elif cmd == "stats":
+        cmd_stats()
+    elif cmd == "today":
+        cmd_today(int(sys.argv[2]) if len(sys.argv) > 2 else 14)
+    elif cmd == "reveal":
+        cmd_reveal(sys.argv[2])
+    elif cmd == "grade":
+        cmd_grade(sys.argv[2], sys.argv[3])
+    elif cmd == "grade-rev":
+        cmd_grade_rev(sys.argv[2], sys.argv[3])
+    elif cmd == "migrate":
+        cmd_migrate()
+    elif cmd == "enrich":
+        cmd_enrich()
+    elif cmd == "export-week":
+        cmd_export_week(sys.argv[2] if len(sys.argv) > 2 else None)

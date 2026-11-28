@@ -1,0 +1,11 @@
+# 个人数据只进私有仓库 learn-data，禁止误入本公开仓库
+*.db
+*.db.bak*
+data/backups/
+# 运行环境与缓存
+.venv/
+__pycache__/
+*.pyc
+# 生成物
+data/dashboard.json
+data/snapshots/
