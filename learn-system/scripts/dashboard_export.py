@@ -70,10 +70,14 @@ def parse_kps():
 
 def parse_brief(text):
     info = {"stuck_open": 0, "stuck_old": 0, "mistakes": []}
-    m = re.search(r"卡点池: 未销 (\d+)（其中躺超 10 天 (\d+)", text)
+    # brief 的卡点行文案会变（现行： 「卡点池: 未销 6（其中 open 躺超 10 天 0）」），
+    # 两个数字分开抓，文案微调不再整行失配、静默归零。
+    m = re.search(r"卡点池: 未销 (\d+)", text)
     if m:
         info["stuck_open"] = int(m.group(1))
-        info["stuck_old"] = int(m.group(2))
+    m = re.search(r"躺超 10 天 (\d+)", text)
+    if m:
+        info["stuck_old"] = int(m.group(1))
     in_mistakes = False
     for line in text.splitlines():
         if line.startswith("错题分类统计"):
@@ -104,6 +108,11 @@ def parse_vocab_stats(text):
 
 
 def main():
+    # 先用活账本重刷 status.md：KP 明细（状态 + 下次复习日）读的是这份快照，
+    # 它只在 learn.py snapshot 时才更新；不先重刷，导出会把旧状态当新数据推给空间
+    # （2026-11-28 实测：账本 11-28 已动，快照还停在 11-26，空间里 KP 日期全旧）。
+    # status.md 是派生文件、不是账本，重刷不写任何账本表。
+    run(["scripts/learn.py", "snap"])
     brief = run(["scripts/learn.py", "brief"])
     kps = parse_kps()
     binfo = parse_brief(brief)
