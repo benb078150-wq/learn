@@ -27,6 +27,16 @@ BASE = Path(__file__).resolve().parent.parent
 STATUSES = ["未学习", "已讲解", "理解待验证", "练习中", "已掌握", "需复习", "已归档"]
 ARCHIVED = "已归档"
 ACTIVE_STATUSES = [s for s in STATUSES if s != ARCHIVED]
+# kp/mastery 事件与 upsert 只许写六态，不含已归档：归档是 Ben 拍板才许动的动作，
+# 必须走 archive 子命令留痕（archive_log），事件路径直置已归档是旁路（2026-11-29 审计 K7）
+EVENT_STATUSES = ACTIVE_STATUSES
+
+
+def check_event_status(status):
+    if status == ARCHIVED:
+        fail("status 不许直接置「已归档」：归档请走 archive 子命令（要留 archive_log 痕迹）")
+    if status not in STATUSES:
+        fail(f"非法 status: {status}（必须取合法状态之一（六态；归档请走 archive 子命令））")
 CATEGORIES = ["概念错误", "条件遗漏", "推理错误", "计算错误", "识别错误", "记忆错误", "表达错误", "审题错误"]
 SEED_SUBJECTS = [("math", "高等数学"), ("english", "英语"), ("computer", "计算机"), ("chinese", "语文")]
 
@@ -247,9 +257,11 @@ def cmd_init():
     for sid, name in SEED_SUBJECTS:
         conn.execute("INSERT OR IGNORE INTO subjects(id, name) VALUES(?, ?)", (sid, name))
     conn.commit()
-    # 回填：给还没有排期行的存量 KP 补建排期（修复「有账无滚动」）
+    # 回填：给还没有排期行的存量 KP 补建排期（修复「有账无滚动」）；已归档 KP 不回填，
+    # 与 selfcheck 的排期口径保持一致（审计 K12：两边曾对已归档 KP 打架）
     missing = conn.execute(
-        "SELECT k.kp_id FROM knowledge_points k LEFT JOIN reviews r ON r.kp_id = k.kp_id WHERE r.kp_id IS NULL"
+        "SELECT k.kp_id FROM knowledge_points k LEFT JOIN reviews r ON r.kp_id = k.kp_id WHERE r.kp_id IS NULL AND k.status != ?",
+        (ARCHIVED,),
     ).fetchall()
     for r in missing:
         init_review(conn, r["kp_id"])
@@ -270,8 +282,8 @@ def upsert_kp(conn, title, subject=None, description=None, status=None, evidence
     row = conn.execute("SELECT * FROM knowledge_points WHERE title = ?", (title,)).fetchone()
     ts = now_str()
     subjects = get_subjects(conn)
-    if status is not None and status not in STATUSES:
-        fail(f"非法 status: {status}（必须取合法状态之一（六态或已归档；归档请走 archive 子命令））")
+    if status is not None:
+        check_event_status(status)
     if row:
         kp_id = row["kp_id"]
         if subject is not None:
@@ -295,6 +307,9 @@ def upsert_kp(conn, title, subject=None, description=None, status=None, evidence
     if subject not in subjects:
         fail(f"未注册的学科: {subject}（已注册: {', '.join(subjects)}）")
     kp_id = make_kp_id(title)
+    if conn.execute("SELECT 1 FROM knowledge_points WHERE kp_id = ?", (kp_id,)).fetchone():
+        # 标题 MD5 前 10 位撞上别的标题：加随机后缀，不许主键冲突裸崩（审计 K12）
+        kp_id = kp_id + "_" + uuid.uuid4().hex[:6]
     conn.execute(
         "INSERT INTO knowledge_points(kp_id, title, subject, description, status, evidence, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
         (kp_id, title, subject, description or "", status or "未学习", evidence or "", ts, ts),
@@ -341,8 +356,8 @@ def handle_event(conn, ev):
         if not title:
             fail("kp 事件缺 title")
         status = ev.get("status")
-        if status is not None and status not in STATUSES:
-            fail(f"非法 status: {status}（必须取合法状态之一（六态或已归档；归档请走 archive 子命令））")
+        if status is not None:
+            check_event_status(status)
         kp_id = upsert_kp(conn, title, subject=ev.get("subject"),
                           description=ev.get("description"), status=status, evidence=ev.get("evidence"))
         print(f"[ok] kp {kp_id} {title}")
@@ -350,8 +365,13 @@ def handle_event(conn, ev):
         subj = ev.get("subject", "")
         if subj and subj not in get_subjects(conn):
             fail(f"session 的 subject 未注册: {subj}（已注册: {', '.join(get_subjects(conn))}）")
-        sid = ev.get("id") or ("s_" + datetime.now().strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:4])
-        conn.execute("INSERT OR REPLACE INTO sessions(id, subject, summary, created_at) VALUES(?,?,?,?)",
+        sid = ev.get("id")
+        if sid and conn.execute("SELECT 1 FROM sessions WHERE id = ?", (sid,)).fetchone():
+            # 与 attempts/mistakes 同口径：同 id 重发只跳过，不许静默覆写原会话总结（审计 K7）
+            print(f"[跳过] 同 id 的 session 已存在: {sid}（不覆写原总结）")
+            return
+        sid = sid or ("s_" + datetime.now().strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:4])
+        conn.execute("INSERT INTO sessions(id, subject, summary, created_at) VALUES(?,?,?,?)",
                      (sid, subj, ev.get("summary", ""), ts))
         print(f"[ok] session {sid}")
     elif etype == "attempt":
@@ -365,12 +385,24 @@ def handle_event(conn, ev):
             init_review(conn, kp_id)
         if ev.get("result") not in ("right", "wrong"):
             fail("attempt 的 result 必须为 right / wrong")
+        try:
+            hl = int(ev.get("hint_level", 0))
+        except (TypeError, ValueError):
+            fail("attempt 的 hint_level 必须是整数")
         method_ok = ev.get("method_ok")
+        if method_ok is None:
+            mo = None
+        elif isinstance(method_ok, bool):
+            mo = 1 if method_ok else 0
+        elif isinstance(method_ok, int) and method_ok in (0, 1):
+            mo = method_ok
+        else:
+            # 字符串 "false" 是真值、旧写法会记成 1（选对了），方法选择记录直接失真（审计 K8）
+            fail("attempt 的 method_ok 只认 true/false 或 0/1")
         conn.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                      (eid or ("att_" + hashlib.md5((ts + str(ev.get('question',''))).encode()).hexdigest()[:10] + uuid.uuid4().hex[:6]),
                       kp_id, ev.get("question", ""), ev.get("answer", ""), ev.get("result"),
-                      int(ev.get("hint_level", 0)), ev.get("method", ""),
-                      (None if method_ok is None else (1 if method_ok else 0)), ts))
+                      hl, ev.get("method", ""), mo, ts))
         print("[ok] attempt 已记录")
     elif etype == "mistake":
         eid = ev.get("event_id")
@@ -392,14 +424,18 @@ def handle_event(conn, ev):
         if not kp_id:
             fail("review 事件缺 kp_id")
         kp = require_kp(conn, kp_id)
-        hl = int(ev.get("hint_level", 0))
+        try:
+            hl = int(ev.get("hint_level", 0))
+        except (TypeError, ValueError):
+            fail("review 的 hint_level 必须是整数")
         # 评分: 优先用 rating(1-4 或 again/hard/good/easy)；缺省时由 result+hint_level 映射（兼容旧契约）
         rating = ev.get("rating")
         if rating is not None:
             if isinstance(rating, str):
                 rating = RATING_WORDS.get(rating.strip().lower())
-            if rating not in (1, 2, 3, 4):
-                fail("review 的 rating 必须为 1-4 或 again/hard/good/easy")
+            if isinstance(rating, bool) or not isinstance(rating, int) or rating not in (1, 2, 3, 4):
+                # true 会被 ==1 混过、3.0 会被 ==3 混过，都不许（审计 K8）
+                fail("review 的 rating 必须为 1-4 的整数或 again/hard/good/easy")
         else:
             result0 = ev.get("result")
             if result0 not in ("pass", "fail"):
@@ -452,8 +488,7 @@ def handle_event(conn, ev):
             fail("mastery 事件缺 kp_id")
         require_kp(conn, kp_id)
         status = ev.get("status")
-        if status not in STATUSES:
-            fail(f"非法 status: {status}（必须取合法状态之一（六态或已归档；归档请走 archive 子命令））")
+        check_event_status(status)
         conn.execute("UPDATE knowledge_points SET status=?, evidence=?, updated_at=? WHERE kp_id=?",
                      (status, ev.get("evidence", ""), ts, kp_id))
         print(f"[ok] mastery {kp_id} -> {status}")
@@ -475,8 +510,14 @@ def handle_event(conn, ev):
             if dup:
                 print(f"[提示] 同名卡点已在池中（{dup['id']}，状态 {dup['status']}），未重复入池；更新请用 stuck-update")
                 return
-        sid = ev.get("id") or ("stk_" + hashlib.md5((ts + title).encode("utf-8")).hexdigest()[:10] + uuid.uuid4().hex[:6])
-        conn.execute("INSERT OR REPLACE INTO stuck_points(id, kp_id, subject, title, detail, status, created_at) VALUES(?,?,?,?,?,?,?)",
+        sid = ev.get("id")
+        if sid and conn.execute("SELECT 1 FROM stuck_points WHERE id = ?", (sid,)).fetchone():
+            # 带显式 id 重发不许 REPLACE：会把已关闭/待复验卡点的 closed_at、recheck_at
+            # 清空并打回 open，等于静默「复活」（审计 K6）；更新走 stuck-update
+            print(f"[提示] 卡点 {sid} 已存在，未重复入池；更新请用 stuck-update")
+            return
+        sid = sid or ("stk_" + hashlib.md5((ts + title).encode("utf-8")).hexdigest()[:10] + uuid.uuid4().hex[:6])
+        conn.execute("INSERT INTO stuck_points(id, kp_id, subject, title, detail, status, created_at) VALUES(?,?,?,?,?,?,?)",
                      (sid, kp_id, subj, title, ev.get("detail", ""), "open", ts))
         print(f"[ok] stuck {sid} {title}（已入池）")
     elif etype == "stuck-update":
@@ -489,8 +530,22 @@ def handle_event(conn, ev):
         status = ev.get("status")
         if status not in ("open", "rechecking", "closed", "downgraded"):
             fail("stuck-update 的 status 必须为 open/rechecking/closed/downgraded")
-        closed_at = ts if status == "closed" else row["closed_at"]
-        recheck_at = ev.get("recheck_at", row["recheck_at"])
+        # 流转时清掉对侧残留字段，不许出现「已关闭还挂着复验日」这类自相矛盾的行（审计 K6）
+        if status == "closed":
+            closed_at, recheck_at = ts, None
+        elif status == "open":
+            closed_at, recheck_at = None, ev.get("recheck_at")
+        elif status == "rechecking":
+            closed_at, recheck_at = None, ev.get("recheck_at", row["recheck_at"])
+        else:  # downgraded
+            closed_at, recheck_at = row["closed_at"], ev.get("recheck_at", row["recheck_at"])
+        if recheck_at is not None:
+            try:
+                _d = date.fromisoformat(str(recheck_at))
+                if _d.isoformat() != str(recheck_at):
+                    raise ValueError
+            except ValueError:
+                fail(f"recheck_at 必须是 YYYY-MM-DD 格式的日期: {recheck_at}")
         if status == "rechecking" and not recheck_at:
             fail("转 rechecking 必须带 recheck_at（学会后 2–3 天的复验日期）——没有日期的复验等于没有复验")
         conn.execute("UPDATE stuck_points SET status=?, closed_at=?, recheck_at=? WHERE id=?",
@@ -532,11 +587,17 @@ def parse_n(args, default=5):
     while i < len(args):
         a = args[i]
         if a == "--n" and i + 1 < len(args):
-            n = int(args[i + 1]); i += 2
+            try:
+                n = int(args[i + 1])
+            except ValueError:
+                fail(f"--n 必须是整数: {args[i + 1]}")
+            i += 2
         elif a.isdigit():
             n = int(a); i += 1
         else:
             i += 1
+    if n < 1:
+        fail(f"--n 必须为正整数: {n}")
     return n
 
 
@@ -601,7 +662,13 @@ def cmd_brief(args):
             cat = r["category"] if r["category"] in CATEGORIES else "未分类"
             print(f"  {cat}: {r['c']}")
     srows = conn.execute("SELECT id, title, status, created_at, recheck_at FROM stuck_points WHERE status IN ('open','rechecking')").fetchall()
-    old_stuck = sum(1 for r in srows if r["status"] == "open" and (today() - date.fromisoformat(r["created_at"][:10])).days >= 10)
+    def _age_days(created):
+        # created_at 任一行是 NULL/异格式时只跳过该行，不许整个 brief 崩（审计 K12）
+        try:
+            return (today() - date.fromisoformat(str(created)[:10])).days
+        except (TypeError, ValueError):
+            return None
+    old_stuck = sum(1 for r in srows if r["status"] == "open" and (_age_days(r["created_at"]) or 0) >= 10)
     print(f"卡点池: 未销 {len(srows)}（其中 open 躺超 10 天 {old_stuck}）")
     overdue = [r for r in srows if r["status"] == "rechecking" and (not r["recheck_at"] or r["recheck_at"] < today().isoformat())]
     if overdue:
@@ -687,7 +754,7 @@ def cmd_selfcheck():
     orphan = conn.execute("SELECT r.kp_id FROM reviews r LEFT JOIN knowledge_points k ON k.kp_id = r.kp_id WHERE k.kp_id IS NULL").fetchall()
     for r in orphan:
         problems.append(f"复习记录指向不存在的 kp_id: {r['kp_id']}")
-    norev = conn.execute("SELECT k.title FROM knowledge_points k LEFT JOIN reviews r ON r.kp_id = k.kp_id WHERE r.kp_id IS NULL").fetchall()
+    norev = conn.execute("SELECT k.title FROM knowledge_points k LEFT JOIN reviews r ON r.kp_id = k.kp_id WHERE r.kp_id IS NULL AND k.status != ?", (ARCHIVED,)).fetchall()
     for r in norev:
         problems.append(f"KP 没有复习排期行: {r['title']}（跑 init 回填）")
     try:

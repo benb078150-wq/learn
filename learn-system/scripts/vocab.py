@@ -33,9 +33,23 @@ BASE = Path(__file__).resolve().parent.parent
 DB = BASE / "data" / "vocab.db"
 ECDICT = BASE / "data" / "dict" / "ecdict.csv"
 sys.path.insert(0, str(BASE / ".venv" / "lib"))
+_venv_lib = BASE / ".venv" / "lib"
+if _venv_lib.exists():
+    # 与 learn.py 同款兜底：fsrs 实际装在 lib/python*/site-packages 里，
+    # 只插 .venv/lib 一层时用系统 python3 跑必然 ImportError（2026-11-29 审计 K12）
+    for _p in sorted(_venv_lib.glob("python*/site-packages")):
+        sys.path.insert(0, str(_p))
 from fsrs import Card, Rating, Scheduler  # noqa: E402
 
 SCHED = Scheduler(desired_retention=0.9, learning_steps=(), relearning_steps=())
+
+
+def fail(msg):
+    """失败统一出口（2026-11-29 对齐 learn.py 口径）：打印 [失败] 并以退出码 1 结束。
+    此前 grade/grade-rev/enrich 失败只打印一行就 return、退出码 0，上层误判成功、
+    评分静默丢失（2026-11-25 已出过一次同型事故），不许再这样。"""
+    print(f"[失败] {msg}", file=sys.stderr)
+    sys.exit(1)
 
 
 def clean_meaning(raw: str) -> str:
@@ -159,14 +173,23 @@ def cmd_migrate():
 
 
 def cmd_enrich():
-    data = json.load(sys.stdin)
+    try:
+        data = json.load(sys.stdin)
+    except Exception as e:
+        fail(f"enrich 的 stdin 不是合法 JSON: {e}")
+    if not isinstance(data, dict) or not data.get("word"):
+        fail("enrich 缺 word 字段")
+    # 只更新这次给了的字段：缺 example/hook 时不许拿空串覆盖已存的例句钩子
+    fields = {k: data[k] for k in ("example", "hook") if data.get(k) is not None}
+    if not fields:
+        fail("enrich 至少要给 example 或 hook 一个字段")
     con = sqlite3.connect(DB)
-    cur = con.execute("UPDATE words SET example=?, hook=? WHERE word=?",
-                      (data.get("example", ""), data.get("hook", ""), data["word"].lower()))
+    sets = ", ".join(f"{k}=?" for k in fields)
+    cur = con.execute(f"UPDATE words SET {sets} WHERE word=?",
+                      (*fields.values(), data["word"].lower()))
     con.commit()
     if cur.rowcount == 0:
-        print(f"[失败] 词库里没有 {data['word']}，例句和钩子没存上")
-        return
+        fail(f"词库里没有 {data['word']}，例句和钩子没存上")
     print(f"已给 {data['word']} 配上例句和钩子")
 
 
@@ -187,7 +210,12 @@ def cmd_stats():
     due = con.execute(
         "SELECT COUNT(*) FROM words WHERE introduced=1 AND due<=?", (today,)
     ).fetchone()[0]
-    print(f"总词数 {total}，已开始学 {intro}，未学 {total - intro}，今日到期 {due}")
+    rev_due = con.execute(
+        "SELECT COUNT(*) FROM words WHERE rev_introduced=1 AND rev_due<=?", (today,)
+    ).fetchone()[0]
+    # 今日到期 = 正向 + 反向合计（2026-11-29 审计 K1 口径对齐：此前只数正向，
+    # 仪表盘文案却写「含反向卡」，数字少计、标签与口径不符）
+    print(f"总词数 {total}，已开始学 {intro}，未学 {total - intro}，今日到期 {due + rev_due}（正向 {due}、反向 {rev_due}）")
     for t, name in ((1, "真题层1（≥3年）"), (2, "真题层2（2年）"), (3, "真题层3（1年）"),
                     (4, "未现层·原A1"), (5, "未现层·原A2"), (6, "未现层·原B"), (7, "未现层·原C")):
         tt = con.execute("SELECT COUNT(*) FROM words WHERE tier=?", (t,)).fetchone()[0]
@@ -210,7 +238,10 @@ def cmd_today(new_count=14):
     # （稳态总负载约 85–140，阈值按马斯克框架的 FSRS 模拟标定。）
     load_total = len(due) + len(rev_due)
     valve = 14 if load_total <= 140 else (8 if load_total <= 180 else 0)
-    eff_new = min(new_count, valve)
+    if new_count < 0:
+        # 负数会让切片 window[:-5] 反而吐出一大批新词、刹车阀被绕过（审计 K9）
+        fail(f"today 的新词数不能是负数: {new_count}")
+    eff_new = max(0, min(new_count, valve))
     pool = [r[0] for r in con.execute(
         "SELECT word FROM words WHERE introduced=0 ORDER BY tier")]
     random.shuffle(due)
@@ -270,14 +301,18 @@ def _log_review(con, rlog, word, direction, prev_state):
 def cmd_grade_rev(word, rating):
     rating = _parse_rating(rating)
     if rating is None:
-        print("[失败] 评分必须是 1–4 的整数")
-        return
+        fail("评分必须是 1–4 的整数")
     con = sqlite3.connect(DB)
-    row = con.execute("SELECT rev_card FROM words WHERE word=?",
+    row = con.execute("SELECT rev_card, rev_introduced FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
-    if not row or not row[0]:
-        print("这个词还没有反向卡")
-        return
+    if not row:
+        fail(f"词库里没有 {word}，反向评分没记上")
+    if not row[0]:
+        fail(f"{word} 还没有反向卡，先走 today 引入再评分")
+    if not row[1]:
+        # 反向卡对每个词都预建了，只判卡非空会绕过 today 的引入门控
+        #（只给真题层1、每天 ≤10 张），未引入直接报错（审计 K10）
+        fail(f"{word} 的反向卡还没引入，先走 today 引入再评分")
     card = Card.from_json(row[0])
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
@@ -292,17 +327,17 @@ def cmd_grade_rev(word, rating):
 def cmd_grade(word, rating):
     rating = _parse_rating(rating)
     if rating is None:
-        print("[失败] 评分必须是 1–4 的整数")
-        return
+        fail("评分必须是 1–4 的整数")
     con = sqlite3.connect(DB)
-    row = con.execute("SELECT fsrs_card FROM words WHERE word=?",
+    row = con.execute("SELECT fsrs_card, introduced FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if not row:
-        print("词库里没有这个词")
-        return
+        fail(f"词库里没有 {word}，评分没记上")
     if not row[0]:
-        print(f"[失败] {word} 还没有正向卡，先走 today 引入再评分")
-        return
+        fail(f"{word} 还没有正向卡，先走 today 引入再评分")
+    if not row[1]:
+        # 正向卡对每个词都预建了，只判卡非空会绕过 today 的分层顺序与刹车阀（审计 K10）
+        fail(f"{word} 还没引入，先走 today 引入再评分")
     card = Card.from_json(row[0])
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
@@ -341,23 +376,39 @@ def cmd_export_week(path=None):
         print(text)
 
 
+USAGE = ("用法: vocab.py build <wordlist.txt> | stats | today [新词数] | reveal <word> | "
+         "grade <word> <1-4> | grade-rev <word> <1-4> | enrich | export-week [路径] | migrate")
+
 if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        fail(USAGE)
     cmd = sys.argv[1]
-    if cmd == "build":
-        cmd_build(sys.argv[2])
-    elif cmd == "stats":
-        cmd_stats()
-    elif cmd == "today":
-        cmd_today(int(sys.argv[2]) if len(sys.argv) > 2 else 14)
-    elif cmd == "reveal":
-        cmd_reveal(sys.argv[2])
-    elif cmd == "grade":
-        cmd_grade(sys.argv[2], sys.argv[3])
-    elif cmd == "grade-rev":
-        cmd_grade_rev(sys.argv[2], sys.argv[3])
-    elif cmd == "migrate":
-        cmd_migrate()
-    elif cmd == "enrich":
-        cmd_enrich()
-    elif cmd == "export-week":
-        cmd_export_week(sys.argv[2] if len(sys.argv) > 2 else None)
+    try:
+        if cmd == "build":
+            cmd_build(sys.argv[2])
+        elif cmd == "stats":
+            cmd_stats()
+        elif cmd == "today":
+            n = 14
+            if len(sys.argv) > 2:
+                try:
+                    n = int(sys.argv[2])
+                except ValueError:
+                    fail(f"today 的新词数必须是整数: {sys.argv[2]}")
+            cmd_today(n)
+        elif cmd == "reveal":
+            cmd_reveal(sys.argv[2])
+        elif cmd == "grade":
+            cmd_grade(sys.argv[2], sys.argv[3])
+        elif cmd == "grade-rev":
+            cmd_grade_rev(sys.argv[2], sys.argv[3])
+        elif cmd == "migrate":
+            cmd_migrate()
+        elif cmd == "enrich":
+            cmd_enrich()
+        elif cmd == "export-week":
+            cmd_export_week(sys.argv[2] if len(sys.argv) > 2 else None)
+        else:
+            fail(f"未知子命令: {cmd}。{USAGE}")
+    except IndexError:
+        fail(f"参数不够。{USAGE}")

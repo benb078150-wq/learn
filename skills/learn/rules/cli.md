@@ -28,9 +28,9 @@ bash 单引号内可安全包含双引号、中文与空格。长 JSON 可先写
 |---|---|---|
 | `init` | 建表 + 播种学科 | 库不存在时才需要；**不删数据**，可反复跑 |
 | `brief [--n 5]` | 读进度 | 空库会明确说"数据库为空"；`--n` 控制到期复习条数 |
-| `kp "标题" --subject X` | 建知识点，回 `kp_id` | 同名幂等，重跑回同一个 id；已注册学科四科：math / english / computer / chinese；**新建必须显式给 `--subject`**（不许默认记进高数，缺了直接报错）；同名已存在时给的学科与原记录不一致也会报错。建 KP 时自动生成 FSRS 复习排期行（次日进到期队列），`init` 会给存量 KP 回填排期 |
+| `kp "标题" --subject X` | 建知识点，回 `kp_id` | 同名幂等，重跑回同一个 id；已注册学科四科：math / english / computer / chinese；**新建必须显式给 `--subject`**（不许默认记进高数，缺了直接报错）；同名已存在时给的学科与原记录不一致也会报错。建 KP 时自动生成 FSRS 复习排期行（排期次日到期，但到期队列只列已讲解/理解待验证/练习中/需复习/已掌握五种状态，未学习不进队列），`init` 会给存量 KP 回填排期（已归档不回填） |
 | `log -` | 写事件 | 见第 3 节，只读 stdin |
-| `due [--n 5]` | 列到期复习 | 裸数字 `due 3` 也认；口径是**今天及以前**，不含明天 |
+| `due [--n 5]` | 列到期复习 | 裸数字 `due 3` 也认；口径是**今天及以前**，不含明天；只列状态为已讲解/理解待验证/练习中/需复习/已掌握的 KP（未学习、已归档不列） |
 | `snap` | 生成人读快照 | 写 `data/snapshots/status.md`（UTF-8） |
 | `selfcheck` | 健康检查 | 查表、status 合法性、KP 有无排期行、FSRS 卡可解析性、**库/快照一致性（总数 + 各状态计数，状态漂移也能查出）**；有问题 exit 1 |
 | `archive <kp_id>` | 归档知识点 | 置第七态 `已归档`：退出总数、到期队列、快照与仪表盘计数，历史 attempts/reviews/mistakes 保留不删；归档前状态记入 `archive_log`，重复归档幂等回 `[跳过]` |
@@ -44,7 +44,7 @@ bash 单引号内可安全包含双引号、中文与空格。长 JSON 可先写
 ```json
 {"event":"kp","title":"级数收敛与通项极限","subject":"math","description":"可选","status":"未学习","evidence":"可选"}
 ```
-同 `title` 已存在 → UPDATE，不报错（但所给 `subject` 与原记录不一致会报错）。新建时 `subject` 必填，四科：math / english / computer / chinese。新建成功即自动生成 FSRS 排期行，次日进 `due` 队列。
+同 `title` 已存在 → UPDATE，不报错（但所给 `subject` 与原记录不一致会报错）。新建时 `subject` 必填，四科：math / english / computer / chinese。新建成功即自动生成 FSRS 排期行（排期次日到期；`due` 队列只列已讲解/理解待验证/练习中/需复习/已掌握，未学习不进队列）。kp/mastery 事件的 `status` 只许六态，直置 `已归档` 会报错——归档走 `archive` 子命令。
 
 ### session — 一次学习会话
 ```json

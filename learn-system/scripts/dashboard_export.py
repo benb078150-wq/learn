@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """把 learn 账本 + 单词账本导出成一份仪表盘快照 JSON（复习空间同步用）。
 
-只读：调用 learn.py brief / vocab.py stats / vocab.py today，并解析
-data/snapshots/status.md 的知识点清单。不写任何账本。
+数据来源：learn.py brief / vocab.py stats / vocab.py today / learn.py due，
+并解析 data/snapshots/status.md 的知识点清单。导出前会先跑 learn.py snap
+重刷快照文件（派生文件）；不写任何账本表。
+失败口径（2026-11-29 审计 K1）：任一子命令失败、或任一关键数字解析不到，
+整个导出报错退出（退出码 1、原因打到 stderr），不许把失败吞成 0 或默认值
+——2026-11-28 卡点池假 0 就是静默吞失败吞出来的。
 输出：data/dashboard.json（同时打印到 stdout）。
 """
 import json
@@ -38,11 +42,21 @@ CALENDAR = [
 ]
 
 
+def fail(msg):
+    print(f"[失败] dashboard_export: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
 def run(args):
     out = subprocess.run(
         [str(BASE / ".venv/bin/python")] + args,
         capture_output=True, text=True, cwd=str(BASE),
     )
+    if out.returncode != 0:
+        # 子命令失败必须大声失败：此前只取 stdout、不查退出码、丢 stderr，
+        # brief/stats/today 挂掉时解析结果全是 0/空，仪表盘看起来一切正常（审计 K1）
+        err = (out.stderr or "").strip().splitlines()
+        fail(f"子命令 {' '.join(args)} 退出码 {out.returncode}: {err[-1] if err else '无 stderr'}")
     return out.stdout or ""
 
 
@@ -71,13 +85,16 @@ def parse_kps():
 def parse_brief(text):
     info = {"stuck_open": 0, "stuck_old": 0, "mistakes": []}
     # brief 的卡点行文案会变（现行： 「卡点池: 未销 6（其中 open 躺超 10 天 0）」），
-    # 两个数字分开抓，文案微调不再整行失配、静默归零。
+    # 两个数字分开抓；但抓不到就是 brief 文案又变了或输出不全，必须报错，
+    # 不许静默归零（2026-11-28 假 0 事故的教训，审计 K1）。
     m = re.search(r"卡点池: 未销 (\d+)", text)
-    if m:
-        info["stuck_open"] = int(m.group(1))
+    if not m:
+        fail("brief 里解析不到「卡点池: 未销 N」，brief 文案可能变了，先人工核对")
+    info["stuck_open"] = int(m.group(1))
     m = re.search(r"躺超 10 天 (\d+)", text)
-    if m:
-        info["stuck_old"] = int(m.group(1))
+    if not m:
+        fail("brief 里解析不到「躺超 10 天 N」，brief 文案可能变了，先人工核对")
+    info["stuck_old"] = int(m.group(1))
     in_mistakes = False
     for line in text.splitlines():
         if line.startswith("错题分类统计"):
@@ -95,15 +112,21 @@ def parse_brief(text):
 def parse_vocab_stats(text):
     tiers = []
     total = {}
-    m = re.search(r"总词数 (\d+)，已开始学 (\d+)，未学 (\d+)，今日到期 (\d+)", text)
-    if m:
-        total = {"total": int(m.group(1)), "learned": int(m.group(2)),
-                 "unlearned": int(m.group(3)), "due_today": int(m.group(4))}
+    # stats 的「今日到期」是正向+反向合计（2026-11-29 起带拆分），与仪表盘
+    # 「含反向卡」的文案口径一致；解析不到就报错，不许拿空 dict 顶上（审计 K1）
+    m = re.search(r"总词数 (\d+)，已开始学 (\d+)，未学 (\d+)，今日到期 (\d+)（正向 (\d+)、反向 (\d+)）", text)
+    if not m:
+        fail("vocab stats 里解析不到总词数/今日到期行，stats 文案可能变了，先人工核对")
+    total = {"total": int(m.group(1)), "learned": int(m.group(2)),
+             "unlearned": int(m.group(3)), "due_today": int(m.group(4)),
+             "due_fwd": int(m.group(5)), "due_rev": int(m.group(6))}
     for line in text.splitlines():
         m = re.match(r"(.+?)：共 (\d+)，已学 (\d+)，未学 (\d+)", line)
         if m:
             tiers.append({"name": m.group(1), "total": int(m.group(2)),
                           "learned": int(m.group(3)), "unlearned": int(m.group(4))})
+    if not tiers:
+        fail("vocab stats 里解析不到任何分层行，stats 文案可能变了，先人工核对")
     return total, tiers
 
 
@@ -121,7 +144,9 @@ def main():
     try:
         vtoday = json.loads(today_raw)
     except Exception:
-        vtoday = {}
+        fail("vocab today 的输出不是合法 JSON，导出中止（不许回落默认额度假装正常）")
+    if "valve_cap" not in vtoday:
+        fail("vocab today 的输出缺 valve_cap 字段，导出中止")
     due_raw = run(["scripts/learn.py", "due", "--n", "500"])
     kp_due_count = len([ln for ln in due_raw.splitlines()
                         if ln.strip().startswith("-") and "（未学习）" not in ln])
@@ -151,7 +176,7 @@ def main():
         "vocab": {
             **vtotal,
             "tiers": vtiers,
-            "new_quota_today": vtoday.get("valve_cap", 14),
+            "new_quota_today": vtoday["valve_cap"],
             "load_count": vtoday.get("load_count", 0),
             "rev_due": len(vtoday.get("rev_due", [])),
             "rev_new": len(vtoday.get("rev_new", [])),
@@ -160,7 +185,7 @@ def main():
         "mistakes": binfo["mistakes"],
         "today_tasks": [
             {"name": "单词到期复习", "detail": f"{vtotal.get('due_today', 0)} 个到期（含反向卡），先清这个"},
-            {"name": "单词新词", "detail": f"今日额度 {vtoday.get('valve_cap', 14)} 个，按真题层顺序抽（层1优先）"},
+            {"name": "单词新词", "detail": f"今日额度 {vtoday['valve_cap']} 个，按真题层顺序抽（层1优先）"},
             {"name": "知识点到期回炉", "detail": f"{kp_due_count} 个知识点到期" if kp_due_count else "今天没有到期知识点"},
             {"name": "晚间场", "detail": "顺序：开场报时长 + 目录抽问 → 卡点拆解 → 轮换槽（到期回炉 + 当晚的周定额） → 混题 → 计算机 → 补单词账"},
             {"name": "午睡", "detail": "13:00 眯 15 分钟，趴下前先定闹钟"},
