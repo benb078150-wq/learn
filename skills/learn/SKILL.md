@@ -6,6 +6,8 @@ descriptionZh: "个人学习教练：诊断、讲解、验收、复习、进度�
 
 # learn —— 个人学习系统入口（Muse 本机重建版）
 
+**接手先读同目录《接手地图.md》**（一页纸：数据源真源表、术语速查、当前状态、关键裁定指针），再读两条腿协议，最后跑 `learn.py brief`。
+
 来源：Ben 桌面 dsh 的 learn@local 0.1.0 插件，2026-11-17 由 Ben 提供规则原样合集，
 经他确认后按 cli.md 契约在 Muse 环境重建。教学规则与原版一致；宿主相关的
 路径/命令已按本机改写（原版依赖 Windows + PowerShell + dsh 的部分不可直接执行）。
@@ -60,7 +62,7 @@ python3 $LP due ; python3 $LP snap
 
 - 词库：`scripts/vocab.py` + `data/vocab.db`，Ben 的海纳词表 1782 词（去重后）＋2026-11-20 补入 107 个原卷高频词，总数 1889，释义来自开源 ECDICT（`data/dict/ecdict.csv`），每词一张 FSRS-6 卡（与 learn.py 同参数：目标记忆率 0.9、天粒度）。2026-11-28 起 grade/grade-rev 每次评分往 review_log 表落一行流水（fsrs-optimizer 规格），拟合节奏见两条腿协议第十一节。
 - 流程：单词陪练同样走「开场最短动作」——先 `brief`，结束 `log` 会话 → `brief` 复核 → `snap` → 五行摘要。`vocab.py today [新词数]` 取今日队列：到期复习优先；新词按 tier 分层抽（真题层1→真题层2→真题层3→未现层；未现层内按原 ECDICT 词频 A1/A2/B/C 顺序兜底；2026-11-20 按 2021–2026 六年真题原卷年份覆盖重排（原卷照片 OCR 全文计数，逐词结果存 `data/exam_freq_original.csv`；真题类统计以原卷为准，解析卷只配核对答案）：层1=出现 ≥3 年、层2=2 年、层3=1 年、层4–7=未在原卷出现），新词定额 14 个/天（Ben 2026-11-20 为单词加码），另有防爆仓刹车（负载 = 正向到期 + 反向到期合计：≤140 → 14，141–180 → 8，>180 → 0）；反向新卡只给真题层1（≥3 年）词、每天 ≤10 张（均已在 vocab.py 实现）。分层以 `data/tiers.csv` 为准（公式只作兜底）；到期日按 Asia/Shanghai 算，与 learn.py 同口径。另有 `vocab.py export-week [路径]` 导出未来 7 天到期词的离线包（降级预案用）。
-- **逐词闭环的流程本体以两条腿协议（two-legs-study-protocol）第四节为准，本节不复述**（试行期以协议第四节的试行指针为准，下行是试行前旧流程）：先答 → 答错才给画面 → 再猜 → 第三次才揭晓 → 评分（画面猜中的封顶 2 分）。工具用法不变：`vocab.py reveal <word>` 揭晓、`vocab.py grade <word> <1-4>` 评分（1 忘了 / 2 模糊 / 3 想起 / 4 秒答）；一个词走完再下一个，不许提前批量 reveal 后面的词。
+- **逐词闭环的流程本体以两条腿协议（two-legs-study-protocol）第四节为准，本节不复述**（含试行期口径；单一出处：流程变更只改协议第四节，本文件不存任何流程副本，2026-11-30 定）。工具用法不变：`vocab.py reveal <word>` 揭晓、`vocab.py grade <word> <1-4>` 评分（1 忘了 / 2 模糊 / 3 想起 / 4 秒答）；一个词走完再下一个，不许提前批量 reveal 后面的词。
 - 用 `.venv/bin/python scripts/vocab.py ...` 运行。
 - 2026-11-18 两个优化已加（Ben 选的）：①**反向卡（本场必做）**：正向已学的词会进反向队列（`today` 的 rev_new/rev_due）。`today` 返回的反向卡是本场陪练的一部分：rev_due 在正向复习之后先做，rev_new 在对应正向词评分之后做；陪练时报中文让他写/说英文，用 `grade-rev <word> <1-4>` 评分，反向有独立 FSRS 卡。除非 Ben 明说跳过，不许以范围为由整场省略。②**错词例句+钩子**：词被评 1–2 分（忘了/模糊/串词）时，Muse 现场给它编一句例句和一个记忆钩子，用 `echo '{"word":..,"example":..,"hook":..}' | vocab.py enrich` 存库，之后 reveal 会带出来。household、until 已配好。
 
