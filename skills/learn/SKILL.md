@@ -8,6 +8,8 @@ descriptionZh: "个人学习教练：诊断、讲解、验收、复习、进度�
 
 **接手先读同目录《接手地图.md》**（一页纸：数据源真源表、术语速查、当前状态、关键裁定指针），再读两条腿协议，最后跑 `learn.py brief`。
 
+**会话路由（2026-12-01 复盘 P5.1）**：开背词场先读 vocab-session 技能；开晚间场先读 evening-session 技能；开做题陪练先读 exercise-session 技能。读完对应清单再开口，不许凭记忆跑流程。
+
 来源：Ben 桌面 dsh 的 learn@local 0.1.0 插件，2026-11-17 由 Ben 提供规则原样合集，
 经他确认后按 cli.md 契约在 Muse 环境重建。教学规则与原版一致；宿主相关的
 路径/命令已按本机改写（原版依赖 Windows + PowerShell + dsh 的部分不可直接执行）。
@@ -64,7 +66,7 @@ python3 $LP due ; python3 $LP snap
 - 流程：单词陪练同样走「开场最短动作」，收尾流水线以两条腿协议第二节为准（见上）。`vocab.py today [新词数]` 取今日队列：到期复习优先；新词按 tier 分层抽（层定义、定额、刹车、反向卡参数等流程口径以协议第四节为准，本节不复述数字；均已在 vocab.py 实现）。分层以 `data/tiers.csv` 为准（公式只作兜底）；逐词覆盖计数存 `data/exam_freq_original.csv`。到期日按 Asia/Shanghai 算，与 learn.py 同口径。另有 `vocab.py export-week [路径]` 导出未来 7 天到期词的离线包（降级预案用）。
 - **逐词闭环的流程本体以两条腿协议（two-legs-study-protocol）第四节为准，本节不复述**（含试行期口径；单一出处：流程变更只改协议第四节，本文件不存任何流程副本，2026-11-30 定）。工具用法不变：`vocab.py reveal <word>` 揭晓、`vocab.py grade <word> <1-4>` 评分（1 忘了 / 2 模糊 / 3 想起 / 4 秒答）；一个词走完再下一个，不许提前批量 reveal 后面的词。
 - 用 `.venv/bin/python scripts/vocab.py ...` 运行。
-- 2026-11-18 两个优化已加（Ben 选的）：①**反向卡（本场必做）**：正向已学的词会进反向队列（`today` 的 rev_new/rev_due）。`today` 返回的反向卡是本场陪练的一部分，场内顺序与执行口径以 vocab-session 技能「反向」节为准；评分用 `grade-rev <word> <1-4>`，反向有独立 FSRS 卡。除非 Ben 明说跳过，不许以范围为由整场省略。②**错词例句+钩子**：词被评 1–2 分（忘了/模糊/串词）时，Muse 现场给它编一句例句和一个记忆钩子，用 `echo '{"word":..,"example":..,"hook":..}' | vocab.py enrich` 存库，之后 reveal 会带出来。household、until 已配好。
+- 2026-11-18 两个优化已加（Ben 选的）：①**反向卡（本场必做）**：正向已学的词会进反向队列（`today` 的 rev_new/rev_due）。`today` 返回的反向卡是本场陪练的一部分，场内顺序与执行口径以 vocab-session 技能「反向」节为准；评分用 `grade-rev <word> <1-4>`，反向有独立 FSRS 卡。除非 Ben 明说跳过，不许以范围为由整场省略。②**错词例句+钩子**：词被评 1–2 分（忘了/模糊/串词）时，Muse 现场给它编一句例句和一个记忆钩子，收尾时批量 enrich 入库（不在现场跑，执行口径见 vocab-session 技能「落账与收尾」节），之后 reveal 会带出来。household、until 已配好。
 
 ## 判题适配（2026-11-29 加，Ben 当晚聊定并批准并入）
 

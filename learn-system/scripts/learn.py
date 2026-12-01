@@ -230,6 +230,33 @@ CREATE TABLE IF NOT EXISTS archive_log (
 """
 
 
+def verify_writes(checks):
+    """写入回读门（2026-12-01 定稿第一批）：提交后另开连接从盘上回读逐条核对，
+    对不上立即非零退出报错——『命令没报错』不等于『写进去了』。
+    checks: [(描述, SQL, 参数, {列名: 期望值})]；期望字典为空只验行存在。"""
+    if not checks:
+        return
+    conn = connect()
+    try:
+        for desc, sql, params, expect in checks:
+            row = conn.execute(sql, params).fetchone()
+            if row is None:
+                fail(f"写入回读失败：{desc} 在库里读不到（写入未落盘）")
+            for col, want in (expect or {}).items():
+                got = row[col]
+                if want is None:
+                    ok = got is None
+                elif isinstance(want, float) or isinstance(got, float):
+                    ok = got is not None and abs(float(got) - float(want)) < 1e-9
+                else:
+                    ok = str(got) == str(want)
+                if not ok:
+                    fail(f"写入回读失败：{desc} 的 {col} 应为 {want!r}，库里是 {got!r}")
+    finally:
+        conn.close()
+    print(f"[回读] {len(checks)} 项写入已从盘回读核对")
+
+
 def make_kp_id(title: str) -> str:
     return "kp_" + hashlib.md5(title.encode("utf-8")).hexdigest()[:10]
 
@@ -334,6 +361,7 @@ def cmd_kp(args):
     conn = connect()
     kp_id = upsert_kp(conn, title, subject=subject)
     conn.commit(); conn.close()
+    verify_writes([(f"kp {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,), {"title": title})])
     print(kp_id)
 
 
@@ -351,6 +379,7 @@ def require_kp(conn, kp_id):
 def handle_event(conn, ev):
     etype = ev.get("event")
     ts = now_str()
+    checks = []
     if etype == "kp":
         title = ev.get("title")
         if not title:
@@ -360,6 +389,14 @@ def handle_event(conn, ev):
             check_event_status(status)
         kp_id = upsert_kp(conn, title, subject=ev.get("subject"),
                           description=ev.get("description"), status=status, evidence=ev.get("evidence"))
+        expect = {"title": title}
+        if ev.get("description") is not None:
+            expect["description"] = ev["description"]
+        if status is not None:
+            expect["status"] = status
+        if ev.get("evidence") is not None:
+            expect["evidence"] = ev["evidence"]
+        checks.append((f"kp {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,), expect))
         print(f"[ok] kp {kp_id} {title}")
     elif etype == "session":
         subj = ev.get("subject", "")
@@ -373,6 +410,8 @@ def handle_event(conn, ev):
         sid = sid or ("s_" + datetime.now().strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:4])
         conn.execute("INSERT INTO sessions(id, subject, summary, created_at) VALUES(?,?,?,?)",
                      (sid, subj, ev.get("summary", ""), ts))
+        checks.append((f"session {sid}", "SELECT * FROM sessions WHERE id = ?", (sid,),
+                       {"subject": subj, "summary": ev.get("summary", "")}))
         print(f"[ok] session {sid}")
     elif etype == "attempt":
         eid = ev.get("event_id")
@@ -399,10 +438,13 @@ def handle_event(conn, ev):
         else:
             # 字符串 "false" 是真值、旧写法会记成 1（选对了），方法选择记录直接失真（审计 K8）
             fail("attempt 的 method_ok 只认 true/false 或 0/1")
+        eid_final = eid or ("att_" + hashlib.md5((ts + str(ev.get('question',''))).encode()).hexdigest()[:10] + uuid.uuid4().hex[:6])
         conn.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (eid or ("att_" + hashlib.md5((ts + str(ev.get('question',''))).encode()).hexdigest()[:10] + uuid.uuid4().hex[:6]),
+                     (eid_final,
                       kp_id, ev.get("question", ""), ev.get("answer", ""), ev.get("result"),
                       hl, ev.get("method", ""), mo, ts))
+        checks.append((f"attempt {eid_final}", "SELECT * FROM attempts WHERE event_id = ?", (eid_final,),
+                       {"result": ev.get("result")}))
         print("[ok] attempt 已记录")
     elif etype == "mistake":
         eid = ev.get("event_id")
@@ -415,9 +457,12 @@ def handle_event(conn, ev):
         cat = ev.get("category", "")
         if cat not in CATEGORIES:
             hint(f"category 不在八类内: {cat}（brief 里会统计成未分类）")
+        eid_final = eid or ("mis_" + hashlib.md5((ts + str(ev.get('cause',''))).encode()).hexdigest()[:10] + uuid.uuid4().hex[:6])
         conn.execute("INSERT INTO mistakes(event_id, kp_id, category, cause, correction, created_at) VALUES(?,?,?,?,?,?)",
-                     (eid or ("mis_" + hashlib.md5((ts + str(ev.get('cause',''))).encode()).hexdigest()[:10] + uuid.uuid4().hex[:6]),
+                     (eid_final,
                       kp_id, cat, ev.get("cause", ""), ev.get("correction", ""), ts))
+        checks.append((f"mistake {eid_final}", "SELECT * FROM mistakes WHERE event_id = ?", (eid_final,),
+                       {"category": cat}))
         print("[ok] mistake 已记录")
     elif etype == "review":
         kp_id = ev.get("kp_id")
@@ -477,6 +522,10 @@ def handle_event(conn, ev):
         conn.execute("CREATE TABLE IF NOT EXISTS review_events (id INTEGER PRIMARY KEY AUTOINCREMENT, kp_id TEXT, rating INTEGER, result TEXT, hint_level INTEGER, created_at TEXT)")
         conn.execute("INSERT INTO review_events(kp_id, rating, result, hint_level, created_at) VALUES(?,?,?,?,?)",
                      (kp_id, rating, result, hl, ts))
+        checks.append((f"review {kp_id}", "SELECT * FROM reviews WHERE kp_id = ?", (kp_id,),
+                       {"next_due_at": due, "last_result": result}))
+        checks.append((f"review_event {kp_id}", "SELECT * FROM review_events WHERE kp_id = ? AND created_at = ?",
+                       (kp_id, ts), {"rating": rating, "result": result}))
         if kp["status"] == "已掌握" and result == "fail":
             conn.execute("UPDATE knowledge_points SET status='需复习', updated_at=? WHERE kp_id=?", (ts, kp_id))
             print(f"[ok] review 已记录（{RATING_LABELS[rating]}，FSRS）；{kp['title']} 由已掌握自动降级为需复习；下次到期 {due}")
@@ -491,6 +540,8 @@ def handle_event(conn, ev):
         check_event_status(status)
         conn.execute("UPDATE knowledge_points SET status=?, evidence=?, updated_at=? WHERE kp_id=?",
                      (status, ev.get("evidence", ""), ts, kp_id))
+        checks.append((f"mastery {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,),
+                       {"status": status, "evidence": ev.get("evidence", "")}))
         print(f"[ok] mastery {kp_id} -> {status}")
     elif etype == "stuck":
         title = ev.get("title")
@@ -519,6 +570,8 @@ def handle_event(conn, ev):
         sid = sid or ("stk_" + hashlib.md5((ts + title).encode("utf-8")).hexdigest()[:10] + uuid.uuid4().hex[:6])
         conn.execute("INSERT INTO stuck_points(id, kp_id, subject, title, detail, status, created_at) VALUES(?,?,?,?,?,?,?)",
                      (sid, kp_id, subj, title, ev.get("detail", ""), "open", ts))
+        checks.append((f"stuck {sid}", "SELECT * FROM stuck_points WHERE id = ?", (sid,),
+                       {"title": title, "status": "open"}))
         print(f"[ok] stuck {sid} {title}（已入池）")
     elif etype == "stuck-update":
         sid = ev.get("id")
@@ -550,6 +603,8 @@ def handle_event(conn, ev):
             fail("转 rechecking 必须带 recheck_at（学会后 2–3 天的复验日期）——没有日期的复验等于没有复验")
         conn.execute("UPDATE stuck_points SET status=?, closed_at=?, recheck_at=? WHERE id=?",
                      (status, closed_at, recheck_at, sid))
+        checks.append((f"stuck-update {sid}", "SELECT * FROM stuck_points WHERE id = ?", (sid,),
+                       {"status": status, "closed_at": closed_at, "recheck_at": recheck_at}))
         print(f"[ok] stuck {sid} -> {status}")
     elif etype == "metric":
         name = ev.get("name")
@@ -561,9 +616,12 @@ def handle_event(conn, ev):
             fail("metric 事件的 value 必须是数字")
         conn.execute("INSERT INTO metrics(name, value, note, day, created_at) VALUES(?,?,?,?,?)",
                      (name, value, ev.get("note", ""), today().isoformat(), ts))
+        checks.append((f"metric {name}", "SELECT * FROM metrics WHERE name = ? AND created_at = ?", (name, ts),
+                       {"value": value, "day": today().isoformat()}))
         print(f"[ok] metric {name} = {value}")
     else:
         fail(f"未知 event 类型: {etype}（合法: kp/session/attempt/mistake/review/mastery/stuck/stuck-update/metric）")
+    return checks
 
 
 def cmd_log(args):
@@ -577,8 +635,9 @@ def cmd_log(args):
     except Exception as e:
         fail(f"JSON 解析失败: {e}")
     conn = connect()
-    handle_event(conn, ev)
+    checks = handle_event(conn, ev) or []
     conn.commit(); conn.close()
+    verify_writes(checks)
 
 
 def parse_n(args, default=5):
@@ -804,6 +863,8 @@ def cmd_archive(args, unarchive=False):
                      (kp_id, kp["status"], "archive", ts))
         conn.execute("UPDATE knowledge_points SET status=?, updated_at=? WHERE kp_id=?", (ARCHIVED, ts, kp_id))
         conn.commit(); conn.close()
+        verify_writes([(f"archive {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,), {"status": ARCHIVED}),
+                       (f"archive_log {kp_id}", "SELECT * FROM archive_log WHERE kp_id = ? AND created_at = ?", (kp_id, ts), {"action": "archive"})])
         print(f"[ok] 已归档 {kp_id} {kp['title']}（原状态 {kp['status']}；历史 attempts/reviews/mistakes 保留；不再计入总数与到期队列）")
     else:
         if kp["status"] != ARCHIVED:
@@ -816,6 +877,8 @@ def cmd_archive(args, unarchive=False):
                      (kp_id, ARCHIVED, "unarchive", ts))
         conn.execute("UPDATE knowledge_points SET status=?, updated_at=? WHERE kp_id=?", (prev, ts, kp_id))
         conn.commit(); conn.close()
+        verify_writes([(f"unarchive {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,), {"status": prev}),
+                       (f"archive_log {kp_id}", "SELECT * FROM archive_log WHERE kp_id = ? AND created_at = ?", (kp_id, ts), {"action": "unarchive"})])
         print(f"[ok] 已取消归档 {kp_id} {kp['title']} -> {prev}")
 
 

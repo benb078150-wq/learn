@@ -8,7 +8,8 @@
   vocab.py reveal <word>          查某词释义（回忆后揭晓用）
   vocab.py grade <word> <1-4>     评分：1忘了 2模糊 3想起 4秒答，FSRS 排下次
   vocab.py grade-rev <word> <1-4> 反向卡（中→英）评分，命令是连字符 grade-rev
-  vocab.py enrich                 从 stdin 读 JSON 给词配例句与记忆钩子（会挂，单独跑、带超时）
+  vocab.py enrich                 从 stdin 读 JSON（单对象或数组）给词配例句与记忆钩子；
+                                  不在背词现场跑，收尾时批量跑一次、带超时（2026-12-01 定）
   vocab.py export-week [path]     导出本周数据
   vocab.py migrate                迁移旧库结构
 注：grade / grade-rev 每次评分同时往 review_log 表落一行流水（2026-11-28 加，
@@ -50,6 +51,50 @@ def fail(msg):
     评分静默丢失（2026-11-25 已出过一次同型事故），不许再这样。"""
     print(f"[失败] {msg}", file=sys.stderr)
     sys.exit(1)
+
+
+def _verify_grade(word, card_col, due_col, card_json, due, direction, rating, review_ms):
+    """写入回读门（2026-12-01 定稿第一批）：评分提交后另开连接从盘回读，
+    核对卡片 JSON、到期日与 review_log 流水；对不上立即非零退出报错，
+    不许再出现『命令说记上了、库里没有』的静默丢失。"""
+    con = sqlite3.connect(DB)
+    row = con.execute(f"SELECT {card_col}, {due_col} FROM words WHERE word=?", (word,)).fetchone()
+    if not row:
+        con.close()
+        fail(f"回读失败：{word} 评分后在库里读不到（写入未落盘）")
+    if row[0] != card_json or row[1] != due:
+        con.close()
+        fail(f"回读失败：{word} 的卡片/到期日与刚写入的不一致（库里到期 {row[1]}，应为 {due}）")
+    log = con.execute(
+        "SELECT review_rating, review_time FROM review_log WHERE word=? AND direction=? "
+        "ORDER BY id DESC LIMIT 1", (word, direction)).fetchone()
+    con.close()
+    if not log or log[0] != rating or log[1] != review_ms:
+        fail(f"回读失败：{word} 的评分流水没落盘")
+    print("[回读] 评分已从盘回读核对")
+
+
+def _verify_today(today, new, rev_new):
+    """today 回读门：名单落盘与引入标记提交后回读核对（K10 死锁的正面防线）。"""
+    con = sqlite3.connect(DB)
+    bad = []
+    for w in new:
+        r = con.execute("SELECT introduced FROM words WHERE word=?", (w,)).fetchone()
+        p = con.execute("SELECT 1 FROM today_picks WHERE date=? AND word=? AND kind='new'",
+                        (today, w)).fetchone()
+        if not r or r[0] != 1 or not p:
+            bad.append(w)
+    for w in rev_new:
+        r = con.execute("SELECT rev_introduced FROM words WHERE word=?", (w,)).fetchone()
+        p = con.execute("SELECT 1 FROM today_picks WHERE date=? AND word=? AND kind='rev_new'",
+                        (today, w)).fetchone()
+        if not r or r[0] != 1 or not p:
+            bad.append(w)
+    con.close()
+    if bad:
+        fail(f"today 回读失败：这些词的引入没落盘: {bad}")
+    if new or rev_new:
+        print("[回读] today 名单与引入标记已从盘回读核对", file=sys.stderr)
 
 
 def clean_meaning(raw: str) -> str:
@@ -173,24 +218,47 @@ def cmd_migrate():
 
 
 def cmd_enrich():
+    """给词配例句/钩子。stdin 收单个 JSON 对象或对象数组（2026-12-01 起支持数组：
+    enrich 已挪出背词现场，收尾时把全场错词一次性批量入库，不再逐词起进程）。
+    每词只更新这次给了的字段，全部写完回读核对；任一词不在库里整批报错。"""
     try:
         data = json.load(sys.stdin)
     except Exception as e:
         fail(f"enrich 的 stdin 不是合法 JSON: {e}")
-    if not isinstance(data, dict) or not data.get("word"):
-        fail("enrich 缺 word 字段")
-    # 只更新这次给了的字段：缺 example/hook 时不许拿空串覆盖已存的例句钩子
-    fields = {k: data[k] for k in ("example", "hook") if data.get(k) is not None}
-    if not fields:
-        fail("enrich 至少要给 example 或 hook 一个字段")
+    items = data if isinstance(data, list) else [data]
+    if not items:
+        fail("enrich 收到空数组，没有要存的词")
     con = sqlite3.connect(DB)
-    sets = ", ".join(f"{k}=?" for k in fields)
-    cur = con.execute(f"UPDATE words SET {sets} WHERE word=?",
-                      (*fields.values(), data["word"].lower()))
+    done = []
+    for item in items:
+        if not isinstance(item, dict) or not item.get("word"):
+            con.close()
+            fail("enrich 每条都要有 word 字段")
+        # 只更新这次给了的字段：缺 example/hook 时不许拿空串覆盖已存的例句钩子
+        fields = {k: item[k] for k in ("example", "hook") if item.get(k) is not None}
+        if not fields:
+            con.close()
+            fail(f"enrich 至少要给 example 或 hook 一个字段（{item['word']}）")
+        sets = ", ".join(f"{k}=?" for k in fields)
+        cur = con.execute(f"UPDATE words SET {sets} WHERE word=?",
+                          (*fields.values(), item["word"].lower()))
+        if cur.rowcount == 0:
+            con.close()
+            fail(f"词库里没有 {item['word']}，例句和钩子没存上（整批未提交）")
+        done.append((item["word"].lower(), fields))
     con.commit()
-    if cur.rowcount == 0:
-        fail(f"词库里没有 {data['word']}，例句和钩子没存上")
-    print(f"已给 {data['word']} 配上例句和钩子")
+    # 回读门：逐词回读核对刚写入的字段
+    for word, fields in done:
+        cols = ", ".join(fields.keys())
+        row = con.execute(f"SELECT {cols} FROM words WHERE word=?", (word,)).fetchone()
+        if row is None or any(row[i] != v for i, v in enumerate(fields.values())):
+            con.close()
+            fail(f"enrich 回读失败：{word} 的例句/钩子与刚写入的不一致")
+    con.close()
+    for word, _f in done:
+        print(f"已给 {word} 配上例句和钩子")
+    if len(done) > 1:
+        print(f"[回读] 批量 enrich {len(done)} 词已从盘回读核对")
 
 
 def _parse_rating(rating):
@@ -279,6 +347,8 @@ def cmd_today(new_count=14):
             con.execute("UPDATE words SET rev_introduced=1, rev_due=? "
                         "WHERE word=? AND rev_introduced=0", (today, w))
     con.commit()
+    con.close()
+    _verify_today(today, new, rev_new)
     random.shuffle(due)
     random.shuffle(rev_due)
     print(json.dumps({"due_reviews": due, "new_words": new,
@@ -344,10 +414,14 @@ def cmd_grade_rev(word, rating):
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
     due = card.due.astimezone(TZ).date().isoformat()
+    card_json = card.to_json()
     con.execute("UPDATE words SET rev_card=?, rev_introduced=1, rev_due=? WHERE word=?",
-                (card.to_json(), due, word.lower()))
+                (card_json, due, word.lower()))
     _log_review(con, rlog, word.lower(), "rev", prev_state)
     con.commit()
+    con.close()
+    _verify_grade(word.lower(), "rev_card", "rev_due", card_json, due, "rev",
+                  rating, int(rlog.review_datetime.timestamp() * 1000))
     print(f"{word}（反向）评分{rating}，下次复习 {due}")
 
 
@@ -369,10 +443,14 @@ def cmd_grade(word, rating):
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
     due = card.due.astimezone(TZ).date().isoformat()
+    card_json = card.to_json()
     con.execute("UPDATE words SET fsrs_card=?, introduced=1, due=? WHERE word=?",
-                (card.to_json(), due, word.lower()))
+                (card_json, due, word.lower()))
     _log_review(con, rlog, word.lower(), "fwd", prev_state)
     con.commit()
+    con.close()
+    _verify_grade(word.lower(), "fsrs_card", "due", card_json, due, "fwd",
+                  rating, int(rlog.review_datetime.timestamp() * 1000))
     print(f"{word} 评分{rating}，下次复习 {due}")
 
 

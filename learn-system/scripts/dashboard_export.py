@@ -79,6 +79,11 @@ def parse_kps():
                 # 导出时不给到期日，免得仪表盘一片假红（Ben 2026-11-23 定）
                 "next_review": (m.group(3) or "") if m.group(1) != "未学习" else "",
             })
+    if not kps:
+        # N/A 口径（2026-12-01 定稿第一批）：账本里有两百多个 KP，快照解析出 0 个
+        # 只可能是 status.md 格式变了或快照损坏——这是「没取到」不是「真零」，
+        # 必须报错，不许把 0 推给仪表盘装正常（R3 空值判别）
+        fail("status.md 里解析不到任何 KP，快照格式可能变了，先人工核对")
     return kps
 
 
@@ -96,9 +101,11 @@ def parse_brief(text):
         fail("brief 里解析不到「躺超 10 天 N」，brief 文案可能变了，先人工核对")
     info["stuck_old"] = int(m.group(1))
     in_mistakes = False
+    seen_mistakes_header = False
     for line in text.splitlines():
         if line.startswith("错题分类统计"):
             in_mistakes = True
+            seen_mistakes_header = True
             continue
         if in_mistakes:
             mm = re.match(r"\s+(.+): (\d+)", line)
@@ -106,6 +113,10 @@ def parse_brief(text):
                 info["mistakes"].append({"category": mm.group(1), "count": int(mm.group(2))})
             elif line.strip():
                 in_mistakes = False
+    if not seen_mistakes_header:
+        # 错题区标题抓不到 = brief 文案变了；空列表会让仪表盘显示「没错题」，
+        # 那是没取到、不是真零，报错（R3 空值判别，2026-12-01）
+        fail("brief 里找不到「错题分类统计」区，brief 文案可能变了，先人工核对")
     return info
 
 
@@ -127,6 +138,9 @@ def parse_vocab_stats(text):
                           "learned": int(m.group(3)), "unlearned": int(m.group(4))})
     if not tiers:
         fail("vocab stats 里解析不到任何分层行，stats 文案可能变了，先人工核对")
+    if sum(t["total"] for t in tiers) != total["total"]:
+        # 分层合计对不上总词数 = 有分层行没抓到（文案变体），数字不全等于没取到，报错
+        fail(f"vocab stats 分层合计 {sum(t['total'] for t in tiers)} 与总词数 {total['total']} 对不上，stats 文案可能变了，先人工核对")
     return total, tiers
 
 
@@ -147,7 +161,14 @@ def main():
         fail("vocab today 的输出不是合法 JSON，导出中止（不许回落默认额度假装正常）")
     if "valve_cap" not in vtoday:
         fail("vocab today 的输出缺 valve_cap 字段，导出中止")
+    for key in ("load_count", "rev_due", "rev_new"):
+        if key not in vtoday:
+            # 旧写法 .get(key, 0/[]) 把「字段没了」吞成 0，仪表盘看着正常其实没数；
+            # today 的输出契约里这三个字段必有，缺了就是没取到，报错（R3，2026-12-01）
+            fail(f"vocab today 的输出缺 {key} 字段，导出中止（不许拿 0 顶替没取到）")
     due_raw = run(["scripts/learn.py", "due", "--n", "500"])
+    if "到期复习" not in due_raw:
+        fail("learn due 的输出里找不到「到期复习」标题，due 文案可能变了，先人工核对")
     kp_due_count = len([ln for ln in due_raw.splitlines()
                         if ln.strip().startswith("-") and "（未学习）" not in ln])
 
@@ -177,14 +198,14 @@ def main():
             **vtotal,
             "tiers": vtiers,
             "new_quota_today": vtoday["valve_cap"],
-            "load_count": vtoday.get("load_count", 0),
-            "rev_due": len(vtoday.get("rev_due", [])),
-            "rev_new": len(vtoday.get("rev_new", [])),
+            "load_count": vtoday["load_count"],
+            "rev_due": len(vtoday["rev_due"]),
+            "rev_new": len(vtoday["rev_new"]),
         },
         "stuck": {"open": binfo["stuck_open"], "old_over_10d": binfo["stuck_old"]},
         "mistakes": binfo["mistakes"],
         "today_tasks": [
-            {"name": "单词到期复习", "detail": f"{vtotal.get('due_today', 0)} 个到期（含反向卡），先清这个"},
+            {"name": "单词到期复习", "detail": f"{vtotal['due_today']} 个到期（含反向卡），先清这个"},
             {"name": "单词新词", "detail": f"今日额度 {vtoday['valve_cap']} 个，按真题层顺序抽（层1优先）"},
             {"name": "知识点到期回炉", "detail": f"{kp_due_count} 个知识点到期" if kp_due_count else "今天没有到期知识点"},
             {"name": "晚间场", "detail": "顺序：开场报时长 + 目录抽问 → 卡点拆解 → 轮换槽（到期回炉 + 当晚的周定额） → 混题 → 计算机 → 补单词账"},
