@@ -13,6 +13,12 @@
 用法:
   canary.py stamp <job-id>     任务收尾时留戳
   canary.py check              核对全部预期任务，缺项退出码 1
+  canary.py ping               向 Healthchecks 发心跳（托管版死人开关，2026-12-01
+                               Ben 注册账号后接入；地址存 data/canary_config.json，
+                               不进 Git）。看门狗每跑完一轮 check 就 ping 一次：
+                               ping 只表示「看门狗还活着」，任务缺项照走主聊天报警。
+                               整机/VM 死了 ping 就停，Healthchecks 超过周期+宽限
+                               （12h+3h）没收到就发邮件到 Ben 的 Gmail。
 """
 import json
 import sys
@@ -81,12 +87,33 @@ def cmd_check() -> int:
     return 0
 
 
+def cmd_ping() -> int:
+    import subprocess
+    cfg_path = BASE / "data/canary_config.json"
+    if not cfg_path.exists():
+        print("[失败] canary_config.json 不存在，托管心跳未配置", file=sys.stderr)
+        return 1
+    url = json.loads(cfg_path.read_text(encoding="utf-8")).get("healthchecks_ping_url")
+    if not url:
+        print("[失败] canary_config.json 里没有 healthchecks_ping_url", file=sys.stderr)
+        return 1
+    r = subprocess.run(["curl", "-fsS", "-m", "15", url],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"[失败] 心跳发送失败: {r.stderr.strip()}", file=sys.stderr)
+        return 1
+    print(f"[金丝雀] 心跳已发送（{datetime.now(TZ).isoformat(timespec='seconds')}）")
+    return 0
+
+
 if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "stamp":
             sys.exit(cmd_stamp(sys.argv[2]))
         if len(sys.argv) == 2 and sys.argv[1] == "check":
             sys.exit(cmd_check())
+        if len(sys.argv) == 2 and sys.argv[1] == "ping":
+            sys.exit(cmd_ping())
         print(__doc__)
         sys.exit(2)
     except SystemExit:
