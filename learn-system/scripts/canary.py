@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""金丝雀看门狗（2026-12-01 定稿第 5 件最小版，本机版）。
+
+背景：QQ 监控瞎了 7 小时没人知道（S11）——定时任务死了/没跑，必须有东西出声。
+做法：关键定时任务每次跑完在 data/canary_stamps.json 留一个时间戳；
+看门狗按预期周期核对，超时或从没跑过就非零退出并逐项打印，
+由看门狗 cron 把缺项报到主聊天。全绿时只打印一行。
+
+覆盖边界（明说）：本机看门狗只能发现「机器还活着、任务死了」；
+整机/VM 死了它跟着一起死——那一层要外部托管心跳（Healthchecks），
+需 Ben 邮箱注册账号，未做，见定稿第四节。
+
+用法:
+  canary.py stamp <job-id>     任务收尾时留戳
+  canary.py check              核对全部预期任务，缺项退出码 1
+"""
+import json
+import sys
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+BASE = Path(__file__).resolve().parent.parent
+TZ = ZoneInfo("Asia/Shanghai")
+STAMPS = BASE / "data/canary_stamps.json"
+
+# job-id -> 最长允许间隔（小时）。留了宽限：日任务 26h、周任务 8 天、小时任务 3h。
+EXPECTED = {
+    "dashboard-sync": 3,
+    "daily-closing-check": 26,
+    "daily-todo-refresh": 26,
+    "dagang-2027-watch": 26,
+    "weekly-backup-learn-db": 24 * 8,
+    "weekly-memory-tidy": 24 * 8,
+}
+
+
+def load_stamps() -> dict:
+    if STAMPS.exists():
+        try:
+            return json.loads(STAMPS.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+    return {}
+
+
+def cmd_stamp(job: str) -> int:
+    if job not in EXPECTED:
+        print(f"[失败] 未登记的任务 {job}，先在 EXPECTED 里登记预期周期", file=sys.stderr)
+        return 1
+    stamps = load_stamps()
+    stamps[job] = datetime.now(TZ).isoformat(timespec="seconds")
+    STAMPS.write_text(json.dumps(stamps, ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"[金丝雀] {job} 已留戳 {stamps[job]}")
+    return 0
+
+
+def cmd_check() -> int:
+    now = datetime.now(TZ)
+    stamps = load_stamps()
+    dead = []
+    for job, max_h in EXPECTED.items():
+        raw = stamps.get(job)
+        if not raw:
+            dead.append(f"{job}: 从没留过戳（没跑过，或还没接入留戳）")
+            continue
+        try:
+            last = datetime.fromisoformat(raw)
+        except Exception:
+            dead.append(f"{job}: 时间戳读不出来（{raw}）")
+            continue
+        age_h = (now - last).total_seconds() / 3600
+        if age_h > max_h:
+            dead.append(f"{job}: 已 {age_h:.1f} 小时没跑（上限 {max_h} 小时，上次 {raw}）")
+    if dead:
+        print(f"[金丝雀报警] {len(dead)} 个定时任务疑似死了/没跑:")
+        for d in dead:
+            print(" -", d)
+        return 1
+    print(f"[金丝雀] {len(EXPECTED)} 个定时任务都活着（{now.isoformat(timespec='seconds')}）")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 3 and sys.argv[1] == "stamp":
+            sys.exit(cmd_stamp(sys.argv[2]))
+        if len(sys.argv) == 2 and sys.argv[1] == "check":
+            sys.exit(cmd_check())
+        print(__doc__)
+        sys.exit(2)
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"[失败] canary 自身异常: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2)

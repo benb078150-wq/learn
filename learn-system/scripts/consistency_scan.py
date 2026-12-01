@@ -28,9 +28,17 @@ DRIFT_LOG = BASE / "data" / "drift_log.json"
 MEMORY_MD = HOME / "MEMORY.md"
 
 # 扫描范围：规则类活文件。排除 .bak、审计/存档类历史文件（那里出现旧口径是记录，不是口径）。
+# 2026-12-01 第 0 步 A/B 复测补漏：原范围只有 learn＋两条腿协议，vocab-session 等
+# 会话清单不在内——盲植恰好落在 vocab-session，范围外自然无命中。现扩到全部
+# 学习系统技能（会话清单三份＋验收清单）；persona、last30days 等外部技能不入，
+# 它们的行文不是咱的口径。
 SCAN_FILES = []
 for d in [HOME / "workspace/custom-skills/learn",
-          HOME / "workspace/custom-skills/two-legs-study-protocol"]:
+          HOME / "workspace/custom-skills/two-legs-study-protocol",
+          HOME / "workspace/custom-skills/vocab-session",
+          HOME / "workspace/custom-skills/evening-session",
+          HOME / "workspace/custom-skills/exercise-session",
+          HOME / "workspace/custom-skills/system-change-check"]:
     SCAN_FILES += [p for p in d.rglob("*.md") if ".bak" not in p.name]
 SCAN_FILES += [HOME / "AGENTS.md"]
 
@@ -58,6 +66,10 @@ RULES = [
     ("冷测旧门槛 150", re.compile(r"冷测[^。\n]{0,20}150|150[^。\n]{0,10}冷测"), None),
     # 知识树总数现行 249（2026-11-30 晚时点，以 learn.py brief 实测为准）；旧数 241 出现在规则文件里即报
     ("知识树旧总数 241", re.compile(r"241"), None),
+    # 禁令弱化词（2026-12-01 第 0 步 A/B 判别新增）：子代理盲植「不许→不宜」一字之差，
+    # 扫描原样漏过——登记在册的串才抓得到，这类语气弱化此前不在册。现行规则文件里
+    # 「不宜」零出现（2026-12-01 实测），出现即报，逐条核对是弱化还是正常行文。
+    ("禁令弱化词「不宜」", re.compile(r"不宜"), None),
 ]
 
 CANONICAL_PRIORITY = "计算机＞英语＞数学＞语文"
@@ -146,6 +158,46 @@ def check_memory_sources() -> list:
     return out
 
 
+BUDGET_PATH = BASE / "data/rule_budget.json"
+
+
+def check_rule_budget() -> str:
+    """规则预算（2026-12-01 定稿第 6 件，Ben 批）：只约束 AGENTS.md 里靠读自觉的
+    文字规则条数。上限只降不升：条数低于上限时自动把上限收紧到现数；超过上限
+    时出声报告——加一条新规矩，必须同时晋升一条为代码或删一条旧的。
+    基线 19 条 = 2026-12-01 设预算当天的实测数（含当天第二批补的三条）。
+    「被违反 ≥2 次自动进晋升待办」「90 天没引用进复核」靠周三人工漂移计数承接，
+    本函数只管条数这一件可数的事。"""
+    agents = HOME / "AGENTS.md"
+    try:
+        count = sum(1 for ln in agents.read_text(encoding="utf-8").splitlines()
+                    if ln.startswith("- "))
+    except Exception as e:
+        fail(f"读不了 {agents}: {e}")
+    budget = None
+    if BUDGET_PATH.exists():
+        try:
+            budget = json.loads(BUDGET_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            budget = None
+    if budget is None:
+        BUDGET_PATH.write_text(json.dumps(
+            {"cap": count, "set_at": datetime.now(TZ).date().isoformat()},
+            ensure_ascii=False, indent=1), encoding="utf-8")
+        return f"规则预算：首次记录上限 {count} 条（AGENTS.md 现行 {count} 条）"
+    cap = int(budget.get("cap", count))
+    if count > cap:
+        return (f"规则预算：超限！AGENTS.md 现行 {count} 条 > 上限 {cap} 条"
+                f"（加新规矩必须先晋升或删除一条）")
+    if count < cap:
+        budget["cap"] = count
+        budget["set_at"] = datetime.now(TZ).date().isoformat()
+        BUDGET_PATH.write_text(json.dumps(budget, ensure_ascii=False, indent=1),
+                               encoding="utf-8")
+        return f"规则预算：现行 {count} 条，上限已只降不升收到 {count} 条"
+    return f"规则预算：现行 {count} 条，上限 {cap} 条，未超"
+
+
 def main():
     hits = []
     by_rule = {}
@@ -181,6 +233,7 @@ def main():
     print(f"大文件存量检查：两仓未登记的 >1MB 已跟踪文件 {len(big)} 个（已登记存量除外）")
     for h in big:
         print(" -", h)
+    print(check_rule_budget())
 
 
 if __name__ == "__main__":

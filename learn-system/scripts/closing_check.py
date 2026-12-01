@@ -9,6 +9,9 @@
   到期未清的缺项重新阻塞。故障（源真不可用）单列横幅，不占 owe 上限。
 - 最终逃生口只有 Ben 本人一句「今天先学，账记着」（reason=ben_deferred），原话记进 note。
 - 脚本自身异常必须非零退出（main 里兜底），不许静默装正常。
+- 对账后顺手刷新仪表盘导出（2026-12-01 降单路）：只跑 dashboard_export.py
+  刷新 dashboard.json，复习空间同步只走 dashboard-sync 定时路；导出失败退出码 2。
+  对账本仍只读（导出本身也只读账本）。
 
 用法:
   closing_check.py [YYYY-MM-DD]        对账（默认今天，Asia/Shanghai）
@@ -138,6 +141,24 @@ def run_checks(day: str):
     return gaps, faults
 
 
+def refresh_dashboard_export() -> bool:
+    """收尾顺手刷新仪表盘导出（2026-12-01 降单路，定稿第一批第 4 件）。
+
+    复习空间只走 dashboard-sync 定时路同步，收尾不再手动 syncDashboard；
+    这里只跑同一条导出命令把 data/dashboard.json 刷到最新，定时路下轮带走。
+    导出失败必须出声：打印失败行并返回 False，调用方按故障计。
+    """
+    import subprocess
+    r = subprocess.run([sys.executable, str(BASE / "scripts/dashboard_export.py")],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode == 0:
+        print("[导出刷新] dashboard.json 已刷新，待定时同步带走")
+        return True
+    tail = (r.stderr or r.stdout or "").strip().splitlines()
+    print(f"[故障] 仪表盘导出刷新失败（退出码 {r.returncode}）: {tail[-1] if tail else '无输出'}")
+    return False
+
+
 def cmd_check(day: str) -> int:
     now = now_local()
     gaps, faults = run_checks(day)
@@ -147,24 +168,29 @@ def cmd_check(day: str) -> int:
         print(f"[故障] {f}（源不可用，附探针证据如上；故障不占 owe 上限）")
     if not gaps:
         print(f"[对账] {day} 无缺项" + (f"；故障 {len(faults)} 条见上" if faults else ""))
-        return 0 if not faults else 1
-    uncovered = []
-    for g in gaps:
-        owe = next((o for o in live if o.get("check") == g["check"]), None)
-        if owe:
-            print(f"[owe 覆盖] {g['check']}: {g['detail']}（原因 {owe['reason']}，到期 {owe['expires_at']}）")
+        code = 0 if not faults else 1
+    else:
+        uncovered = []
+        for g in gaps:
+            owe = next((o for o in live if o.get("check") == g["check"]), None)
+            if owe:
+                print(f"[owe 覆盖] {g['check']}: {g['detail']}（原因 {owe['reason']}，到期 {owe['expires_at']}）")
+            else:
+                uncovered.append(g)
+                print(f"[缺项] {g['check']}: {g['detail']}")
+        if len(live) > OWE_MAX_ACTIVE:
+            print(f"[失败] 活 owe 有 {len(live)} 条，超过上限 {OWE_MAX_ACTIVE} 条", file=sys.stderr)
+            code = 1
+        elif uncovered:
+            print(f"[对账] {day} 有 {len(uncovered)} 项未覆盖缺项，收尾不放行；"
+                  f"处理：补账，或 closing_check.py owe <check> <原因码> [备注] 记 owe", file=sys.stderr)
+            code = 1
         else:
-            uncovered.append(g)
-            print(f"[缺项] {g['check']}: {g['detail']}")
-    if len(live) > OWE_MAX_ACTIVE:
-        print(f"[失败] 活 owe 有 {len(live)} 条，超过上限 {OWE_MAX_ACTIVE} 条", file=sys.stderr)
-        return 1
-    if uncovered:
-        print(f"[对账] {day} 有 {len(uncovered)} 项未覆盖缺项，收尾不放行；"
-              f"处理：补账，或 closing_check.py owe <check> <原因码> [备注] 记 owe", file=sys.stderr)
-        return 1
-    print(f"[对账] {day} 缺项均有 owe 覆盖，放行")
-    return 0
+            print(f"[对账] {day} 缺项均有 owe 覆盖，放行")
+            code = 0
+    if not refresh_dashboard_export():
+        return 2
+    return code
 
 
 def cmd_owe(check: str, reason: str, note: str) -> int:
