@@ -242,18 +242,45 @@ def cmd_today(new_count=14):
         # 负数会让切片 window[:-5] 反而吐出一大批新词、刹车阀被绕过（审计 K9）
         fail(f"today 的新词数不能是负数: {new_count}")
     eff_new = max(0, min(new_count, valve))
-    pool = [r[0] for r in con.execute(
-        "SELECT word FROM words WHERE introduced=0 ORDER BY tier")]
-    random.shuffle(due)
-    window = pool[:60]
-    random.shuffle(window)
-    new = window[:eff_new]
+    # 当日名单落盘（2026-12-01 修复）：旧版 today 只抽不存，名单每次调用重抽，
+    # 且 grade 的引入门控（审计 K10）要求 introduced=1、只有 grade 自己会置 1，
+    # 新词永远评不上分。改为：抽到的名单存 today_picks 并当场置 introduced，
+    # 同一天重复调用 today 返回同一份名单。
+    con.execute("CREATE TABLE IF NOT EXISTS today_picks "
+                "(date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))")
+    saved_new = [r[0] for r in con.execute(
+        "SELECT word FROM today_picks WHERE date=? AND kind='new'", (today,))]
+    if saved_new:
+        new = saved_new
+    else:
+        pool = [r[0] for r in con.execute(
+            "SELECT word FROM words WHERE introduced=0 ORDER BY tier")]
+        window = pool[:60]
+        random.shuffle(window)
+        new = window[:eff_new]
+        for w in new:
+            con.execute("INSERT OR IGNORE INTO today_picks VALUES (?,?, 'new')",
+                        (today, w))
+            con.execute("UPDATE words SET introduced=1, due=? "
+                        "WHERE word=? AND introduced=0", (today, w))
     # 反向卡限流：只给真题层1（真题出现 ≥3 年）词开，每天新开 ≤10 张（第五轮审计由 6 放宽）
-    rev_pool = [r[0] for r in con.execute(
-        "SELECT word FROM words WHERE introduced=1 AND rev_introduced=0 AND tier=1")]
+    saved_rev = [r[0] for r in con.execute(
+        "SELECT word FROM today_picks WHERE date=? AND kind='rev_new'", (today,))]
+    if saved_rev:
+        rev_new = saved_rev
+    else:
+        rev_pool = [r[0] for r in con.execute(
+            "SELECT word FROM words WHERE introduced=1 AND rev_introduced=0 AND tier=1")]
+        random.shuffle(rev_pool)
+        rev_new = rev_pool[:10]
+        for w in rev_new:
+            con.execute("INSERT OR IGNORE INTO today_picks VALUES (?,?, 'rev_new')",
+                        (today, w))
+            con.execute("UPDATE words SET rev_introduced=1, rev_due=? "
+                        "WHERE word=? AND rev_introduced=0", (today, w))
+    con.commit()
+    random.shuffle(due)
     random.shuffle(rev_due)
-    random.shuffle(rev_pool)
-    rev_new = rev_pool[:10]
     print(json.dumps({"due_reviews": due, "new_words": new,
                       "rev_due": rev_due, "rev_new": rev_new,
                       "valve_cap": valve, "due_count": len(due),
