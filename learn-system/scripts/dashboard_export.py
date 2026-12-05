@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """把 learn 账本 + 单词账本导出成一份仪表盘快照 JSON（复习空间同步用）。
 
-数据来源：learn.py brief / vocab.py stats / vocab.py today / learn.py due，
-并解析 data/snapshots/status.md 的知识点清单。导出前会先跑 learn.py snap
+数据来源：learn.py brief / vocab.py stats / vocab.py today --peek / learn.py due，
+并解析 data/snapshots/status.md 的知识点清单；一模成绩直读 learning.db 的
+metrics 表（只读连接，不写账本）。导出前会先跑 learn.py snap
 重刷快照文件（派生文件）；不写任何账本表。
 失败口径（2026-11-29 审计 K1）：任一子命令失败、或任一关键数字解析不到，
 整个导出报错退出（退出码 1、原因打到 stderr），不许把失败吞成 0 或默认值
@@ -11,9 +12,10 @@
 """
 import json
 import re
+import sqlite3
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -35,11 +37,29 @@ TARGET = {
 CALENDAR = [
     {"name": "一模", "date": "2026-11-27", "note": "11-27/28 两天"},
     {"name": "元旦假期", "date": "2027-01-01", "note": "01-01 至 01-03"},
+    {"name": "建档立卡申请截止", "date": "2027-01-04", "note": "官方通知：01-04 前向生源高校申请（只涉及建档立卡考生）"},
     {"name": "二模", "date": "2027-01-13", "note": "01-13/14 两天"},
     {"name": "春节假期", "date": "2027-01-29", "note": "01-29 至 02-13，层3 清仓段"},
+    {"name": "校荐生学校报送", "date": "2027-02-18", "note": "02-18/19 学校报送校荐生名单；校荐资格＝综合素质测评同年级同专业前 60%"},
+    {"name": "自荐生报名截止", "date": "2027-02-22", "note": "02-22 前报名；专业测试 02-25 至 03-03"},
     {"name": "三模", "date": "2027-02-22", "note": "02-22/23 两天"},
-    {"name": "专升本正考", "date": "2027-03-27", "note": "03-27/28，以官方通知为准"},
+    {"name": "全省统一报名", "date": "2027-03-09", "note": "03-09 至 03-11 在 zsb.sdzk.cn 填报并缴费"},
+    {"name": "专升本正考", "date": "2027-03-27", "note": "03-27/28，官方通知已确认；准考证打印时间尚未公布"},
 ]
+
+# 2027 版大纲对账结论（2026-11-30 逐条对比 2026 版，报告存 goals/goal/files/2027大纲对比报告-2026-11-30.md）。
+# 这里是展示副本，原文出处是报告文件；报告更新时同步改这里。
+SYLLABUS_2027 = {
+    "title": "2027 版大纲（2026-11-30 发布）",
+    "summary": "四科题型与分值结构不变；实质变化集中在语文篇目、高数 2 处升级、计算机 3 处，英语零变化。知识树已按新大纲调整完（2026-11-30 落账）。",
+    "items": [
+        {"name": "英语", "detail": "零实质变化。写作第 4 条仍是「格式恰当」（不是「格式正确」），书信口径继续。"},
+        {"name": "语文", "detail": "正文要求零变化；文言篇目删 5 增 5、总数仍 25。删：邹忌讽齐王纳谏、秋水、鸿门宴、张中丞传后叙、小翠。增：庖丁解牛、屈原列传（节选）、苏武传（节选）、兰亭集序、师说。"},
+        {"name": "高等数学（一）", "detail": "反常积分由「理解概念」升为「会求值」；数项级数新增「会求级数的和」。按大纲层级练：动手算。"},
+        {"name": "计算机", "detail": "算法点名枚举、贪心、分治并升为「掌握」；隐私保护与虚假信息辨别升为「掌握」；新一代信息技术新增人工智能在自然语言处理、计算机视觉的应用（了解）。考试环境不变：Windows 10 + Office 2016。"},
+        {"name": "还没定的", "detail": "计算机多选给分两版大纲都没写，仍未核实；准考证打印时间未公布（另文公布），每天自动盯着，公布了就报。"},
+    ],
+}
 
 
 def fail(msg):
@@ -58,6 +78,70 @@ def run(args):
         err = (out.stderr or "").strip().splitlines()
         fail(f"子命令 {' '.join(args)} 退出码 {out.returncode}: {err[-1] if err else '无 stderr'}")
     return out.stdout or ""
+
+
+# 一模成绩 metric 名与 TARGET 科目名的对照（metric 落账口径用短名，
+# TARGET 用全名）。分数本身一律从 metrics 现读，不许在本文件写死——
+# 写死就会和账本脱节（AGENTS.md「数字不写死」）；缺任何一条按没取到
+# 报错，不许拿 0 或旧基线顶上（R3/K1 口径）。
+MOCK_EXAM_METRICS = {
+    "total": "一模成绩-总分",
+    "subjects": {
+        "高等数学": "一模成绩-数学",
+        "英语": "一模成绩-英语",
+        "计算机": "一模成绩-计算机",
+        "语文": "一模成绩-语文",
+    },
+}
+
+
+def read_mock_exam():
+    """从 learning.db metrics 读一模成绩，拼成目标账旁边的成绩段。
+
+    只带总分、总差距和四科分数（科目名→分数）：目标分页面从 target
+    段按科目名对齐现算（与总览 hero 的差距算法同路），不在这里重复
+    携带——core 段有 6000 字节上限（dashboard_parts），成绩段必须
+    精简，否则整段切不开、每小时同步会断。"""
+    db = BASE / "data" / "learning.db"
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10.0)
+        try:
+            rows = {name: value for name, value in con.execute(
+                "SELECT name, value FROM metrics WHERE name LIKE '一模成绩-%'")}
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        fail(f"learning.db metrics 读不到一模成绩：{e}")
+    wanted = [MOCK_EXAM_METRICS["total"], *MOCK_EXAM_METRICS["subjects"].values()]
+    missing = [n for n in wanted if n not in rows]
+    if missing:
+        fail(f"metrics 里缺一模成绩条目 {missing}，成绩段没取全，导出中止（不许拿 0 顶替）")
+
+    def num(name):
+        v = rows[name]
+        return int(v) if float(v).is_integer() else v
+
+    total = num(MOCK_EXAM_METRICS["total"])
+    scores = {subj_name: num(metric_name)
+              for subj_name, metric_name in MOCK_EXAM_METRICS["subjects"].items()}
+    return {
+        "name": "一模",
+        "total": total,
+        "gap": TARGET["total"] - total,
+        "scores": scores,
+    }
+
+
+def next_review_date() -> str:
+    """下一次半月复盘日期：锚点 2026-12-04 19:30 起每 336 小时一轮
+    （与 biweekly-plan-review 任务书一致）。写死日期 12-05 即过期，
+    故每次导出现算（2026-12-03 盲检 B5 修）。"""
+    anchor = datetime(2026, 12, 4, 19, 30, tzinfo=TZ)
+    nxt = anchor
+    now = datetime.now(TZ)
+    while nxt <= now:
+        nxt += timedelta(hours=336)
+    return nxt.strftime("%Y-%m-%d")
 
 
 def parse_kps():
@@ -154,7 +238,10 @@ def main():
     kps = parse_kps()
     binfo = parse_brief(brief)
     vtotal, vtiers = parse_vocab_stats(run(["scripts/vocab.py", "stats"]))
-    today_raw = run(["scripts/vocab.py", "today"])
+    # 必须用 --peek（只读）：直接调 today 会锁当日名单并置 introduced，
+    # 每小时同步等于每天偷偷引入 14 个新词，还会让 closing_check 在没学习的日子
+    # 误报 vocab_picks_ungraded（2026-12-03 盲检 B1/B1-a，副本复现）。
+    today_raw = run(["scripts/vocab.py", "today", "--peek"])
     try:
         vtoday = json.loads(today_raw)
     except Exception:
@@ -172,9 +259,16 @@ def main():
     kp_due_count = len([ln for ln in due_raw.splitlines()
                         if ln.strip().startswith("-") and "（未学习）" not in ln])
 
+    # 快照瘦身（Ben 2026-12-03 定）：by_subject 每条不再重复写 subject
+    # （分组键就是科目名，页面按键分组、只读 title 与有值的 next_review），
+    # next_review 为空时整个字段不写。原样全量约 31KB，卡在同步通道的
+    # 体积临界点上时过时不过；瘦身后约 22KB。页面显示一字不变。
     by_subject = {}
     for kp in kps:
-        by_subject.setdefault(kp["subject"], []).append(kp)
+        item = {"status": kp["status"], "title": kp["title"]}
+        if kp["next_review"]:
+            item["next_review"] = kp["next_review"]
+        by_subject.setdefault(kp["subject"], []).append(item)
     status_counts = {}
     for kp in kps:
         status_counts[kp["status"]] = status_counts.get(kp["status"], 0) + 1
@@ -187,7 +281,9 @@ def main():
     snapshot = {
         "generated_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
         "target": TARGET,
+        "mock_exam": read_mock_exam(),
         "calendar": calendar,
+        "syllabus_2027": SYLLABUS_2027,
         "kp": {
             "total": len(kps),
             "status_counts": status_counts,
@@ -221,8 +317,8 @@ def main():
             {"name": "每月两件", "detail": "单词冷测 1 次 + 大作文整篇限时 1 次；半月复盘查日期，超四周没做排进下一周"},
         ],
         "governance": [
-            {"name": "半月复盘", "detail": "下一次 2026-12-04 晚，Muse 拉数据出调整单，Ben 拍板才改"},
-            {"name": "大纲盯守", "detail": "每天早晨自动查省考试院，2027 大纲一出自动对账"},
+            {"name": "半月复盘", "detail": f"下一次 {next_review_date()} 晚，Muse 拉数据出调整单，Ben 拍板才改"},
+            {"name": "大纲盯守", "detail": "2027 大纲已发布并对账完（2026-11-30）；现在每天盯准考证打印时间与招生后续通知，公布了就报"},
             {"name": "备份", "detail": "每周三中午自动备份账本 + 导出离线单词包"},
             {"name": "断档盯守", "detail": "48 小时无学习动静询问一次；满 3 天自动省电模式"},
         ],

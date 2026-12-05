@@ -8,7 +8,8 @@
 
 覆盖边界（明说）：本机看门狗只能发现「机器还活着、任务死了」；
 整机/VM 死了它跟着一起死——那一层要外部托管心跳（Healthchecks），
-需 Ben 邮箱注册账号，未做，见定稿第四节。
+已建：muse-canary，2026-12-01 Ben 注册账号后接入，首心跳 up，
+周期 12h＋宽限 3h，报警到 Ben 的 Gmail。
 
 用法:
   canary.py stamp <job-id>     任务收尾时留戳
@@ -31,12 +32,16 @@ TZ = ZoneInfo("Asia/Shanghai")
 STAMPS = BASE / "data/canary_stamps.json"
 
 # job-id -> 最长允许间隔（小时）。留了宽限：日任务 26h、周任务 8 天、小时任务 3h。
+# 例外（2026-12-03 Ben 拍板，盲检待裁 B7「只补两项」落地）：daily-closing-check
+# 与 weekly-backup-learn-db 是 Ben 点名补盯的两项（静默失败后果最重：对账是兜底、
+# 备份挂了没人知道），容忍按各自周期 1.5 倍——日任务 24h×1.5=36h、周任务
+# 168h×1.5=252h。其余任务维持原宽限，不再扩围。
 EXPECTED = {
     "dashboard-sync": 3,
-    "daily-closing-check": 26,
+    "daily-closing-check": 36,
     "daily-todo-refresh": 26,
     "dagang-2027-watch": 26,
-    "weekly-backup-learn-db": 24 * 8,
+    "weekly-backup-learn-db": 252,
     "weekly-memory-tidy": 24 * 8,
 }
 

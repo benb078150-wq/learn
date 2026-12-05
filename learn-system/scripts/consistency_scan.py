@@ -41,9 +41,14 @@ for d in [HOME / "workspace/custom-skills/learn",
           HOME / "workspace/custom-skills/system-change-check"]:
     SCAN_FILES += [p for p in d.rglob("*.md") if ".bak" not in p.name]
 SCAN_FILES += [HOME / "AGENTS.md"]
+# 仓库根 README 在活机上只存在于 GitHub 推送暂存区（learn-system 在仓库里是
+# 子目录、本机仓库根没有 README），2026-12-04 外部审阅 P3-1 指出它漏扫、
+# 旧数字（241 等）逃过规则——按同一 HOME 路径基准纳入扫描。
+SCAN_FILES += [HOME / "workspace/github-upload-staging/learn-/README.md"]
 
 PROTOCOL = HOME / "workspace/custom-skills/two-legs-study-protocol/SKILL.md"
 COMPUTER_MD = HOME / "workspace/custom-skills/learn/subjects/computer.md"
+EXERCISE_MD = HOME / "workspace/custom-skills/exercise-session/SKILL.md"
 
 
 def fail(msg):
@@ -70,6 +75,9 @@ RULES = [
     # 扫描原样漏过——登记在册的串才抓得到，这类语气弱化此前不在册。现行规则文件里
     # 「不宜」零出现（2026-12-01 实测），出现即报，逐条核对是弱化还是正常行文。
     ("禁令弱化词「不宜」", re.compile(r"不宜"), None),
+    # 判题门流程原文只在 exercise-session 技能（2026-12-01 建门时定，单一出处）；
+    # 其他规则文件再出现「判题门」就是复述回潮
+    ("判题门流程复述（单一出处违规）", re.compile(r"判题门"), {str(EXERCISE_MD)}),
 ]
 
 CANONICAL_PRIORITY = "计算机＞英语＞数学＞语文"
@@ -198,6 +206,40 @@ def check_rule_budget() -> str:
     return f"规则预算：现行 {count} 条，上限 {cap} 条，未超"
 
 
+def check_schema_dup(src: str = None) -> list:
+    """learn.py 建表定义双份比对哨兵（2026-12-02 Ben 批：先不合一，加检查盯着）。
+    connect() 里与 SCHEMA 常量里各有一份 stuck_points / metrics / archive_log 的
+    建表定义，靠手工同步；本检查逐字段比对两份，不一致就出声。哪天真要动
+    learn.py 建表代码时再顺手合一，合一后本检查自然失效（找不到双份即报错，
+    提醒删哨兵）。"""
+    if src is None:
+        target = BASE / "scripts/learn.py"
+        try:
+            src = target.read_text(encoding="utf-8")
+        except Exception as e:
+            fail(f"读不了 {target}: {e}")
+    if "SCHEMA = " not in src:
+        return ["learn.py 里找不到 SCHEMA 常量（双份结构已变，哨兵需复核）"]
+    head, tail = src.split("SCHEMA = ", 1)
+
+    def grab(text, table):
+        m = re.search(r"CREATE TABLE IF NOT EXISTS " + table + r" \((.*?)\);",
+                      text, re.S)
+        if not m:
+            return None
+        return [c.strip().rstrip(",") for c in m.group(1).strip().split("\n")
+                if c.strip()]
+
+    out = []
+    for t in ["stuck_points", "metrics", "archive_log"]:
+        a, b = grab(head, t), grab(tail, t)
+        if a is None or b is None:
+            out.append(f"learn.py 表 {t}：双份有一份找不到（connect 侧 {a is not None}，SCHEMA 侧 {b is not None}）")
+        elif a != b:
+            out.append(f"learn.py 表 {t}：connect() 与 SCHEMA 两份定义不一致（connect {len(a)} 列，SCHEMA {len(b)} 列）")
+    return out
+
+
 def main():
     hits = []
     by_rule = {}
@@ -234,6 +276,13 @@ def main():
     for h in big:
         print(" -", h)
     print(check_rule_budget())
+    dup = check_schema_dup()
+    if dup:
+        print(f"建表双份比对：不一致 {len(dup)} 处（learn.py 两份定义已漂移，择期合一）")
+        for h in dup:
+            print(" -", h)
+    else:
+        print("建表双份比对：connect() 与 SCHEMA 三张重复表定义一致")
 
 
 if __name__ == "__main__":

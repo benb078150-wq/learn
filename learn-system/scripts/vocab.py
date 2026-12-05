@@ -5,6 +5,12 @@
   vocab.py build <wordlist.txt>   建库（去重、配释义）
   vocab.py stats                  总量/新词/到期统计
   vocab.py today [new_count]      今日队列：到期复习 + 新词（只给词，不给义）
+                                 新词日定额不写在代码里：不带参数时读
+                                 data/new_word_quota.json（唯一真源，温度计调额
+                                 只改那个文件）；带参数为临时显式覆盖
+  vocab.py today --peek          只读版今日队列：算同样的到期/刹车阀/新词额度，
+                                 但不锁名单、不置 introduced（供 dashboard_export 等
+                                 只读调用；直接调 today 会写库，见 2026-12-03 盲检 B1）
   vocab.py reveal <word>          查某词释义（回忆后揭晓用）
   vocab.py grade <word> <1-4>     评分：1忘了 2模糊 3想起 4秒答，FSRS 排下次
   vocab.py grade-rev <word> <1-4> 反向卡（中→英）评分，命令是连字符 grade-rev
@@ -17,6 +23,7 @@
 """
 import csv
 import json
+import os
 import sqlite3
 import sys
 from datetime import date, datetime, timedelta, timezone
@@ -31,8 +38,58 @@ def today_local() -> date:
     return datetime.now(TZ).date()
 
 BASE = Path(__file__).resolve().parent.parent
-DB = BASE / "data" / "vocab.db"
 ECDICT = BASE / "data" / "dict" / "ecdict.csv"
+
+
+def db_path() -> Path:
+    """词库路径唯一出口（与 learn.py 的 LEARN_DB 同款逃生口）：环境变量
+    VOCAB_DB 指向临时库时，演练/回归不碰真实词库与 review_log 流水
+    （2026-12-04 外部审阅 P1-2，此前路径写死、隔离物理不可执行）。
+    全部 sqlite3.connect 只许走这里，不许再写死路径。"""
+    p = os.environ.get("VOCAB_DB")
+    return Path(p) if p else BASE / "data" / "vocab.db"
+
+
+QUOTA_PATH = BASE / "data" / "new_word_quota.json"
+QUOTA_BAK_PATH = BASE / "data" / "new_word_quota.json.bak"
+
+
+def _read_quota_file(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data.get("effective_date"):
+        raise ValueError("缺 effective_date 字段")
+    n = data.get("new_words_per_day")
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        raise ValueError("new_words_per_day 必须是非负整数")
+    return data
+
+
+def load_new_word_quota() -> int:
+    """新词日定额唯一出处：data/new_word_quota.json（2026-12-05 立）。
+    温度计调额（协议第十二节③）时只改那个文件的 new_words_per_day 与
+    effective_date（并记 learn 的 metric「温度计调额」、另存一份 .bak），
+    不许再改代码里的数——事故根源：2026-12-03 温度计裁定 14→12、12-05 晨
+    metric 已落账，但 today 的定额写死 14、工具不读裁定，当天照发 14 个。
+    读坏时按 quota_sync 同款纪律：回退 .bak 上一版写回并报错非零退出，
+    绝不回落某个默认数假装正常。"""
+    try:
+        return _read_quota_file(QUOTA_PATH)["new_words_per_day"]
+    except Exception as e:
+        restored = None
+        if QUOTA_BAK_PATH.exists():
+            try:
+                bak = _read_quota_file(QUOTA_BAK_PATH)
+                QUOTA_PATH.write_text(
+                    json.dumps(bak, ensure_ascii=False, indent=1),
+                    encoding="utf-8")
+                restored = bak["new_words_per_day"]
+            except Exception:
+                restored = None
+        if restored is not None:
+            fail(f"新词定额配置 {QUOTA_PATH.name} 损坏（{e}），已从 .bak 回退"
+                 f"上一版（定额 {restored}）写回；本次退出，重跑即可")
+        fail(f"新词定额配置 {QUOTA_PATH.name} 读不出来（{e}）且无可用 .bak，"
+             f"不许回落默认定额假装正常")
 sys.path.insert(0, str(BASE / ".venv" / "lib"))
 _venv_lib = BASE / ".venv" / "lib"
 if _venv_lib.exists():
@@ -57,7 +114,7 @@ def _verify_grade(word, card_col, due_col, card_json, due, direction, rating, re
     """写入回读门（2026-12-01 定稿第一批）：评分提交后另开连接从盘回读，
     核对卡片 JSON、到期日与 review_log 流水；对不上立即非零退出报错，
     不许再出现『命令说记上了、库里没有』的静默丢失。"""
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     row = con.execute(f"SELECT {card_col}, {due_col} FROM words WHERE word=?", (word,)).fetchone()
     if not row:
         con.close()
@@ -76,7 +133,7 @@ def _verify_grade(word, card_col, due_col, card_json, due, direction, rating, re
 
 def _verify_today(today, new, rev_new):
     """today 回读门：名单落盘与引入标记提交后回读核对（K10 死锁的正面防线）。"""
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     bad = []
     for w in new:
         r = con.execute("SELECT introduced FROM words WHERE word=?", (w,)).fetchone()
@@ -163,7 +220,7 @@ def cmd_build(path):
     lines = [l.strip().lower() for l in open(path, encoding="utf-8") if l.strip()]
     words = list(dict.fromkeys(lines))
     d = load_ecdict()
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     con.execute(
         "CREATE TABLE IF NOT EXISTS words (word TEXT PRIMARY KEY, phonetic TEXT, "
         "meaning TEXT, fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, "
@@ -190,7 +247,7 @@ def cmd_build(path):
 
 
 def cmd_migrate():
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     cols = [r[1] for r in con.execute("PRAGMA table_info(words)")]
     for col, ddl in [
         ("example", "ALTER TABLE words ADD COLUMN example TEXT"),
@@ -228,14 +285,16 @@ def cmd_enrich():
     items = data if isinstance(data, list) else [data]
     if not items:
         fail("enrich 收到空数组，没有要存的词")
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     done = []
     for item in items:
         if not isinstance(item, dict) or not item.get("word"):
             con.close()
             fail("enrich 每条都要有 word 字段")
         # 只更新这次给了的字段：缺 example/hook 时不许拿空串覆盖已存的例句钩子
-        fields = {k: item[k] for k in ("example", "hook") if item.get(k) is not None}
+        # 只更新这次给了非空值的字段：空串也不许覆盖已存的例句/钩子
+        # （注释原意如此，但旧代码只排除了 None，"" 会把已存内容抹掉）
+        fields = {k: item[k] for k in ("example", "hook") if item.get(k)}
         if not fields:
             con.close()
             fail(f"enrich 至少要给 example 或 hook 一个字段（{item['word']}）")
@@ -247,7 +306,10 @@ def cmd_enrich():
             fail(f"词库里没有 {item['word']}，例句和钩子没存上（整批未提交）")
         done.append((item["word"].lower(), fields))
     con.commit()
-    # 回读门：逐词回读核对刚写入的字段
+    con.close()
+    # 回读门：提交后另开连接从盘回读逐词核对（与 _verify_grade 同口径；
+    # 复用原连接等于在自己的事务视图里自证，2026-12-04 外部审阅 P1-6）
+    con = sqlite3.connect(db_path(), timeout=10.0)
     for word, fields in done:
         cols = ", ".join(fields.keys())
         row = con.execute(f"SELECT {cols} FROM words WHERE word=?", (word,)).fetchone()
@@ -271,7 +333,7 @@ def _parse_rating(rating):
 
 
 def cmd_stats():
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     total = con.execute("SELECT COUNT(*) FROM words").fetchone()[0]
     intro = con.execute("SELECT COUNT(*) FROM words WHERE introduced=1").fetchone()[0]
     today = today_local().isoformat()
@@ -292,9 +354,18 @@ def cmd_stats():
         print(f"{name}：共 {tt}，已学 {ti}，未学 {tt - ti}")
 
 
-def cmd_today(new_count=14):
+def cmd_today(new_count=None, peek=False):
     import random
-    con = sqlite3.connect(DB)
+    if new_count is None:
+        # 定额走配置唯一真源（data/new_word_quota.json）；命令行显式传参
+        # 才是临时覆盖。刹车阀仍在下面按负载压这个定额，两层分开。
+        new_count = load_new_word_quota()
+    if peek:
+        # 只读模式（2026-12-03 盲检 B1 修）：SQLite 层 mode=ro 打开，
+        # 任何写操作都会直接报错、绝无静默落盘；以下分支一律不 INSERT/UPDATE。
+        con = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=10.0)
+    else:
+        con = sqlite3.connect(db_path(), timeout=10.0)
     today = today_local().isoformat()
     due = [r[0] for r in con.execute(
         "SELECT word FROM words WHERE introduced=1 AND due<=? ORDER BY due", (today,))]
@@ -314,10 +385,15 @@ def cmd_today(new_count=14):
     # 且 grade 的引入门控（审计 K10）要求 introduced=1、只有 grade 自己会置 1，
     # 新词永远评不上分。改为：抽到的名单存 today_picks 并当场置 introduced，
     # 同一天重复调用 today 返回同一份名单。
-    con.execute("CREATE TABLE IF NOT EXISTS today_picks "
-                "(date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))")
+    # today_picks 表可能不存在（新库）：peek 下不建表，视作无已存名单。
+    has_picks = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='today_picks'"
+    ).fetchone() is not None
+    if not peek:
+        con.execute("CREATE TABLE IF NOT EXISTS today_picks "
+                    "(date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))")
     saved_new = [r[0] for r in con.execute(
-        "SELECT word FROM today_picks WHERE date=? AND kind='new'", (today,))]
+        "SELECT word FROM today_picks WHERE date=? AND kind='new'", (today,))] if has_picks else []
     if saved_new:
         new = saved_new
     else:
@@ -326,14 +402,16 @@ def cmd_today(new_count=14):
         window = pool[:60]
         random.shuffle(window)
         new = window[:eff_new]
-        for w in new:
-            con.execute("INSERT OR IGNORE INTO today_picks VALUES (?,?, 'new')",
-                        (today, w))
-            con.execute("UPDATE words SET introduced=1, due=? "
-                        "WHERE word=? AND introduced=0", (today, w))
+        if not peek:
+            # 非 peek 才落盘：抽到的名单存 today_picks 并当场置 introduced。
+            for w in new:
+                con.execute("INSERT OR IGNORE INTO today_picks VALUES (?,?, 'new')",
+                            (today, w))
+                con.execute("UPDATE words SET introduced=1, due=? "
+                            "WHERE word=? AND introduced=0", (today, w))
     # 反向卡限流：只给真题层1（真题出现 ≥3 年）词开，每天新开 ≤10 张（第五轮审计由 6 放宽）
     saved_rev = [r[0] for r in con.execute(
-        "SELECT word FROM today_picks WHERE date=? AND kind='rev_new'", (today,))]
+        "SELECT word FROM today_picks WHERE date=? AND kind='rev_new'", (today,))] if has_picks else []
     if saved_rev:
         rev_new = saved_rev
     else:
@@ -341,24 +419,31 @@ def cmd_today(new_count=14):
             "SELECT word FROM words WHERE introduced=1 AND rev_introduced=0 AND tier=1")]
         random.shuffle(rev_pool)
         rev_new = rev_pool[:10]
-        for w in rev_new:
-            con.execute("INSERT OR IGNORE INTO today_picks VALUES (?,?, 'rev_new')",
-                        (today, w))
-            con.execute("UPDATE words SET rev_introduced=1, rev_due=? "
-                        "WHERE word=? AND rev_introduced=0", (today, w))
-    con.commit()
-    con.close()
-    _verify_today(today, new, rev_new)
+        if not peek:
+            for w in rev_new:
+                con.execute("INSERT OR IGNORE INTO today_picks VALUES (?,?, 'rev_new')",
+                            (today, w))
+                con.execute("UPDATE words SET rev_introduced=1, rev_due=? "
+                            "WHERE word=? AND rev_introduced=0", (today, w))
+    if not peek:
+        con.commit()
+        con.close()
+        _verify_today(today, new, rev_new)
+    else:
+        # peek 不写盘，回读门无物可验（它的职责是核对写入落盘）；
+        # 只读本身由 mode=ro 连接兜底，写操作会在此之前直接报错。
+        con.close()
     random.shuffle(due)
     random.shuffle(rev_due)
     print(json.dumps({"due_reviews": due, "new_words": new,
                       "rev_due": rev_due, "rev_new": rev_new,
-                      "valve_cap": valve, "due_count": len(due),
+                      "valve_cap": valve, "quota_base": new_count,
+                      "due_count": len(due),
                       "load_count": load_total}, ensure_ascii=False))
 
 
 def cmd_reveal(word):
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     row = con.execute("SELECT phonetic, meaning, example, hook FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if row:
@@ -399,7 +484,7 @@ def cmd_grade_rev(word, rating):
     rating = _parse_rating(rating)
     if rating is None:
         fail("评分必须是 1–4 的整数")
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     row = con.execute("SELECT rev_card, rev_introduced FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if not row:
@@ -429,7 +514,7 @@ def cmd_grade(word, rating):
     rating = _parse_rating(rating)
     if rating is None:
         fail("评分必须是 1–4 的整数")
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     row = con.execute("SELECT fsrs_card, introduced FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if not row:
@@ -457,7 +542,7 @@ def cmd_grade(word, rating):
 def cmd_export_week(path=None):
     """导出未来 7 天到期词（正向+反向）为一份纸面可用的离线清单：
     Muse 不可用时照着它自学，不让单词账挂零（降级预案用）。"""
-    con = sqlite3.connect(DB)
+    con = sqlite3.connect(db_path(), timeout=10.0)
     t = today_local()
     horizon = (t + timedelta(days=7)).isoformat()
     fwd = con.execute(
@@ -494,13 +579,17 @@ if __name__ == "__main__":
         elif cmd == "stats":
             cmd_stats()
         elif cmd == "today":
-            n = 14
-            if len(sys.argv) > 2:
-                try:
-                    n = int(sys.argv[2])
-                except ValueError:
-                    fail(f"today 的新词数必须是整数: {sys.argv[2]}")
-            cmd_today(n)
+            n = None
+            peek = False
+            for a in sys.argv[2:]:
+                if a == "--peek":
+                    peek = True
+                else:
+                    try:
+                        n = int(a)
+                    except ValueError:
+                        fail(f"today 的新词数必须是整数: {a}")
+            cmd_today(n, peek)
         elif cmd == "reveal":
             cmd_reveal(sys.argv[2])
         elif cmd == "grade":

@@ -105,7 +105,7 @@ def connect(must_exist: bool = True) -> sqlite3.Connection:
     if must_exist and not p.exists():
         fail("数据库不存在，先跑 learn.py init")
     p.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(p))
+    conn = sqlite3.connect(str(p), timeout=10.0)
     conn.row_factory = sqlite3.Row
     # 轻量迁移: reviews 表补 fsrs_card 列（FSRS 卡片状态 JSON）
     tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -148,6 +148,15 @@ CREATE TABLE IF NOT EXISTS archive_log (
     kp_id TEXT,
     prev_status TEXT,
     action TEXT,
+    created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS grid_timings (
+    event_id TEXT PRIMARY KEY,
+    day TEXT,
+    grid TEXT,
+    started_at TEXT,
+    ended_at TEXT,
+    minutes REAL,
     created_at TEXT
 );
 """)
@@ -227,7 +236,24 @@ CREATE TABLE IF NOT EXISTS archive_log (
     action TEXT,
     created_at TEXT
 );
+CREATE TABLE IF NOT EXISTS grid_timings (
+    event_id TEXT PRIMARY KEY,
+    day TEXT,
+    grid TEXT,
+    started_at TEXT,
+    ended_at TEXT,
+    minutes REAL,
+    created_at TEXT
+);
 """
+
+
+# 晚间场五格计时（grid_timing 事件，2026-12-04 Ben 批准的排课闸四步处理第 3 步）：
+# grid 取值固定为下列代号；mindmap 是五格之前的默图（可选记、不计入五格齐全判定）。
+GRID_CODES = ("mindmap", "grid1", "grid2", "grid3", "grid4", "grid5")
+GRID_LABELS = {"mindmap": "默图", "grid1": "格1卡点拆解", "grid2": "格2轮换槽",
+               "grid3": "格3混题", "grid4": "格4计算机", "grid5": "格5补单词账"}
+EVENING_GRIDS = ("grid1", "grid2", "grid3", "grid4", "grid5")
 
 
 def verify_writes(checks):
@@ -369,6 +395,24 @@ def event_exists(conn, table, event_id):
     return conn.execute(f"SELECT 1 FROM {table} WHERE event_id = ?", (event_id,)).fetchone() is not None
 
 
+_auto_id_seq = [0]
+
+
+def gen_auto_id(conn, table, id_col, prefix):
+    """无编号写入的自动编号（2026-12-03 Ben 拍板，盲检待裁「写账防重复」落地）：
+    编号 = 写入事件的标识——时间戳（到微秒）＋递增序，不许用内容哈希
+    （内容相同的两条合法记录会被哈希编号撞成一条、静默吞掉）。
+    递增序进程内单调递增，落库前查存在性、撞了继续递增，
+    主键冲突只会大声失败、不会静默丢记录。"""
+    _auto_id_seq[0] += 1
+    seq = _auto_id_seq[0]
+    while True:
+        cand = f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S%f')}_{seq:04d}"
+        if conn.execute(f"SELECT 1 FROM {table} WHERE {id_col} = ?", (cand,)).fetchone() is None:
+            return cand
+        seq += 1
+
+
 def require_kp(conn, kp_id):
     row = conn.execute("SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,)).fetchone()
     if not row:
@@ -407,7 +451,7 @@ def handle_event(conn, ev):
             # 与 attempts/mistakes 同口径：同 id 重发只跳过，不许静默覆写原会话总结（审计 K7）
             print(f"[跳过] 同 id 的 session 已存在: {sid}（不覆写原总结）")
             return
-        sid = sid or ("s_" + datetime.now().strftime("%Y%m%d%H%M%S") + uuid.uuid4().hex[:4])
+        sid = sid or gen_auto_id(conn, "sessions", "id", "s_")
         conn.execute("INSERT INTO sessions(id, subject, summary, created_at) VALUES(?,?,?,?)",
                      (sid, subj, ev.get("summary", ""), ts))
         checks.append((f"session {sid}", "SELECT * FROM sessions WHERE id = ?", (sid,),
@@ -438,14 +482,14 @@ def handle_event(conn, ev):
         else:
             # 字符串 "false" 是真值、旧写法会记成 1（选对了），方法选择记录直接失真（审计 K8）
             fail("attempt 的 method_ok 只认 true/false 或 0/1")
-        eid_final = eid or ("att_" + hashlib.md5((ts + str(ev.get('question',''))).encode()).hexdigest()[:10] + uuid.uuid4().hex[:6])
+        eid_final = eid or gen_auto_id(conn, "attempts", "event_id", "att_")
         conn.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                      (eid_final,
                       kp_id, ev.get("question", ""), ev.get("answer", ""), ev.get("result"),
                       hl, ev.get("method", ""), mo, ts))
         checks.append((f"attempt {eid_final}", "SELECT * FROM attempts WHERE event_id = ?", (eid_final,),
                        {"result": ev.get("result")}))
-        print("[ok] attempt 已记录")
+        print(f"[ok] attempt 已记录（{eid_final}{'，自动编号' if not eid else ''}）")
     elif etype == "mistake":
         eid = ev.get("event_id")
         if eid and event_exists(conn, "mistakes", eid):
@@ -457,13 +501,34 @@ def handle_event(conn, ev):
         cat = ev.get("category", "")
         if cat not in CATEGORIES:
             hint(f"category 不在八类内: {cat}（brief 里会统计成未分类）")
-        eid_final = eid or ("mis_" + hashlib.md5((ts + str(ev.get('cause',''))).encode()).hexdigest()[:10] + uuid.uuid4().hex[:6])
+        eid_final = eid or gen_auto_id(conn, "mistakes", "event_id", "mis_")
         conn.execute("INSERT INTO mistakes(event_id, kp_id, category, cause, correction, created_at) VALUES(?,?,?,?,?,?)",
                      (eid_final,
                       kp_id, cat, ev.get("cause", ""), ev.get("correction", ""), ts))
         checks.append((f"mistake {eid_final}", "SELECT * FROM mistakes WHERE event_id = ?", (eid_final,),
                        {"category": cat}))
-        print("[ok] mistake 已记录")
+        print(f"[ok] mistake 已记录（{eid_final}{'，自动编号' if not eid else ''}）")
+    elif etype == "mistake-update":
+        # 错题改分类的唯一正规路径（2026-12-05 Ben 批准补缺口）：mistake 事件只有
+        # 新增、同 event_id 重发只跳过，原先没有改分类的口，复查裁定落不了账。
+        # 只许改 category 一列，cause/correction 原样保留；目标行不存在大声失败，
+        # 不许静默新建一条顶替。改完走同一套回读门核对。
+        eid = ev.get("event_id")
+        if not eid:
+            fail("mistake-update 缺 event_id（要改哪条必须点名，不许猜）")
+        row = conn.execute("SELECT * FROM mistakes WHERE event_id = ?", (eid,)).fetchone()
+        if not row:
+            fail(f"mistake-update 的 event_id 不存在: {eid}（先核对编号，不许新建顶替）")
+        cat = ev.get("category")
+        if cat is None:
+            fail("mistake-update 缺 category")
+        if cat not in CATEGORIES and cat != "未分类":
+            fail(f"mistake-update 的 category 不在八类内也不是未分类: {cat}")
+        old_cat = row["category"]
+        conn.execute("UPDATE mistakes SET category = ? WHERE event_id = ?", (cat, eid))
+        checks.append((f"mistake-update {eid}", "SELECT * FROM mistakes WHERE event_id = ?", (eid,),
+                       {"category": cat}))
+        print(f"[ok] mistake {eid} 分类 {old_cat or '(空)'} -> {cat}")
     elif etype == "review":
         kp_id = ev.get("kp_id")
         if not kp_id:
@@ -520,12 +585,15 @@ def handle_event(conn, ev):
             conn.execute("INSERT INTO reviews(kp_id, next_due_at, streak_ok, streak_fail, last_result, last_reviewed_at, fsrs_card) VALUES(?,?,?,?,?,?,?)",
                          (kp_id, due, 1 if result == "pass" else 0, 1 if result == "fail" else 0, result, ts, card_json))
         conn.execute("CREATE TABLE IF NOT EXISTS review_events (id INTEGER PRIMARY KEY AUTOINCREMENT, kp_id TEXT, rating INTEGER, result TEXT, hint_level INTEGER, created_at TEXT)")
-        conn.execute("INSERT INTO review_events(kp_id, rating, result, hint_level, created_at) VALUES(?,?,?,?,?)",
-                     (kp_id, rating, result, hl, ts))
+        ins_cur = conn.execute("INSERT INTO review_events(kp_id, rating, result, hint_level, created_at) VALUES(?,?,?,?,?)",
+                               (kp_id, rating, result, hl, ts))
         checks.append((f"review {kp_id}", "SELECT * FROM reviews WHERE kp_id = ?", (kp_id,),
                        {"next_due_at": due, "last_result": result}))
-        checks.append((f"review_event {kp_id}", "SELECT * FROM review_events WHERE kp_id = ? AND created_at = ?",
-                       (kp_id, ts), {"rating": rating, "result": result}))
+        # 回读按刚写入行的 id 精准核对，不许按秒级 created_at 查：同秒同 KP 连写
+        # 两次时旧查法 fetchone 会取到第一条旧记录、把已落盘的第二次误判失败
+        # （2026-12-04 外部审阅 P0-2，副本实跑复现）
+        checks.append((f"review_event {kp_id}", "SELECT * FROM review_events WHERE id = ?",
+                       (ins_cur.lastrowid,), {"rating": rating, "result": result}))
         if kp["status"] == "已掌握" and result == "fail":
             conn.execute("UPDATE knowledge_points SET status='需复习', updated_at=? WHERE kp_id=?", (ts, kp_id))
             print(f"[ok] review 已记录（{RATING_LABELS[rating]}，FSRS）；{kp['title']} 由已掌握自动降级为需复习；下次到期 {due}")
@@ -567,7 +635,7 @@ def handle_event(conn, ev):
             # 清空并打回 open，等于静默「复活」（审计 K6）；更新走 stuck-update
             print(f"[提示] 卡点 {sid} 已存在，未重复入池；更新请用 stuck-update")
             return
-        sid = sid or ("stk_" + hashlib.md5((ts + title).encode("utf-8")).hexdigest()[:10] + uuid.uuid4().hex[:6])
+        sid = sid or gen_auto_id(conn, "stuck_points", "id", "stk_")
         conn.execute("INSERT INTO stuck_points(id, kp_id, subject, title, detail, status, created_at) VALUES(?,?,?,?,?,?,?)",
                      (sid, kp_id, subj, title, ev.get("detail", ""), "open", ts))
         checks.append((f"stuck {sid}", "SELECT * FROM stuck_points WHERE id = ?", (sid,),
@@ -614,13 +682,51 @@ def handle_event(conn, ev):
             value = float(ev.get("value"))
         except Exception:
             fail("metric 事件的 value 必须是数字")
-        conn.execute("INSERT INTO metrics(name, value, note, day, created_at) VALUES(?,?,?,?,?)",
-                     (name, value, ev.get("note", ""), today().isoformat(), ts))
-        checks.append((f"metric {name}", "SELECT * FROM metrics WHERE name = ? AND created_at = ?", (name, ts),
+        ins_cur = conn.execute("INSERT INTO metrics(name, value, note, day, created_at) VALUES(?,?,?,?,?)",
+                               (name, value, ev.get("note", ""), today().isoformat(), ts))
+        # 回读按 id 精准核对（同 review_event，同秒同名连记会误判，审阅 P0-2）
+        checks.append((f"metric {name}", "SELECT * FROM metrics WHERE id = ?", (ins_cur.lastrowid,),
                        {"value": value, "day": today().isoformat()}))
         print(f"[ok] metric {name} = {value}")
+    elif etype == "grid_timing":
+        # 晚间场每格实测计时（2026-12-04 立，排课闸定标的数据采集通道）：
+        # 换格当场落上一格一条；minutes 给了就用，没给且 started_at/ended_at
+        # 齐全就按两时刻算；两样都没有直接报错——计时缺数不许靠收尾补编。
+        grid = ev.get("grid")
+        if grid not in GRID_CODES:
+            fail(f"grid_timing 的 grid 必须是 {'/'.join(GRID_CODES)} 之一，收到: {grid}")
+        eid = ev.get("event_id")
+        if eid and event_exists(conn, "grid_timings", eid):
+            print(f"[跳过] 同 event_id 已存在: {eid}")
+            return
+        started = ev.get("started_at") or ""
+        ended = ev.get("ended_at") or ""
+        minutes = ev.get("minutes")
+        if minutes is None and started and ended:
+            try:
+                minutes = round((datetime.fromisoformat(ended)
+                                 - datetime.fromisoformat(started)).total_seconds() / 60.0, 1)
+            except Exception:
+                fail(f"grid_timing 的 started_at/ended_at 不是合法时间: {started} / {ended}")
+        if minutes is None:
+            fail("grid_timing 缺 minutes（也没给齐 started_at/ended_at 可算）——计时缺数不许凭空补")
+        try:
+            minutes = float(minutes)
+        except Exception:
+            fail("grid_timing 的 minutes 必须是数字")
+        if minutes < 0:
+            fail("grid_timing 的 minutes 不许为负")
+        day = (ev.get("day") or ts)[:10]
+        eid_final = eid or gen_auto_id(conn, "grid_timings", "event_id", "gt_")
+        conn.execute("INSERT INTO grid_timings(event_id, day, grid, started_at, ended_at, minutes, created_at)"
+                     " VALUES(?,?,?,?,?,?,?)",
+                     (eid_final, day, grid, started, ended, minutes, ts))
+        checks.append((f"grid_timing {eid_final}",
+                       "SELECT * FROM grid_timings WHERE event_id = ?", (eid_final,),
+                       {"grid": grid, "day": day, "minutes": minutes}))
+        print(f"[ok] grid_timing {eid_final} {GRID_LABELS[grid]} {day} {minutes:g} 分钟")
     else:
-        fail(f"未知 event 类型: {etype}（合法: kp/session/attempt/mistake/review/mastery/stuck/stuck-update/metric）")
+        fail(f"未知 event 类型: {etype}（合法: kp/session/attempt/mistake/mistake-update/review/mastery/stuck/stuck-update/metric/grid_timing）")
     return checks
 
 
@@ -859,12 +965,13 @@ def cmd_archive(args, unarchive=False):
             print(f"[跳过] {kp_id} {kp['title']} 已经是已归档")
             conn.close()
             return
-        conn.execute("INSERT INTO archive_log(kp_id, prev_status, action, created_at) VALUES(?,?,?,?)",
-                     (kp_id, kp["status"], "archive", ts))
+        log_cur = conn.execute("INSERT INTO archive_log(kp_id, prev_status, action, created_at) VALUES(?,?,?,?)",
+                               (kp_id, kp["status"], "archive", ts))
         conn.execute("UPDATE knowledge_points SET status=?, updated_at=? WHERE kp_id=?", (ARCHIVED, ts, kp_id))
         conn.commit(); conn.close()
+        # 回读按 id 精准核对（同秒归档/取消归档连写会误判，审阅 P0-2）
         verify_writes([(f"archive {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,), {"status": ARCHIVED}),
-                       (f"archive_log {kp_id}", "SELECT * FROM archive_log WHERE kp_id = ? AND created_at = ?", (kp_id, ts), {"action": "archive"})])
+                       (f"archive_log {kp_id}", "SELECT * FROM archive_log WHERE id = ?", (log_cur.lastrowid,), {"action": "archive"})])
         print(f"[ok] 已归档 {kp_id} {kp['title']}（原状态 {kp['status']}；历史 attempts/reviews/mistakes 保留；不再计入总数与到期队列）")
     else:
         if kp["status"] != ARCHIVED:
@@ -873,12 +980,12 @@ def cmd_archive(args, unarchive=False):
             return
         row = conn.execute("SELECT prev_status FROM archive_log WHERE kp_id = ? AND action = 'archive' ORDER BY id DESC LIMIT 1", (kp_id,)).fetchone()
         prev = row["prev_status"] if row and row["prev_status"] in ACTIVE_STATUSES else "需复习"
-        conn.execute("INSERT INTO archive_log(kp_id, prev_status, action, created_at) VALUES(?,?,?,?)",
-                     (kp_id, ARCHIVED, "unarchive", ts))
+        log_cur = conn.execute("INSERT INTO archive_log(kp_id, prev_status, action, created_at) VALUES(?,?,?,?)",
+                               (kp_id, ARCHIVED, "unarchive", ts))
         conn.execute("UPDATE knowledge_points SET status=?, updated_at=? WHERE kp_id=?", (prev, ts, kp_id))
         conn.commit(); conn.close()
         verify_writes([(f"unarchive {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,), {"status": prev}),
-                       (f"archive_log {kp_id}", "SELECT * FROM archive_log WHERE kp_id = ? AND created_at = ?", (kp_id, ts), {"action": "unarchive"})])
+                       (f"archive_log {kp_id}", "SELECT * FROM archive_log WHERE id = ?", (log_cur.lastrowid,), {"action": "unarchive"})])
         print(f"[ok] 已取消归档 {kp_id} {kp['title']} -> {prev}")
 
 
