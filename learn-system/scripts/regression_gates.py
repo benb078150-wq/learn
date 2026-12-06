@@ -1538,6 +1538,11 @@ def main():
         c45 = sqlite3.connect(l43)
         c45.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, verdict, created_at) "
                     "VALUES('att_x1', NULL, 'q1', 'a', 'right', 0, '', NULL, '', ?)", (t45 + " 12:00:00",))
+        # 记录周（2026-12-07 起）当日有 attempt 必须有五格计时，否则对账多出
+        # grid_timing_gap 缺项、退出码变 1，与本门要验的 owe 放行无关（2026-12-07 补夹具）
+        for g45 in ("grid1", "grid2", "grid3", "grid4", "grid5"):
+            c45.execute("INSERT INTO grid_timings(event_id, day, grid, minutes, created_at) "
+                        "VALUES(?, ?, ?, 10, ?)", (f"gt45_{g45}", t45, g45, t45 + " 12:00:00"))
         c45.commit(); c45.close()
         rc_cc45_1, out_cc45_1, _ = run(py, ["scripts/closing_check.py", t45], tmp, env_extra=env43)
         # session_no_metric 与 recheck_overdue 在 iso43 本就不存在，跑完对账必须自动销账释放！
@@ -1862,6 +1867,654 @@ def main():
              and rc_p59 == 0,
              f"未建库 rc={rc_s59a}, init rc={rc_i59}, 空库stats rc={rc_s59b}, "
              f"无词典build rc={rc_b59a}, build rc={rc_b59b}, stats1 rc={rc_s59c}, peek rc={rc_p59}")
+
+        # G60–G70 审计修复批一（2026-12-07 Gemini 全量审计 learn.py 侧：B01/B02/B07/B12/B15/B16/B19）
+        iso60 = tmp / "iso_g60"
+        iso60.mkdir()
+        l60, v60 = iso60 / "learning.db", iso60 / "vocab.db"
+        cl60 = iso60 / "block_checklists"
+        cl60.mkdir()
+        env60 = {"LEARN_DB": str(l60), "VOCAB_DB": str(v60),
+                 "LEARN_SNAP": str(iso60 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(cl60), **env20}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env60)
+        ovr60 = iso60 / "gate_overrides.jsonl"
+
+        def ovr60_lines():
+            if not ovr60.exists():
+                return 0
+            return len([ln for ln in ovr60.read_text(encoding="utf-8").splitlines() if ln.strip()])
+
+        # G60 B01 归档冻结封口：archive 后 mastery/kp/kp-rename 全拒，unarchive＋清单才放行
+        rc_k60, out_k60, _ = run(py, ["scripts/learn.py", "kp", "G60归档点", "--subject", "math"], tmp, env_extra=env60)
+        kp60 = out_k60.strip().splitlines()[-1]
+        rc_a60, _oa60, _ea60 = run(py, ["scripts/learn.py", "archive", kp60], tmp, env_extra=env60)
+        rc_m60, _om60, em60 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                  inp=json.dumps({"event": "mastery", "kp_id": kp60, "status": "已讲解"}, ensure_ascii=False))
+        rc_e60, _oe60, ee60 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                  inp=json.dumps({"event": "kp", "title": "G60归档点", "status": "练习中"}, ensure_ascii=False))
+        rc_r60, _or60, er60 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                  inp=json.dumps({"event": "kp-rename", "kp_id": kp60, "title": "G60新名"}, ensure_ascii=False))
+        c60 = sqlite3.connect(l60)
+        st60 = c60.execute("SELECT status FROM knowledge_points WHERE kp_id=?", (kp60,)).fetchone()[0]
+        n_unarch60 = c60.execute("SELECT COUNT(*) FROM archive_log WHERE kp_id=? AND action='unarchive'", (kp60,)).fetchone()[0]
+        c60.close()
+        rc_u60, _ou60, _eu60 = run(py, ["scripts/learn.py", "unarchive", kp60], tmp, env_extra=env60)
+        (cl60 / "2026-12-07-G60.md").write_text(
+            f"日期：{shanghai_today()}\nKP：G60归档点\n- [x] 条目一\n", encoding="utf-8")
+        rc_m60ok, _om60k, _em60k = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                       inp=json.dumps({"event": "mastery", "kp_id": kp60, "status": "已讲解"}, ensure_ascii=False))
+        gate("G60 已归档KP被mastery/kp/rename冻结拒绝＋unarchive后有清单放行",
+             rc_k60 == 0 and rc_a60 == 0 and rc_m60 != 0 and "已归档" in em60
+             and rc_e60 != 0 and "已归档" in ee60 and rc_r60 != 0 and "已归档" in er60
+             and st60 == "已归档" and n_unarch60 == 0
+             and rc_u60 == 0 and rc_m60ok == 0,
+             f"归档后拒={rc_m60}/{rc_e60}/{rc_r60}, 状态={st60}, unarchive痕={n_unarch60}, 恢复后转已讲解={rc_m60ok}")
+
+        # G61 B02/B16 标题门口径（learn.py 侧）：1–5 位 hex 伪后缀与首尾空白标题被拒
+        rc_t61a, _o61a, et61a = run(py, ["scripts/learn.py", "kp", "矩阵（kp_a1）乘法", "--subject", "math"], tmp, env_extra=env60)
+        rc_t61b, _o61b, et61b = run(py, ["scripts/learn.py", "kp", "式（kp_abcde）子", "--subject", "math"], tmp, env_extra=env60)
+        rc_t61c, _o61c, et61c = run(py, ["scripts/learn.py", "kp", " G61空格点 ", "--subject", "math"], tmp, env_extra=env60)
+        rc_t61ok, _o61ok, _et61ok = run(py, ["scripts/learn.py", "kp", "G61正常点", "--subject", "math"], tmp, env_extra=env60)
+        gate("G61 伪kp_id短后缀与首尾空白标题被拒（learn.py侧）",
+             rc_t61a != 0 and "伪造 kp_id" in et61a and rc_t61b != 0
+             and rc_t61c != 0 and "空白" in et61c and rc_t61ok == 0,
+             f"1位hex拒={rc_t61a}, 5位hex拒={rc_t61b}, 空格拒={rc_t61c}, 正常={rc_t61ok}")
+
+        # G62 B07 放行留痕延后落盘：失败事件零幽灵留痕，成功放行恰好一条
+        n62_0 = ovr60_lines()
+        rc_k62, out_k62, _ = run(py, ["scripts/learn.py", "kp", "G62幽灵点", "--subject", "math"], tmp, env_extra=env60)
+        kp62 = out_k62.strip().splitlines()[-1]
+        rc_f62a, _of62a, _ef62a = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                      inp=json.dumps({"event": "attempt", "kp_id": kp62, "question": "q", "result": "right",
+                                                      "override_reason": "误操作放行"}, ensure_ascii=False))
+        n62_1 = ovr60_lines()
+        run(py, ["scripts/learn.py", "archive", kp62], tmp, env_extra=env60)
+        rc_f62b, _of62b, _ef62b = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                      inp=json.dumps({"event": "review", "kp_id": kp62, "rating": 99,
+                                                      "override_reason": "归档无效评分"}, ensure_ascii=False))
+        n62_2 = ovr60_lines()
+        run(py, ["scripts/learn.py", "unarchive", kp62], tmp, env_extra=env60)
+        rc_ok62, _ook62, _eok62 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                      inp=json.dumps({"event": "mastery", "kp_id": kp62, "status": "已讲解",
+                                                      "override_reason": "Ben亲自放行"}, ensure_ascii=False))
+        n62_3 = ovr60_lines()
+        gate("G62 失败事件不写gate_overrides＋成功放行留痕恰好一条",
+             rc_k62 == 0 and rc_f62a != 0 and n62_1 == n62_0
+             and rc_f62b != 0 and n62_2 == n62_0
+             and rc_ok62 == 0 and n62_3 == n62_0 + 1,
+             f"失败1 rc={rc_f62a}/留痕{n62_0}->{n62_1}, 失败2 rc={rc_f62b}/留痕->{n62_2}, 成功 rc={rc_ok62}/留痕->{n62_3}")
+
+        # G67 B12（learn.py 侧）：只有 stuck+metric 的库 brief 不误报空库；真空库仍报空
+        iso67 = tmp / "iso_g67"
+        iso67.mkdir()
+        cl67 = iso67 / "block_checklists"
+        cl67.mkdir()
+        env67 = {"LEARN_DB": str(iso67 / "learning.db"), "VOCAB_DB": str(iso67 / "vocab.db"),
+                 "LEARN_SNAP": str(iso67 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(cl67), **env20}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env67)
+        rc_b67e, ob67e, _eb67e = run(py, ["scripts/learn.py", "brief"], tmp, env_extra=env67)
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env67,
+            inp=json.dumps({"event": "stuck", "subject": "math", "title": "G67孤卡点"}, ensure_ascii=False))
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env67,
+            inp=json.dumps({"event": "metric", "name": "G67孤指标", "value": 3}, ensure_ascii=False))
+        rc_b67, ob67, _eb67 = run(py, ["scripts/learn.py", "brief"], tmp, env_extra=env67)
+        gate("G67 仅有stuck/metric时brief不报空库（真空库仍报）",
+             rc_b67e == 0 and "数据库为空" in ob67e
+             and rc_b67 == 0 and "数据库为空" not in ob67 and "卡点池" in ob67,
+             f"空库brief rc={rc_b67e}, 有数据brief rc={rc_b67}")
+
+        # G69 B19（learn.py 侧）：0 字节残库 selfcheck/brief 干净报错；事件字段严格类型
+        iso69 = tmp / "iso_g69"
+        iso69.mkdir()
+        (iso69 / "learning.db").write_bytes(b"")
+        env69 = {"LEARN_DB": str(iso69 / "learning.db"),
+                 "LEARN_SNAP": str(iso69 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(iso69 / "checklists"), **env20}
+        rc_s69, _os69, es69 = run(py, ["scripts/learn.py", "selfcheck"], tmp, env_extra=env69)
+        rc_b69, _ob69, eb69 = run(py, ["scripts/learn.py", "brief"], tmp, env_extra=env69)
+        rc_h69, _oh69, _eh69 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                   inp=json.dumps({"event": "attempt", "kp_id": kp62, "question": "q", "result": "right",
+                                                   "verdict": "对", "hint_level": True}, ensure_ascii=False))
+        rc_n69, _on69, _en69 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                   inp=json.dumps({"event": "metric", "name": "   ", "value": 1}, ensure_ascii=False))
+        rc_v69, _ov69, _ev69 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                   inp=json.dumps({"event": "metric", "name": "G69指标", "value": True}, ensure_ascii=False))
+        rc_d69, _od69, _ed69 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                   inp=json.dumps({"event": "metric", "name": "G69指标", "value": 1, "day": ""}, ensure_ascii=False))
+        rc_l69, _ol69, el69 = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                  inp=json.dumps({"event": "session", "subject": ["math"], "summary": "x"}, ensure_ascii=False))
+        rc_g69a, _og69a, _eg69a = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                      inp=json.dumps({"event": "grid_timing", "grid": "grid1", "day": "2026-12-06GARBAGE", "minutes": 5}, ensure_ascii=False))
+        rc_g69b, _og69b, eg69b = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                     inp=json.dumps({"event": "grid_timing", "grid": "grid1", "day": 20261206, "minutes": 5}, ensure_ascii=False))
+        rc_g69c, _og69c, _eg69c = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                      inp=json.dumps({"event": "grid_timing", "grid": "grid1", "minutes": "30"}, ensure_ascii=False))
+        rc_g69ok, _og69ok, _eg69ok = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                         inp=json.dumps({"event": "grid_timing", "grid": "grid1", "minutes": 5}, ensure_ascii=False))
+        gate("G69 残库干净报错＋事件字段严格类型校验（learn.py侧）",
+             rc_s69 != 0 and "[失败]" in es69 and "Traceback" not in es69
+             and rc_b69 != 0 and "Traceback" not in eb69
+             and rc_h69 != 0 and rc_n69 != 0 and rc_v69 != 0 and rc_d69 != 0
+             and rc_l69 != 0 and "Traceback" not in el69
+             and rc_g69a != 0 and rc_g69b != 0 and "Traceback" not in eg69b
+             and rc_g69c != 0 and rc_g69ok == 0,
+             f"残库 selfcheck={rc_s69}/brief={rc_b69}, 类型拒 hint={rc_h69}/名={rc_n69}/值={rc_v69}/day={rc_d69}/session={rc_l69}, grid拒={rc_g69a}/{rc_g69b}/{rc_g69c}, grid正常={rc_g69ok}")
+
+        # G70 B15（执行单第三节未编号，自加）：review 拦未学习 KP＋卡点关闭须 rating>=3 复验
+        rc_k70, out_k70, _ = run(py, ["scripts/learn.py", "kp", "G70未学点", "--subject", "math"], tmp, env_extra=env60)
+        kp70a = out_k70.strip().splitlines()[-1]
+        rc_r70deny, _or70d, er70d = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                        inp=json.dumps({"event": "review", "kp_id": kp70a, "rating": 3}, ensure_ascii=False))
+        rc_r70ok, _or70k, _er70k = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                       inp=json.dumps({"event": "review", "kp_id": kp70a, "rating": 3,
+                                                       "override_reason": "Ben放行"}, ensure_ascii=False))
+        rc_k70b, out_k70b, _ = run(py, ["scripts/learn.py", "kp", "G70卡点点", "--subject", "math"], tmp, env_extra=env60)
+        kp70b = out_k70b.strip().splitlines()[-1]
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+            inp=json.dumps({"event": "mastery", "kp_id": kp70b, "status": "已讲解",
+                            "override_reason": "测试放行"}, ensure_ascii=False))
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+            inp=json.dumps({"event": "stuck", "id": "stk_g70", "kp_id": kp70b, "subject": "math",
+                            "title": "G70卡点"}, ensure_ascii=False))
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+            inp=json.dumps({"event": "review", "kp_id": kp70b, "rating": 2, "force": True}, ensure_ascii=False))
+        rc_c70deny, _oc70d, _ec70d = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                         inp=json.dumps({"event": "stuck-update", "id": "stk_g70", "status": "closed"}, ensure_ascii=False))
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+            inp=json.dumps({"event": "review", "kp_id": kp70b, "rating": 3, "force": True}, ensure_ascii=False))
+        rc_c70ok, _oc70k, _ec70k = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env60,
+                                       inp=json.dumps({"event": "stuck-update", "id": "stk_g70", "status": "closed"}, ensure_ascii=False))
+        gate("G70 review拦未学习KP＋卡点关闭须rating>=3复验",
+             rc_r70deny != 0 and "未学习" in er70d and rc_r70ok == 0
+             and rc_c70deny != 0 and rc_c70ok == 0,
+             f"未学review拒={rc_r70deny}/放行={rc_r70ok}, rating2关卡点拒={rc_c70deny}/rating3后={rc_c70ok}")
+
+        # G63–G68 审计修复批二（2026-12-07 Gemini 全量审计 vocab.py 侧：B03/B13/B14/B19）
+        iso63 = tmp / "iso_g63"
+        iso63.mkdir()
+
+        # G63 B03 enrich 撕裂修复：同批同词重复最终值生效 rc=0；数字/空白字段
+        # 在 commit 前被拒、原值不变；数字 word 干净报错无 Traceback（B19 vocab 侧）；
+        # grade/grade-rev 遇损坏 FSRS 卡友好报错（B19 vocab 侧，同归本门）
+        v63 = iso63 / "vocab.db"
+        env63 = {"VOCAB_DB": str(v63)}
+        s63 = ("import sqlite3, json\n"
+               "from fsrs import Card\n"
+               f"con = sqlite3.connect(r'{v63}')\n"
+               "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+               "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+               "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 4)')\n"
+               "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+               "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+               "review_duration INTEGER)')\n"
+               "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+               "cj = json.dumps(Card().to_json())\n"
+               "con.execute('INSERT INTO words VALUES (?,?,?,?,1,?,NULL,?, ?,0,NULL,1)', "
+               "('able', '', '能', cj, '2020-01-01', 'old hook', cj))\n"
+               "con.execute('INSERT INTO words VALUES (?,?,?,?,1,?,NULL,NULL,?,1,?,1)', "
+               "('badcard', '', '义', 'NOT-JSON', '2020-01-01', 'ALSO-BAD', '2020-01-01'))\n"
+               "con.commit(); con.close()\n")
+        run(py, ["-c", s63], tmp)
+        rc_e63a, out_e63a, _ee63a = run(py, ["scripts/vocab.py", "enrich"], tmp, env_extra=env63,
+                                        inp=json.dumps([{"word": "able", "hook": "first"},
+                                                        {"word": "able", "hook": "second"}]))
+        c63 = sqlite3.connect(v63)
+        hook63a = c63.execute("SELECT hook FROM words WHERE word='able'").fetchone()[0]
+        c63.close()
+        rc_e63b, _oe63b, ee63b = run(py, ["scripts/vocab.py", "enrich"], tmp, env_extra=env63,
+                                     inp=json.dumps({"word": "able", "hook": 123}))
+        rc_e63c, _oe63c, _ee63c = run(py, ["scripts/vocab.py", "enrich"], tmp, env_extra=env63,
+                                       inp=json.dumps({"word": "able", "hook": "   "}))
+        rc_e63d, _oe63d, ee63d = run(py, ["scripts/vocab.py", "enrich"], tmp, env_extra=env63,
+                                       inp=json.dumps({"word": 123, "hook": "x"}))
+        c63 = sqlite3.connect(v63)
+        hook63b = c63.execute("SELECT hook FROM words WHERE word='able'").fetchone()[0]
+        c63.close()
+        rc_g63, _og63, eg63 = run(py, ["scripts/vocab.py", "grade", "badcard", "3"], tmp, env_extra=env63)
+        rc_gr63, _ogr63, egr63 = run(py, ["scripts/vocab.py", "grade-rev", "badcard", "3"], tmp, env_extra=env63)
+        gate("G63 enrich同批同词最终值生效＋非法字段commit前拒＋损坏卡友好报错",
+             rc_e63a == 0 and hook63a == "second" and "已给 able 配上例句和钩子" in out_e63a
+             and rc_e63b != 0 and "必须是字符串" in ee63b
+             and rc_e63c != 0 and rc_e63d != 0 and "Traceback" not in ee63d
+             and hook63b == "second"
+             and rc_g63 != 0 and "数据损坏" in eg63 and "Traceback" not in eg63
+             and rc_gr63 != 0 and "数据损坏" in egr63 and "Traceback" not in egr63,
+             f"重复批 rc={rc_e63a}/hook={hook63a}, 数字hook拒={rc_e63b}, 空白拒={rc_e63c}, "
+             f"数字word拒={rc_e63d}, 拒后hook={hook63b}, 损坏卡 grade={rc_g63}/grade-rev={rc_gr63}")
+
+        # G68 B13 缺库不建 0 字节＋旧库 migrate 补表；B14 today 新词不进 rev_new 且与 peek 一致
+        v68_missing = iso63 / "missing68.db"
+        env68m = {"VOCAB_DB": str(v68_missing)}
+        rc_m68, _om68, em68 = run(py, ["scripts/vocab.py", "stats"], tmp, env_extra=env68m)
+        v68leg = iso63 / "legacy68.db"
+        env68l = {"VOCAB_DB": str(v68leg)}
+        s68l = ("import sqlite3\n"
+                f"con = sqlite3.connect(r'{v68leg}')\n"
+                "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+                "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, tier INTEGER DEFAULT 4)')\n"
+                "con.execute(\"INSERT INTO words VALUES ('able','','能',NULL,0,NULL,1)\")\n"
+                "con.commit(); con.close()\n")
+        run(py, ["-c", s68l], tmp)
+        rc_mig68, _omig68, _emig68 = run(py, ["scripts/vocab.py", "migrate"], tmp, env_extra=env68l)
+        rc_s68, _os68, _es68 = run(py, ["scripts/vocab.py", "stats"], tmp, env_extra=env68l)
+        v68 = iso63 / "vocab68.db"
+        env68 = {"VOCAB_DB": str(v68)}
+        s68 = ("import sqlite3, json\n"
+               "from fsrs import Card\n"
+               f"con = sqlite3.connect(r'{v68}')\n"
+               "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+               "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+               "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 4)')\n"
+               "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+               "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+               "review_duration INTEGER)')\n"
+               "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+               "cj = json.dumps(Card().to_json())\n"
+               "for i in range(20):\n"
+               "    con.execute('INSERT INTO words VALUES (?,?,?,?,0,NULL,NULL,NULL,?,0,NULL,1)', "
+               "(f'g68new{i:02d}', '', '义', cj, cj))\n"
+               "for i in (1, 2, 3):\n"
+               "    con.execute('INSERT INTO words VALUES (?,?,?,?,1,?,NULL,NULL,?,0,NULL,1)', "
+               "(f'g68old{i}', '', '义', cj, '2020-01-01', cj))\n"
+               "con.commit(); con.close()\n")
+        run(py, ["-c", s68], tmp)
+        rc_pk68, out_pk68, _epk68 = run(py, ["scripts/vocab.py", "today", "--peek"], tmp, env_extra=env68)
+        rc_td68, out_td68, _etd68 = run(py, ["scripts/vocab.py", "today"], tmp, env_extra=env68)
+        pk68 = json.loads(out_pk68) if rc_pk68 == 0 else {}
+        td68 = json.loads(out_td68) if rc_td68 == 0 else {}
+        old68 = {"g68old1", "g68old2", "g68old3"}
+        gate("G68 缺库不建空文件＋migrate补表后stats可用＋today新词不进rev_new且peek一致",
+             rc_m68 != 0 and "[失败]" in em68 and "init" in em68 and "Traceback" not in em68
+             and not v68_missing.exists()
+             and rc_mig68 == 0 and rc_s68 == 0
+             and rc_pk68 == 0 and rc_td68 == 0
+             and set(pk68.get("rev_new", [])) == old68
+             and set(td68.get("rev_new", [])) == old68
+             and not (set(td68.get("rev_new", [])) & set(td68.get("new_words", []))),
+             f"缺库 rc={rc_m68}/建文件={v68_missing.exists()}, migrate={rc_mig68}/stats={rc_s68}, "
+             f"peek rev_new={sorted(pk68.get('rev_new', []))}, today rev_new={sorted(td68.get('rev_new', []))}, "
+             f"新词重叠={len(set(td68.get('rev_new', [])) & set(td68.get('new_words', [])))}")
+
+        # G64–G66 审计修复批三（2026-12-07 Gemini 全量审计 opening_brief /
+        # closing_check / block_checklist 侧：B08/B09/B04/B10/B11/B17/B05/B13）
+        iso64 = tmp / "iso_g64"
+        iso64.mkdir()
+
+        # G64 B08 到期口径与 vocab today 对齐：155 个层 1 词（135 昨日到期
+        # ＋20 未学），today 锁定名单后 opening_brief 正向到期必须仍是 135
+        # （当日新词/反向新卡不许混进到期把负载算虚高、误触刹车阀），
+        # words_left 四项互斥合计（到期＋新词未清＋反向新卡未清）不双算
+        v64 = iso64 / "vocab.db"
+        l64 = iso64 / "learning.db"
+        env64 = {"LEARN_DB": str(l64), "VOCAB_DB": str(v64),
+                 "LEARN_SNAP": str(iso64 / "snapshots/status.md")}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env64)
+        y64 = (date.fromisoformat(shanghai_today()) - timedelta(days=1)).isoformat()
+        s64 = ("import sqlite3, json\n"
+               "from fsrs import Card\n"
+               f"con = sqlite3.connect(r'{v64}')\n"
+               "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+               "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+               "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 4)')\n"
+               "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+               "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+               "review_duration INTEGER)')\n"
+               "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+               "cj = json.dumps(Card().to_json())\n"
+               "for i in range(135):\n"
+               "    con.execute('INSERT INTO words VALUES (?,?,?,?,1,?,NULL,NULL,?,0,NULL,1)', "
+               f"(f'g64due{{i:03d}}', '', '义', cj, '{y64}', cj))\n"
+               "for i in range(20):\n"
+               "    con.execute('INSERT INTO words VALUES (?,?,?,?,0,NULL,NULL,NULL,?,0,NULL,1)', "
+               "(f'g64new{i:02d}', '', '义', cj, cj))\n"
+               "con.commit(); con.close()\n")
+        run(py, ["-c", s64], tmp)
+        rc_t64, out_t64, _et64 = run(py, ["scripts/vocab.py", "today"], tmp, env_extra=env64)
+        td64 = json.loads(out_t64) if rc_t64 == 0 else {}
+        rc_ob64, out_ob64, _eob64 = run(py, ["scripts/opening_brief.py"], tmp, env_extra=env64)
+        n_new64 = len(td64.get("new_words", []))
+        n_rev64 = len(td64.get("rev_new", []))
+        words_left64 = 135 + n_new64 + n_rev64
+        gate("G64 brief到期口径对齐today＋words_left不双算新词",
+             rc_t64 == 0 and td64.get("load_count") == 135
+             and rc_ob64 == 0 and "正向到期 135、反向到期 0" in out_ob64
+             and f"到期与未清新词 {words_left64} 个" in out_ob64,
+             f"today rc={rc_t64}/load={td64.get('load_count')}, brief rc={rc_ob64}, "
+             f"到期行={'正向到期 135、反向到期 0' in out_ob64}, words_left 期望={words_left64}")
+
+        # G64 B09 温度计状态判定：上次调额 note 是脚本自身文案「…退出砍、
+        # 恢复 +2」时状态必须判「正常」——82%（正常态 75%–90% 死区）不调、
+        # 70%（正常态 <75%）建议砍 −2；不许再被「砍」字锁死在砍态
+        l64b = iso64 / "learning64b.db"
+        env64b = {"LEARN_DB": str(l64b),
+                  "LEARN_SNAP": str(iso64 / "snapshots/status64b.md")}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env64b)
+        q64 = json.loads((tmp / "data/new_word_quota.json").read_text(encoding="utf-8"))["new_words_per_day"]
+        adj_day64 = (date.fromisoformat(shanghai_today()) - timedelta(days=10)).isoformat()
+        c64b = sqlite3.connect(l64b)
+        c64b.execute("INSERT INTO metrics(name, value, note, day, created_at) "
+                     "VALUES('温度计调额', ?, '已砍状态下裸答率 >80%，退出砍、恢复 +2', ?, ?)",
+                     (q64, adj_day64, adj_day64 + " 08:00:00"))
+        c64b.commit(); c64b.close()
+
+        def _thermo64(n_bare):
+            v64b = iso64 / "vocab64b.db"
+            if v64b.exists():
+                v64b.unlink()
+            s64b = ("import sqlite3\n"
+                    "from datetime import datetime\n"
+                    "from zoneinfo import ZoneInfo\n"
+                    f"con = sqlite3.connect(r'{v64b}')\n"
+                    "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+                    "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+                    "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 4)')\n"
+                    "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+                    "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+                    "review_duration INTEGER)')\n"
+                    "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+                    "now_ms = int(datetime.now(ZoneInfo('Asia/Shanghai')).timestamp() * 1000)\n"
+                    "for i in range(100):\n"
+                    "    con.execute('INSERT INTO review_log(card_id, word, direction, review_time, review_rating, review_state, review_duration) "
+                    f"VALUES(?, \\'w\\', \\'fwd\\', ?, ?, 1, NULL)', (i, now_ms - i * 60000, 3 if i < {n_bare} else 1))\n"
+                    "con.commit(); con.close()\n")
+            run(py, ["-c", s64b], tmp)
+            envx = dict(env64b, VOCAB_DB=str(v64b))
+            return run(py, ["scripts/opening_brief.py"], tmp, env_extra=envx)
+
+        rc_th82, out_th82, _eth82 = _thermo64(82)
+        rc_th70, out_th70, _eth70 = _thermo64(70)
+        gate("G64 温度计退出砍文案不锁死状态（82%死区不调/70%建议砍）",
+             rc_th82 == 0 and "状态 正常" in out_th82
+             and "结论：不调" in out_th82 and "死区" in out_th82
+             and rc_th70 == 0 and f"建议定额 {q64} → {q64 - 2}" in out_th70
+             and "进砍" in out_th70,
+             f"82% rc={rc_th82}/状态正常={'状态 正常' in out_th82}/死区不调={'死区' in out_th82}, "
+             f"70% rc={rc_th70}/建议砍至 {q64 - 2}={f'建议定额 {q64} → {q64 - 2}' in out_th70}")
+
+        # G65 B17 pull 遵循 BLOCK_CHECKLIST_DIR；B04 defer/pull 日期真实
+        # 校验＋30 天上限（不拦过去日期，G44 口径）；B10 三选一 drop 不再
+        # 阻塞收尾；B11 前日清单覆盖次日首练＋顺延到期当晚拦截；B04 当日
+        # 无新教 KP 时未勾清单照样检出（含假顺延日期不认）
+        iso65 = tmp / "iso_g65"
+        iso65.mkdir()
+        l65, v65 = iso65 / "learning.db", iso65 / "vocab.db"
+        cl65 = iso65 / "block_checklists"
+        cl65.mkdir()
+        env65 = {"LEARN_DB": str(l65), "VOCAB_DB": str(v65),
+                 "LEARN_SNAP": str(iso65 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(cl65)}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env65)
+        run(py, ["scripts/learn.py", "kp", "G65隔离KP", "--subject", "math"], tmp, env_extra=env65)
+        run(py, ["scripts/learn.py", "kp", "G65跨天KP", "--subject", "math"], tmp, env_extra=env65)
+        shutil.copy2(v32, v65)
+        rc_pull65_bad, _opb65, _epb65 = run(
+            py, ["scripts/block_checklist.py", "pull", "math", "G65块", "G65隔离KP",
+                 "--date", "2026-02-31", "--items", "子项甲|子项乙"], tmp, env_extra=env65)
+        rc_pull65, _op65, _ep65 = run(
+            py, ["scripts/block_checklist.py", "pull", "math", "G65块", "G65隔离KP",
+                 "--items", "子项甲|子项乙"], tmp, env_extra=env65)
+        f65 = cl65 / f"{shanghai_today()}-G65块.md"
+        rc_df65_bad1, _od651, _ed651 = run(py, ["scripts/block_checklist.py", "defer", str(f65), "9999-99-99"], tmp, env_extra=env65)
+        rc_df65_bad2, _od652, _ed652 = run(py, ["scripts/block_checklist.py", "defer", str(f65), "2026-02-31"], tmp, env_extra=env65)
+        far65 = (date.fromisoformat(shanghai_today()) + timedelta(days=60)).isoformat()
+        rc_df65_bad3, _od653, _ed653 = run(py, ["scripts/block_checklist.py", "defer", str(f65), far65], tmp, env_extra=env65)
+        yday65 = (date.fromisoformat(shanghai_today()) - timedelta(days=1)).isoformat()
+        rc_df65_ok1, _od654, _ed654 = run(py, ["scripts/block_checklist.py", "defer", str(f65), yday65], tmp, env_extra=env65)
+        fut65 = (date.fromisoformat(shanghai_today()) + timedelta(days=7)).isoformat()
+        rc_df65_ok2, _od655, _ed655 = run(py, ["scripts/block_checklist.py", "defer", str(f65), fut65], tmp, env_extra=env65)
+        # closing_check 场景（独立清单目录）：跨天覆盖、drop 终结、到期当晚拦
+        cl65b = iso65 / "cl_b"
+        cl65b.mkdir()
+        (cl65b / "2026-12-05-跨天.md").write_text(
+            "# 块清单 · 跨天块\n日期：2026-12-05\n科目：math\nKP：G65跨天KP\n\n"
+            "- [x] G65跨天KP｜子项甲\n", encoding="utf-8")
+        (cl65b / "2026-12-04-drop.md").write_text(
+            "# 块清单 · 放弃块\n日期：2026-12-04\n科目：math\nKP：G65放弃KP\n"
+            "顺延：剩余项顺延至 2026-12-03（第 3 次）\n三选一裁定：drop（明确放弃或降级移出本轮）\n\n"
+            "- [ ] G65放弃KP｜子项甲\n", encoding="utf-8")
+        (cl65b / "2026-12-04-due.md").write_text(
+            "# 块清单 · 到期块\n日期：2026-12-04\n科目：math\nKP：G65到期KP\n"
+            "顺延：剩余项顺延至 2026-12-06（第 1 次）\n\n"
+            "- [ ] G65到期KP｜子项甲\n", encoding="utf-8")
+        c65 = sqlite3.connect(l65)
+        kp65_id = c65.execute("SELECT kp_id FROM knowledge_points WHERE title='G65跨天KP'").fetchone()[0]
+        c65.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, verdict, created_at) "
+                    "VALUES('att_g65', ?, 'q', 'a', 'right', 0, '', NULL, '对', '2026-12-06 10:00:00')", (kp65_id,))
+        c65.commit(); c65.close()
+        env65b = dict(env65, BLOCK_CHECKLIST_DIR=str(cl65b))
+        rc_cc65_1, out_cc65_1, _ecc65_1 = run(py, ["scripts/closing_check.py", "2026-12-06"], tmp, env_extra=env65b)
+        # 当日无新教 KP：未勾清单（且顺延日期是假日期、不认）照样检出
+        (cl65b / "2026-12-08-未勾.md").write_text(
+            "# 块清单 · 当日未勾块\n日期：2026-12-08\n科目：math\nKP：G65未勾KP\n"
+            "顺延：剩余项顺延至 9999-99-99（第 1 次）\n\n"
+            "- [ ] G65未勾KP｜子项甲\n", encoding="utf-8")
+        rc_cc65_2, out_cc65_2, _ecc65_2 = run(py, ["scripts/closing_check.py", "2026-12-08"], tmp, env_extra=env65b)
+        gate("G65 清单目录 env＋defer 日期门＋drop 终结＋跨日覆盖/到期当晚拦/无新教也检出",
+             rc_pull65_bad != 0 and rc_pull65 == 0 and f65.exists()
+             and rc_df65_bad1 != 0 and rc_df65_bad2 != 0 and rc_df65_bad3 != 0
+             and rc_df65_ok1 == 0 and rc_df65_ok2 == 0
+             and rc_cc65_1 == 1 and "block_checklist_missing" not in out_cc65_1
+             and "block_checklist_defer_overdue" in out_cc65_1
+             and "2026-12-04-due.md" in out_cc65_1
+             and "2026-12-04-drop.md" not in out_cc65_1
+             and rc_cc65_2 != 0 and "block_checklist_unchecked" in out_cc65_2
+             and "2026-12-08-未勾.md" in out_cc65_2,
+             f"pull坏日期拒={rc_pull65_bad}/pull={rc_pull65}/落盘={f65.exists()}, "
+             f"defer假日期拒={rc_df65_bad1}/{rc_df65_bad2}/超30天拒={rc_df65_bad3}, "
+             f"合法顺延={rc_df65_ok1}/{rc_df65_ok2}, "
+             f"跨日对账 rc={rc_cc65_1}/误报缺失={'block_checklist_missing' in out_cc65_1}/"
+             f"due检出={'2026-12-04-due.md' in out_cc65_1}/drop不扰={'2026-12-04-drop.md' not in out_cc65_1}, "
+             f"无新教对账 rc={rc_cc65_2}/未勾检出={'block_checklist_unchecked' in out_cc65_2}")
+
+        # G66 B05 closing_check 日期严格校验：畸形日期（8 位串/ISO 周日期）
+        # 在对账、rest、owe 三个入口全拒且不许把坏键写进 rest_days/owe；
+        # B13 closing 侧面：0 字节 vocab.db 必须报故障显性化、不许静默跳过
+        iso66 = tmp / "iso_g66"
+        iso66.mkdir()
+        l66 = iso66 / "learning.db"
+        v66zero = iso66 / "vocab.db"
+        v66zero.write_bytes(b"")
+        cl66 = iso66 / "block_checklists"
+        cl66.mkdir()
+        env66 = {"LEARN_DB": str(l66), "VOCAB_DB": str(v66zero),
+                 "LEARN_SNAP": str(iso66 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(cl66)}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env66)
+        owe66_p = tmp / "data/owe.json"
+        rest66_p = tmp / "data/rest_days.json"
+        owe66_orig = owe66_p.read_bytes() if owe66_p.exists() else None
+        rest66_orig = rest66_p.read_bytes() if rest66_p.exists() else None
+        rc_d66, _od66, ed66 = run(py, ["scripts/closing_check.py", "20261206"], tmp, env_extra=env66)
+        rc_r66, _or66, _er66 = run(py, ["scripts/closing_check.py", "rest", "2026-W49-7", "坏键测试"], tmp, env_extra=env66)
+        rc_o66, _oo66, _eo66 = run(py, ["scripts/closing_check.py", "owe", "verdict_gap", "checker_bug", "坏键测试", "--day", "2026-W49-7"], tmp, env_extra=env66)
+        owe66_txt = owe66_p.read_text(encoding="utf-8") if owe66_p.exists() else ""
+        rest66_txt = rest66_p.read_text(encoding="utf-8") if rest66_p.exists() else ""
+        rc_f66, out_f66, _ef66 = run(py, ["scripts/closing_check.py", "2026-12-06"], tmp, env_extra=env66)
+        if owe66_orig is not None:
+            owe66_p.write_bytes(owe66_orig)
+        elif owe66_p.exists():
+            owe66_p.unlink()
+        if rest66_orig is not None:
+            rest66_p.write_bytes(rest66_orig)
+        elif rest66_p.exists():
+            rest66_p.unlink()
+        gate("G66 closing日期严格校验拒坏键＋0字节vocab故障显性化",
+             rc_d66 != 0 and "日期格式不对" in ed66
+             and rc_r66 != 0 and "2026-W49-7" not in rest66_txt
+             and rc_o66 != 0 and "2026-W49-7" not in owe66_txt
+             and rc_f66 != 0 and "vocab.db 缺 words 表" in out_f66,
+             f"对账畸形日期拒={rc_d66}, rest拒={rc_r66}/坏键写入={'2026-W49-7' in rest66_txt}, "
+             f"owe拒={rc_o66}/坏键写入={'2026-W49-7' in owe66_txt}, "
+             f"0字节库对账 rc={rc_f66}/故障显性化={'vocab.db 缺 words 表' in out_f66}")
+
+        # G61–G69 审计修复批四（2026-12-07 Gemini 全量审计 dashboard/quota/canary/
+        # safe_commit 侧：B02 导出侧、B06、B12 导出侧、B18、B19 残余行）
+        # G61 B02（dashboard_export 侧）：标题含 1 位 hex 伪后缀的快照行，
+        # 行尾锚定后标题不截断、下次复习日不丢（learn.py 侧拒绝已在 G61 前半）
+        iso61d = tmp / "iso_g61d"
+        (iso61d / "snapshots").mkdir(parents=True)
+        (iso61d / "snapshots/status.md").write_text(
+            "知识点总数: 1\n状态计数: 已讲解 1\n\n## 高等数学\n"
+            "- [已讲解] 矩阵（kp_a1）乘法（kp_018a4dc00e），下次复习 2026-12-07\n",
+            encoding="utf-8")
+        rc_p61d, out_p61d, _ep61d = run(
+            py, ["-c", "import sys, json; sys.path.insert(0, 'scripts'); "
+                       "import dashboard_export as de; "
+                       "print(json.dumps(de.parse_kps(), ensure_ascii=False))"],
+            tmp, env_extra={"LEARN_SNAP": str(iso61d / "snapshots/status.md")})
+        parsed61d = []
+        if rc_p61d == 0:
+            try:
+                parsed61d = json.loads(out_p61d)
+            except Exception:
+                parsed61d = []
+        gate("G61 dashboard_export行尾锚定不截断短伪后缀标题（dashboard侧）",
+             rc_p61d == 0 and len(parsed61d) == 1
+             and parsed61d[0]["title"] == "矩阵（kp_a1）乘法"
+             and parsed61d[0]["next_review"] == "2026-12-07",
+             f"parse rc={rc_p61d}, title={parsed61d[0]['title'] if parsed61d else None!r}, "
+             f"next_review={parsed61d[0]['next_review'] if parsed61d else None!r}")
+
+        # G67 B12（dashboard 侧）：全新空库（init+snap+vocab init）上
+        # dashboard_export rc=0、by_subject={} 的快照 dashboard_parts 只切 core
+        # 段 rc=0、标了休息日的 closing_check 不再被导出失败拖成 rc=2
+        iso67d = tmp / "iso_g67d"
+        (iso67d / "snapshots").mkdir(parents=True)
+        (iso67d / "checklists").mkdir(parents=True)
+        qdir67d = iso67d / "quota"
+        qdir67d.mkdir()
+        _marker67 = "<!-- weekly-quota:begin -->\n（待生成）\n<!-- weekly-quota:end -->\n"
+        (qdir67d / "proto.md").write_text("# 协议占位\n" + _marker67, encoding="utf-8")
+        (qdir67d / "cron.md").write_text("# 任务书占位\n" + _marker67, encoding="utf-8")
+        env67d = {"LEARN_DB": str(iso67d / "learning.db"),
+                  "VOCAB_DB": str(iso67d / "vocab.db"),
+                  "LEARN_SNAP": str(iso67d / "snapshots/status.md"),
+                  "DASHBOARD_OUT": str(iso67d / "dashboard.json"),
+                  "BLOCK_CHECKLIST_DIR": str(iso67d / "checklists"),
+                  "CLOSING_OWE_PATH": str(iso67d / "owe.json"),
+                  "CLOSING_REST_DAYS_PATH": str(iso67d / "rest_days.json"),
+                  "QUOTA_PROTOCOL_PATH": str(qdir67d / "proto.md"),
+                  "QUOTA_CRON_FILES": str(qdir67d / "cron.md"),
+                  "QUOTA_NOTION_OUT": str(qdir67d / "notion.md")}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env67d)
+        run(py, ["scripts/vocab.py", "init"], tmp, env_extra=env67d)
+        run(py, ["scripts/learn.py", "snap"], tmp, env_extra=env67d)
+        run(py, ["scripts/quota_sync.py"], tmp, env_extra=env67d)
+        rc_de67d, _ode67d, _ede67d = run(py, ["scripts/dashboard_export.py"], tmp, env_extra=env67d)
+        snap67d = {}
+        if (iso67d / "dashboard.json").exists():
+            snap67d = json.loads((iso67d / "dashboard.json").read_text(encoding="utf-8"))
+        dash_p67d = tmp / "data/dashboard.json"
+        dash_orig67d = dash_p67d.read_bytes() if dash_p67d.exists() else None
+        dash_p67d.write_bytes((iso67d / "dashboard.json").read_bytes())
+        rc_dp67d, _odp67d, _edp67d = run(py, ["scripts/dashboard_parts.py"], tmp)
+        parts67d = []
+        man67d = tmp / "data/dashboard_parts/manifest.json"
+        if man67d.exists():
+            parts67d = [p["part"] for p in json.loads(man67d.read_text(encoding="utf-8"))["parts"]]
+        if dash_orig67d is not None:
+            dash_p67d.write_bytes(dash_orig67d)
+        elif dash_p67d.exists():
+            dash_p67d.unlink()
+        rc_rest67d, _or67d, _er67d = run(
+            py, ["scripts/closing_check.py", "rest", shanghai_today(), "G67空库冒烟"],
+            tmp, env_extra=env67d)
+        rc_cc67d, _occ67d, _ecc67d = run(py, ["scripts/closing_check.py"], tmp, env_extra=env67d)
+        gate("G67 空库export/parts rc=0＋休息日closing不被导出拖垮（dashboard侧）",
+             rc_de67d == 0 and snap67d.get("kp", {}).get("total") == 0
+             and snap67d.get("kp", {}).get("by_subject") == {}
+             and rc_dp67d == 0 and parts67d == ["core"]
+             and rc_rest67d == 0 and rc_cc67d == 0,
+             f"export rc={rc_de67d}, parts rc={rc_dp67d}/段={parts67d}, "
+             f"rest rc={rc_rest67d}, closing rc={rc_cc67d}")
+
+        # G69 B19（canary 侧）：一条无时区时间戳只标该任务异常，
+        # 不许 TypeError 拖垮整个 check（修复前 rc=2 全表中止）
+        from datetime import datetime as _dt69
+        from zoneinfo import ZoneInfo as _ZI69
+        stamps_p69 = tmp / "data/canary_stamps.json"
+        stamps_orig69 = stamps_p69.read_bytes() if stamps_p69.exists() else None
+        now69 = _dt69.now(_ZI69("Asia/Shanghai")).isoformat(timespec="seconds")
+        stamps69 = {j: now69 for j in ("dashboard-sync", "daily-closing-check",
+                                       "daily-todo-refresh", "dagang-2027-watch",
+                                       "weekly-backup-learn-db", "weekly-memory-tidy")}
+        stamps69["daily-todo-refresh"] = "2026-12-06T12:00:00"
+        stamps_p69.write_text(json.dumps(stamps69, ensure_ascii=False), encoding="utf-8")
+        rc_cn69, out_cn69, err_cn69 = run(py, ["scripts/canary.py", "check"], tmp)
+        if stamps_orig69 is not None:
+            stamps_p69.write_bytes(stamps_orig69)
+        elif stamps_p69.exists():
+            stamps_p69.unlink()
+        gate("G69 canary无时区戳只标单任务不崩全表（canary侧）",
+             rc_cn69 == 1 and "daily-todo-refresh" in out_cn69 and "缺少时区" in out_cn69
+             and "dashboard-sync:" not in out_cn69
+             and "自身异常" not in err_cn69 and "Traceback" not in err_cn69,
+             f"check rc={rc_cn69}, 只标坏戳任务={'daily-todo-refresh' in out_cn69}, "
+             f"误伤其他任务={'dashboard-sync:' in out_cn69}")
+
+        # G69 B18（quota 侧）：weekly_quota.json 缺 items 键（结构残缺、JSON 合法）
+        # 必须走 .bak 回退并 rc=1，不许 KeyError 裸崩 rc=2 且不回退
+        wq_p69 = tmp / "data/weekly_quota.json"
+        wqbak_p69 = tmp / "data/weekly_quota.json.bak"
+        wq_orig69 = wq_p69.read_bytes() if wq_p69.exists() else None
+        wqbak_orig69 = wqbak_p69.read_bytes() if wqbak_p69.exists() else None
+        wqbak_p69.write_text(json.dumps(
+            {"effective_date": "2026-12-03",
+             "quotas": [{"label": "英语题量", "items": "翻译 2 小段", "per": "周"}]},
+            ensure_ascii=False), encoding="utf-8")
+        wq_p69.write_text(json.dumps(
+            {"effective_date": "2026-12-03", "quotas": [{"label": "bad"}]},
+            ensure_ascii=False), encoding="utf-8")
+        rc_q69, _oq69, err_q69 = run(py, ["scripts/quota_sync.py", "--check"], tmp)
+        restored69 = False
+        try:
+            restored69 = json.loads(wq_p69.read_text(encoding="utf-8"))["quotas"][0].get("items") == "翻译 2 小段"
+        except Exception:
+            restored69 = False
+        if wq_orig69 is not None:
+            wq_p69.write_bytes(wq_orig69)
+        if wqbak_orig69 is not None:
+            wqbak_p69.write_bytes(wqbak_orig69)
+        gate("G69 quota缺键结构校验触发bak回退（quota侧）",
+             rc_q69 == 1 and "已回退" in err_q69 and "KeyError" not in err_q69
+             and restored69,
+             f"--check rc={rc_q69}, 已回退={'已回退' in err_q69}, 文件恢复={restored69}")
+
+        # G69 B06（safe_commit 侧）：-a 与路径参数在跑钩子前被拒、HEAD 不动；
+        # 正常 -m 路径照常提交；已暂存的大文件仍被原钩子拦截（正道不变）
+        repo69 = tmp / "iso_sc69"
+        repo69.mkdir()
+        (repo69 / "git-hooks").mkdir()
+
+        def _run69c(args):
+            env = dict(os.environ)
+            env.pop("GIT_ALLOW_LARGE", None)
+            r = subprocess.run(args, cwd=str(repo69), capture_output=True,
+                               text=True, env=env, timeout=120)
+            return r.returncode, r.stdout, r.stderr
+
+        shutil.copy2(BASE / "git-hooks/pre-commit", repo69 / "git-hooks/pre-commit")
+        shutil.copy2(tmp / "scripts/safe_commit.sh", repo69 / "safe_commit.sh")
+        _run69c(["git", "init", "-q"])
+        _run69c(["git", "config", "user.email", "gate@test"])
+        _run69c(["git", "config", "user.name", "gate"])
+        (repo69 / "tracked.bin").write_bytes(b"small")
+        _run69c(["git", "add", "tracked.bin"])
+        rc_ok69, _ook69, _eok69 = _run69c(["bash", "safe_commit.sh", "-m", "init"])
+        (repo69 / "tracked.bin").write_bytes(b"x" * 1500000)
+        rc_a69, _oa69, err_a69 = _run69c(["bash", "safe_commit.sh", "-a", "-m", "bypass"])
+        rc_p69, _op69, err_p69 = _run69c(["bash", "safe_commit.sh", "tracked.bin", "-m", "bypass2"])
+        _rc_h69, out_h69, _eh69 = _run69c(["git", "cat-file", "-s", "HEAD:tracked.bin"])
+        _run69c(["git", "add", "tracked.bin"])
+        rc_s69b, _os69b, _es69b = _run69c(["bash", "safe_commit.sh", "-m", "staged big"])
+        gate("G69 safe_commit拒-a与路径参数＋暂存大文件仍拦（safe_commit侧）",
+             rc_ok69 == 0 and rc_a69 != 0 and "禁止" in err_a69
+             and rc_p69 != 0 and "禁止" in err_p69
+             and out_h69.strip() == "5" and rc_s69b != 0,
+             f"正常提交 rc={rc_ok69}, -a拒={rc_a69}, 路径拒={rc_p69}, "
+             f"HEAD大小={out_h69.strip()}, 暂存大文件拒={rc_s69b}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     failed = [n for n, ok, _ in RESULTS if not ok]

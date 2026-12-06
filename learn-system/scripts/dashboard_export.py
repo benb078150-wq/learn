@@ -83,7 +83,7 @@ def fail(msg):
 
 def run(args):
     out = subprocess.run(
-        [str(BASE / ".venv/bin/python")] + args,
+        [sys.executable] + args,
         capture_output=True, text=True, cwd=str(BASE),
     )
     if out.returncode != 0:
@@ -195,8 +195,12 @@ def parse_kps():
         if m:
             subject = m.group(1).strip()
             continue
-        # 兼容 learn.py MD5 碰撞随机后缀 kp_<hex>_<hex>（2026-12-06 P1-5 修）
-        m = re.match(r"-\s+\[(.+?)\]\s+(.+?)（kp_[0-9a-f]+(?:_[0-9a-f]+)?）(?:，下次复习\s+(\S+))?", line)
+        # 兼容 learn.py MD5 碰撞随机后缀 kp_<hex>_<hex>（2026-12-06 P1-5 修）。
+        # 行尾锚定＋标题贪婪＋真 kp_id 至少 10 位 hex（2026-12-07 审计 B02）：
+        # 标题里若含 1–5 位 hex 的伪后缀（如「矩阵（kp_a1）乘法」），旧非贪婪
+        # 正则会在伪后缀处提前截断、把后半段标题与复习日静默丢掉且 rc=0；
+        # 锚定行尾后只认行尾那个真正的 kp_id。
+        m = re.match(r"-\s+\[(.+?)\]\s+(.+)（kp_[0-9a-f]{10}(?:_[0-9a-f]{6})?）(?:，下次复习\s+(\S+))?$", line)
         if m and subject and m.group(1) != "已归档":
             kps.append({
                 "subject": subject,
@@ -215,6 +219,25 @@ def parse_kps():
 
 def parse_brief(text):
     info = {"stuck_open": 0, "stuck_old": 0, "mistakes": []}
+    if text.strip().startswith("数据库为空："):
+        # 空库分支（2026-12-07 审计 B12）：brief 在真空库上只输出一行
+        # 「数据库为空：」，没有卡点行。只读复核账本确为空（KP/卡点/错题
+        # 全 0）才返回零值结构；库非空却报空 = brief 输出与账本对不上，
+        # 照旧大声报错，不许拿零值顶替。
+        db = learn_db_path()
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10.0)
+            try:
+                n_db = (con.execute("SELECT COUNT(*) FROM knowledge_points").fetchone()[0]
+                        + con.execute("SELECT COUNT(*) FROM stuck_points").fetchone()[0]
+                        + con.execute("SELECT COUNT(*) FROM mistakes").fetchone()[0])
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            fail(f"校验空库时读 learning.db 失败: {e}")
+        if n_db > 0:
+            fail("brief 报「数据库为空」但 learning.db 里有 KP/卡点/错题，brief 输出与账本对不上，先人工核对")
+        return info
     # brief 的卡点行文案会变（现行： 「卡点池: 未销 6（其中 open 躺超 10 天 0）」），
     # 两个数字分开抓；但抓不到就是 brief 文案又变了或输出不全，必须报错，
     # 不许静默归零（2026-11-28 假 0 事故的教训，审计 K1）。
@@ -324,8 +347,10 @@ def main():
     due_raw = run(["scripts/learn.py", "due", "--n", "500"])
     if "到期复习" not in due_raw:
         fail("learn due 的输出里找不到「到期复习」标题，due 文案可能变了，先人工核对")
+    # learn.py due 已在 SQL 层排除未学习态（due_rows 的 status 白名单），
+    # 不再靠行文里的「（未学习）」字样过滤——标题含该字样的 KP 会被误伤（O08）
     kp_due_count = len([ln for ln in due_raw.splitlines()
-                        if ln.strip().startswith("-") and "（未学习）" not in ln])
+                        if ln.strip().startswith("-")])
 
     # 快照瘦身（Ben 2026-12-03 定）：by_subject 每条不再重复写 subject
     # （分组键就是科目名，页面按键分组、只读 title 与有值的 next_review），

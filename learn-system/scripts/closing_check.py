@@ -39,14 +39,16 @@ import json
 import os
 import sqlite3
 import sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 BASE = Path(__file__).resolve().parent.parent
 TZ = ZoneInfo("Asia/Shanghai")
-OWE_PATH = BASE / "data" / "owe.json"
-REST_DAYS_PATH = BASE / "data" / "rest_days.json"
+# 可选隔离路径（O07）：默认仍写 BASE/data/，不跟随 LEARN_DB——G43/G45 的
+# 隔离布局断言读写 tmp/data/owe.json 与 rest_days.json，改默认值会撞门。
+OWE_PATH = Path(os.environ.get("CLOSING_OWE_PATH") or (BASE / "data" / "owe.json"))
+REST_DAYS_PATH = Path(os.environ.get("CLOSING_REST_DAYS_PATH") or (BASE / "data" / "rest_days.json"))
 OWE_TTL_HOURS = 48
 OWE_MAX_ACTIVE = 2
 REASONS = ("checker_bug", "source_unavailable", "ben_deferred", "session_not_held")
@@ -54,6 +56,20 @@ REASONS = ("checker_bug", "source_unavailable", "ben_deferred", "session_not_hel
 
 def now_local() -> datetime:
     return datetime.now(TZ)
+
+
+def parse_ymd(s: str) -> str:
+    """严格校验 YYYY-MM-DD：fromisoformat 能过还不够，必须与输入逐字相等。
+    Python 3.11+ 的 fromisoformat 会放行 20261206、2026-W49-7（周日期）等
+    形态，带进对账会静默查空、写进 rest/owe 会落坏键（B05）。与 learn.py
+    的 metric.day / recheck_at 同口径。"""
+    try:
+        d = date.fromisoformat(s)
+        if d.isoformat() != s:
+            raise ValueError
+    except Exception:
+        raise ValueError(f"须为合法 YYYY-MM-DD 日期: {s}")
+    return s
 
 
 def load_owes() -> list:
@@ -223,30 +239,31 @@ def run_checks(day: str):
             "block_checklist", BASE / "scripts" / "block_checklist.py")
         cl_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cl_mod)
+    # 覆盖口径与 learn.py has_block_checklist_for_kp 对齐：不限当天——前日拉的
+    # 清单覆盖次日首练同样算覆盖（B11）；当日未勾清单的扫描移出 required_ids
+    # 分支：今天没有新教 KP（无首次 attempt）时，未勾清单照样要检出（B04）。
+    covered, unchecked_files = set(), []
+    if cl_mod is not None:
+        for f in sorted(cl_dir.glob("*.md")):
+            info = cl_mod.parse_checklist_full(f)
+            if info["date"] and info["date"] <= day and info.get("total", 0) >= 1:
+                # 空清单不算覆盖（2026-12-06 dsh 终审 P1-1，与 block_checklist verify 同口径）
+                covered.update(info["kps"])
+            if info["date"] == day and info["unchecked"] > 0 and not info["has_defer"]:
+                unchecked_files.append(f"{f.name}（未勾 {info['unchecked']} 项）")
     if required_ids:
         titles = {r["kp_id"]: r["title"] for r in
                   con.execute("SELECT kp_id, title FROM knowledge_points").fetchall()}
         required = {titles.get(k, k) for k in required_ids}
-        covered, unchecked_files = set(), []
-        if cl_mod is not None:
-            for f in sorted(cl_dir.glob("*.md")):
-                info = cl_mod.parse_checklist_full(f)
-                if info["date"] != day:
-                    continue
-                if info.get("total", 0) >= 1:
-                    # 空清单不算覆盖（2026-12-06 dsh 终审 P1-1，与 block_checklist verify 同口径）
-                    covered.update(info["kps"])
-                if info["unchecked"] > 0 and not info["has_defer"]:
-                    unchecked_files.append(f"{f.name}（未勾 {info['unchecked']} 项）")
         missing = sorted(required - covered)
         if missing:
             gaps.append({"check": "block_checklist_missing",
                          "substep": "|".join(missing),
-                         "detail": "今天新教 KP 无当天块清单覆盖: " + "、".join(missing[:5])})
-        if unchecked_files:
-            gaps.append({"check": "block_checklist_unchecked",
-                         "substep": "|".join(unchecked_files),
-                         "detail": "块清单未勾全且无顺延声明: " + "；".join(unchecked_files[:3])})
+                         "detail": "今天新教 KP 无块清单覆盖: " + "、".join(missing[:5])})
+    if unchecked_files:
+        gaps.append({"check": "block_checklist_unchecked",
+                     "substep": "|".join(unchecked_files),
+                     "detail": "块清单未勾全且无顺延声明: " + "；".join(unchecked_files[:3])})
     # B9 顺延语义检查（跨日生效）：顺延已逾期、或连续顺延 ≥3 次未落三选一
     if cl_mod is not None:
         defer_overdue, defer_triple = [], []
@@ -254,9 +271,14 @@ def run_checks(day: str):
             info = cl_mod.parse_checklist_full(f)
             if info["unchecked"] <= 0 or not info["has_defer"]:
                 continue
+            if (info.get("defer_choice") or "").startswith("drop"):
+                # 三选一已裁定 drop（明确放弃/移出本轮）＝清单生命周期终结，
+                # 不再报顺延逾期（B10）
+                continue
             if info["defer_count"] >= 3 and not info["defer_choice"]:
                 defer_triple.append(f"{f.name}（已连续顺延 {info['defer_count']} 次，未落三选一）")
-            elif info["defer_until"] and info["defer_until"] < day:
+            elif info["defer_until"] and info["defer_until"] <= day:
+                # 到期当天收尾仍未勾完且未再顺延即拦，不白放一天（B11）
                 defer_overdue.append(f"{f.name}（原定顺延至 {info['defer_until']}，未勾 {info['unchecked']} 项）")
         if defer_overdue:
             gaps.append({"check": "block_checklist_defer_overdue",
@@ -342,6 +364,10 @@ def run_checks(day: str):
     if vdb.exists():
         vcon = sqlite3.connect(f"file:{vdb}?mode=ro", uri=True)
         vtables = {r[0] for r in vcon.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "words" not in vtables:
+            # 文件在但没有 words 表＝0 字节残骸或未初始化：故障必须显性化，
+            # 不许静默跳过单词检查、把缺库故障吞掉（B13）
+            faults.append(f"vocab.db 缺 words 表（空文件或未初始化）: {vdb}")
         if "today_picks" in vtables and "review_log" in vtables:
             n_picks = vcon.execute(
                 "SELECT COUNT(*) FROM today_picks WHERE date = ?", (day,)).fetchone()[0]
@@ -462,9 +488,7 @@ def cmd_check(day: str) -> int:
 
 def cmd_rest(day: str, note: str) -> int:
     try:
-        datetime.fromisoformat(day)
-        if len(day) != 10:
-            raise ValueError
+        parse_ymd(day)
     except ValueError:
         print(f"[失败] 日期格式不对（须 YYYY-MM-DD）: {day}", file=sys.stderr)
         return 1
@@ -484,9 +508,7 @@ def cmd_owe(check: str, reason: str, note: str, day: str = None, substep: str = 
         day = now.date().isoformat()
     else:
         try:
-            datetime.fromisoformat(day)
-            if len(day) != 10:
-                raise ValueError
+            parse_ymd(day)
         except ValueError:
             print(f"[失败] --day 日期格式不对（须 YYYY-MM-DD）: {day}", file=sys.stderr)
             return 1
@@ -536,7 +558,7 @@ def main() -> int:
         return cmd_rest(day, note)
     day = args[0] if args else now_local().date().isoformat()
     try:
-        datetime.fromisoformat(day)
+        parse_ymd(day)
     except ValueError:
         print(f"[失败] 日期格式不对: {day}", file=sys.stderr)
         return 1

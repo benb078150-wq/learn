@@ -60,9 +60,11 @@ def main() -> int:
         return 1
     kp = snap.get("kp") or {}
     by_subject = kp.get("by_subject")
-    if not isinstance(by_subject, dict) or not by_subject:
+    if not isinstance(by_subject, dict):
         print("[失败] 快照缺 kp.by_subject，分段无从切起", file=sys.stderr)
         return 1
+    # by_subject == {} 是合法的空库快照（2026-12-07 审计 B12）：只切 core 段，
+    # 不许把「一个 KP 都没有」误判成快照损坏
 
     core = {k: v for k, v in snap.items() if k != "kp"}
     core["kp"] = {k: v for k, v in kp.items() if k != "by_subject"}

@@ -104,10 +104,15 @@ def cmd_check() -> int:
             continue
         try:
             last = datetime.fromisoformat(raw)
+            if last.tzinfo is None:
+                raise ValueError("缺时区偏移")
+            age_h = (now - last).total_seconds() / 3600
         except Exception:
-            dead.append(f"{job}: 时间戳读不出来（{raw}）")
+            # 无时区的时间戳能被 fromisoformat 解析、却会在相减时抛 TypeError；
+            # 解析与算龄必须同在一个 try 里，单条坏戳只标该任务异常，
+            # 不许拖垮整个 check（2026-12-07 审计 B19）
+            dead.append(f"{job}: 时间戳读不出来或缺少时区（{raw}）")
             continue
-        age_h = (now - last).total_seconds() / 3600
         if age_h > max_h:
             dead.append(f"{job}: 已 {age_h:.1f} 小时没跑（上限 {max_h} 小时，上次 {raw}）")
     if dead:

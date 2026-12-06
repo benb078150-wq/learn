@@ -257,11 +257,11 @@ def main() -> int:
 
         # ---------- 周定额 / 本月两件（metrics 落账） ----------
         week_metrics = lc.execute(
-            "SELECT name, value, day FROM metrics WHERE day >= ? ORDER BY day",
-            (week_start,)).fetchall()
+            "SELECT name, value, day FROM metrics WHERE day >= ? AND day <= ? ORDER BY day",
+            (week_start, t)).fetchall()
         month_metrics = lc.execute(
-            "SELECT name, value, day FROM metrics WHERE day >= ? ORDER BY day",
-            (month_start,)).fetchall()
+            "SELECT name, value, day FROM metrics WHERE day >= ? AND day <= ? ORDER BY day",
+            (month_start, t)).fetchall()
 
         def find_metric(rows, name):
             hits = [r for r in rows if (r["name"] or "") == name]
@@ -284,23 +284,37 @@ def main() -> int:
         except Exception as e:
             lc.close(); vc.close()
             return fail(f"新词定额配置 new_word_quota.json 读取失败: {e}")
+        # 到期口径与 vocab.py stats/today 严格一致：排除当日 today_picks 已锁定的
+        # 新词/反向新卡（它们单列在 uncleared 里数，不许混进到期把负载算虚高，
+        # 否则刹车阀误降档、words_left 双算——B08）
         fwd_due = vc.execute(
-            "SELECT COUNT(*) FROM words WHERE introduced=1 AND due<=?", (t,)).fetchone()[0]
+            "SELECT COUNT(*) FROM words WHERE introduced=1 AND due<=? "
+            "AND word NOT IN (SELECT word FROM today_picks WHERE date=? AND kind='new')",
+            (t, t)).fetchone()[0]
         rev_due = vc.execute(
-            "SELECT COUNT(*) FROM words WHERE rev_introduced=1 AND rev_due<=?", (t,)).fetchone()[0]
+            "SELECT COUNT(*) FROM words WHERE rev_introduced=1 AND rev_due<=? "
+            "AND word NOT IN (SELECT word FROM today_picks WHERE date=? AND kind='rev_new')",
+            (t, t)).fetchone()[0]
         load_total = fwd_due + rev_due
         valve = quota_base if load_total <= 140 else (8 if load_total <= 180 else 0)
         eff_quota = max(0, min(quota_base, valve))
         picks_new = [r[0] for r in vc.execute(
             "SELECT word FROM today_picks WHERE date=? AND kind='new'", (t,))]
-        picks_rev_new = vc.execute(
-            "SELECT COUNT(*) FROM today_picks WHERE date=? AND kind='rev_new'", (t,)).fetchone()[0]
+        picks_rev_new_words = [r[0] for r in vc.execute(
+            "SELECT word FROM today_picks WHERE date=? AND kind='rev_new'", (t,))]
+        picks_rev_new = len(picks_rev_new_words)
         new_uncleared = 0
         if picks_new:
             marks = ",".join("?" * len(picks_new))
             new_uncleared = vc.execute(
                 f"SELECT COUNT(*) FROM words WHERE word IN ({marks}) AND due<=?",
                 (*picks_new, t)).fetchone()[0]
+        rev_new_uncleared = 0
+        if picks_rev_new_words:
+            marks = ",".join("?" * len(picks_rev_new_words))
+            rev_new_uncleared = vc.execute(
+                f"SELECT COUNT(*) FROM words WHERE word IN ({marks}) AND rev_due<=?",
+                (*picks_rev_new_words, t)).fetchone()[0]
         tier1 = vc.execute(
             "SELECT COUNT(*), SUM(introduced) FROM words WHERE tier=1").fetchone()
 
@@ -311,17 +325,19 @@ def main() -> int:
         learned = lc.execute(
             "SELECT k.kp_id, k.title, k.subject, substr(k.created_at,1,10) AS cday, "
             "  (SELECT MAX(substr(a.created_at,1,10)) FROM attempts a "
-            "   WHERE a.kp_id = k.kp_id) AS last_attempt, "
+            "   WHERE a.kp_id = k.kp_id AND substr(a.created_at,1,10) <= ?) AS last_attempt, "
             "  (SELECT COUNT(*) FROM attempts a WHERE a.kp_id = k.kp_id "
-            "   AND a.result = 'wrong' AND substr(a.created_at,1,10) >= ?) AS wrong30, "
+            "   AND a.result = 'wrong' AND substr(a.created_at,1,10) >= ? "
+            "   AND substr(a.created_at,1,10) <= ?) AS wrong30, "
             "  r.last_reviewed_at "
             "FROM knowledge_points k LEFT JOIN reviews r ON r.kp_id = k.kp_id "
             "WHERE k.status IN ('已讲解','练习中')",
-            ((today - timedelta(days=30)).isoformat(),)).fetchall()
+            (t, (today - timedelta(days=30)).isoformat(), t)).fetchall()
         rotation_all = []
         for r in learned:
+            # 触碰日只取 <= 今天的：未来日期的脏记录不许把闲置天数算成负数（O04）
             touch = max([x for x in (r["last_attempt"], d(r["last_reviewed_at"]),
-                                     r["cday"]) if x] or [""])
+                                     r["cday"]) if x and x <= t] or [""])
             idle = days_between(touch, t) if touch else None
             rotation_all.append({"title": r["title"], "subject": r["subject"],
                                  "touch": touch, "idle": idle,
@@ -345,8 +361,8 @@ def main() -> int:
         th_bare = th_bare or 0
         th_rate = (th_bare / th_total) if th_total else None
         last_adj = lc.execute(
-            "SELECT value, note, day FROM metrics WHERE name = '温度计调额' "
-            "ORDER BY day DESC, created_at DESC LIMIT 1").fetchone()
+            "SELECT value, note, day FROM metrics WHERE name = '温度计调额' AND day <= ? "
+            "ORDER BY day DESC, created_at DESC LIMIT 1", (t,)).fetchone()
 
         # ---------- 单词每词实测耗时（第十二节试行①，只作展示） ----------
         # review_log.review_time 是每次评分的真实时刻（毫秒 epoch）：同一
@@ -426,6 +442,9 @@ def main() -> int:
             _ci = _cl_mod.parse_checklist_full(_cf)
             if _ci["unchecked"] <= 0 or not _ci["has_defer"]:
                 continue
+            if (_ci.get("defer_choice") or "").startswith("drop"):
+                # 三选一已裁定 drop＝生命周期终结，不再提醒（B10）
+                continue
             if _ci["defer_count"] >= 3 and not _ci["defer_choice"]:
                 defer_due.append(f"{_cf.name}（已连续顺延 {_ci['defer_count']} 次，须三选一：当场清完/拆小块重拉/放弃降级）")
             elif _ci["defer_until"] and _ci["defer_until"] <= t:
@@ -443,8 +462,8 @@ def main() -> int:
         tags = ""
         if age is not None and age > 7:
             tags += "，超期，今晚格1必排"
-        if age is not None and age > 10:
-            tags += f"，已躺 {age} 天，超 10 天要先重新诊断"
+        if age is not None and age >= 10:
+            tags += f"，已躺 {age} 天，满 10 天要先重新诊断"
         out.append(f"  - [{r['subject']}] {r['title']}（open，入池 {d(r['created_at'])}{tags}）")
     for r in recheck_future:
         out.append(f"  - [{r['subject']}] {r['title']}（rechecking，复验日 {d(r['recheck_at'])}，未到）")
@@ -512,7 +531,7 @@ def main() -> int:
     # 2026-12-07 起采集一周（grid_timing 五格实测计时），2026-12-14
     # 出校准报告、Ben 拍板后才启用闸。
     n_deep = min(len(unclosed), 2)
-    words_left = fwd_due + rev_due + new_uncleared
+    words_left = fwd_due + rev_due + new_uncleared + rev_new_uncleared
     cand = [("前置", "默图")]
     deep_order = overdue_opens + [r for r in unclosed if r["id"] not in overdue_ids]
     for r in deep_order[:n_deep]:
@@ -551,7 +570,16 @@ def main() -> int:
     # ---------- 温度计（第十二节试行③） ----------
     out.append("【温度计（第十二节试行③：单词定额微调）】")
     if last_adj:
-        adj_state = "砍" if "砍" in (last_adj["note"] or "") else "正常"
+        # 状态判定先认结构化标签与退出字样，再认「砍」：脚本自己的建议文案
+        # 「退出砍、恢复 +2」含「砍」字，旧判定会把已退出砍的状态永久锁死
+        # 在「砍」态（B09）
+        note_s = (last_adj["note"] or "").strip()
+        if "状态=正常" in note_s or any(k in note_s for k in ("退出砍", "解除砍", "恢复")):
+            adj_state = "正常"
+        elif "状态=砍" in note_s or "砍" in note_s:
+            adj_state = "砍"
+        else:
+            adj_state = "正常"
         adj_info = (f"上次调额 {last_adj['day']}（调整后定额 {last_adj['value']:g}，"
                     f"状态 {adj_state}；账面｜metrics 温度计调额）")
     else:
@@ -585,9 +613,10 @@ def main() -> int:
             out.append(f"结论：不调。{why}，但刹车阀为 0（负载爆仓停新词），温度计不破刹车总闸。")
         else:
             new_quota = max(0, min(THERMO_MAX, quota_base + delta))
+            state_tag = "状态=砍" if delta < 0 else "状态=正常"
             out.append(f"结论：建议定额 {quota_base} → {new_quota}（{why}，调幅封顶 ±{THERMO_STEP}）；"
                        "当晚场按此更新 data/new_word_quota.json（并同步 .bak），落完记 metric「温度计调额」"
-                       "（value=新定额、note 记状态）才算调过。")
+                       f"（value=新定额、note 写「{state_tag}｜<原因>」）才算调过。")
     out.append("")
     # 预计时长（估算，明示假设）
     est = (MIN_MINDMAP + MIN_PER_STUCK * n_deep + MIN_ROTATION

@@ -266,10 +266,34 @@ def require_words_table(con):
              "（或从 learn-data 私有仓恢复 data/vocab.db）")
 
 
+def connect_existing(readonly=False):
+    """连已存在的词库（审计 B13）：文件不存在先 fail，绝不让 sqlite3.connect
+    偷偷建 0 字节空文件——空文件会骗过 closing_check 的 exists 检查、把缺库
+    故障静默吞掉。只读命令走 mode=ro，顺带防写。报错文案保留「[失败]」「init」
+    两要素（G59 断言靠它）。"""
+    p = db_path()
+    if not p.exists():
+        fail("词库不存在：先跑 vocab.py init 建表，再 build <词表> 导入"
+             "（或从 learn-data 私有仓恢复 data/vocab.db）")
+    if readonly:
+        uri = p.resolve().as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, uri=True, timeout=10.0)
+    else:
+        con = sqlite3.connect(p, timeout=10.0)
+    require_words_table(con)
+    return con
+
+
 def cmd_build(path):
-    lines = [l.strip().lower() for l in open(path, encoding="utf-8") if l.strip()]
+    try:
+        lines = [l.strip().lower() for l in open(path, encoding="utf-8") if l.strip()]
+    except OSError as e:
+        fail(f"词表文件读不了: {e}")
     words = list(dict.fromkeys(lines))
     d = load_ecdict()
+    # VOCAB_DB 指向不存在的父目录时先建目录再连（审计 B19：此前 build 不建目录、
+    # 与 init 口径不一致，连接直接报 unable to open database file）
+    db_path().parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(db_path(), timeout=10.0)
     init_vocab_db(con)
     tier_map = load_tier_map()
@@ -323,8 +347,7 @@ def cmd_build(path):
 
 
 def cmd_migrate():
-    con = sqlite3.connect(db_path(), timeout=10.0)
-    require_words_table(con)
+    con = connect_existing(readonly=False)
     cols = [r[1] for r in con.execute("PRAGMA table_info(words)")]
     for col, ddl in [
         ("example", "ALTER TABLE words ADD COLUMN example TEXT"),
@@ -376,6 +399,10 @@ def cmd_migrate():
             used_ids.add(c.card_id)
             con.execute("UPDATE words SET rev_card=? WHERE word=? AND rev_card IS NULL",
                         (c.to_json(), w))
+    # 旧库可能只有 words 表：补齐 review_log/today_picks，否则 migrate 完跑 stats
+    # 立刻因缺 today_picks 报错（审计 B13；三表定义以 VOCAB_SCHEMA 为唯一出处）
+    con.execute(VOCAB_SCHEMA[1])
+    con.execute(VOCAB_SCHEMA[2])
     con.commit()
     print("迁移完成")
 
@@ -391,45 +418,56 @@ def cmd_enrich():
     items = data if isinstance(data, list) else [data]
     if not items:
         fail("enrich 收到空数组，没有要存的词")
-    con = sqlite3.connect(db_path(), timeout=10.0)
-    require_words_table(con)
-    done = []
+    con = connect_existing(readonly=False)
+    # 写入前先全量校验并按词合并出「最终期望值」，再统一落盘、按最终值回读
+    # （审计 B03：旧版边写边 commit、同批同词重复时回读拿中间值比对必然失败，
+    # 形成「报错但已写盘」的撕裂；数字字段被 SQLite 隐式转文本同样撕裂；
+    # 纯空白串还能静默擦掉已有钩子。审计 B19：word 非字符串时旧版裸 AttributeError）
+    expected = {}  # word -> {col: final_str_value}
+    order = []
     for item in items:
-        if not isinstance(item, dict) or not item.get("word"):
+        if not isinstance(item, dict) or not isinstance(item.get("word"), str) or not item["word"].strip():
             con.close()
-            fail("enrich 每条都要有 word 字段")
-        # 只更新这次给了的字段：缺 example/hook 时不许拿空串覆盖已存的例句钩子
-        # 只更新这次给了非空值的字段：空串也不许覆盖已存的例句/钩子
-        # （注释原意如此，但旧代码只排除了 None，"" 会把已存内容抹掉）
-        fields = {k: item[k] for k in ("example", "hook") if item.get(k)}
+            fail("enrich 每条都要有非空字符串 word 字段")
+        w = item["word"].strip().lower()
+        fields = {}
+        for k in ("example", "hook"):
+            if k in item and item[k] is not None:
+                if not isinstance(item[k], str):
+                    con.close()
+                    fail(f"enrich 的 {k} 必须是字符串（{w} 收到 {type(item[k]).__name__}）")
+                val = item[k].strip()
+                if val:
+                    fields[k] = val
         if not fields:
             con.close()
-            fail(f"enrich 至少要给 example 或 hook 一个字段（{item['word']}）")
+            fail(f"enrich 至少要给非空 example 或 hook 一个字段（{w}）")
         sets = ", ".join(f"{k}=?" for k in fields)
-        cur = con.execute(f"UPDATE words SET {sets} WHERE word=?",
-                          (*fields.values(), item["word"].lower()))
+        cur = con.execute(f"UPDATE words SET {sets} WHERE word=?", (*fields.values(), w))
         if cur.rowcount == 0:
             con.close()
             fail(f"词库里没有 {item['word']}，例句和钩子没存上（整批未提交）")
-        done.append((item["word"].lower(), fields))
+        expected.setdefault(w, {}).update(fields)
+        if w not in order:
+            order.append(w)
     con.commit()
     con.close()
     # 回读门：提交后另开连接从盘回读逐词核对（与 _verify_grade 同口径；
-    # 复用原连接等于在自己的事务视图里自证，2026-12-04 外部审阅 P1-6）
+    # 复用原连接等于在自己的事务视图里自证，2026-12-04 外部审阅 P1-6）。
+    # 按合并后的最终值核对，同批同词重复以最后一条为准、不再误报失败。
     con = sqlite3.connect(db_path(), timeout=10.0)
-    for word, fields in done:
+    for word in order:
+        fields = expected[word]
         cols = ", ".join(fields.keys())
         row = con.execute(f"SELECT {cols} FROM words WHERE word=?", (word,)).fetchone()
         if row is None or any(row[i] != v for i, v in enumerate(fields.values())):
             con.close()
             fail(f"enrich 回读失败：{word} 的例句/钩子与刚写入的不一致")
     con.close()
-    # 同一批里同词出现两次只报一次（数据按最后一条写、对账无误，纯输出去重；
-    # 2026-12-06 dsh 终审 P2-h）
-    for word in dict.fromkeys(w for w, _f in done):
+    for word in order:
         print(f"已给 {word} 配上例句和钩子")
-    if len(done) > 1:
-        print(f"[回读] 批量 enrich {len(done)} 词已从盘回读核对")
+    if len(order) > 1:
+        print(f"[回读] 批量 enrich {len(order)} 词已从盘回读核对")
 
 
 def _parse_rating(rating):
@@ -442,8 +480,7 @@ def _parse_rating(rating):
 
 
 def cmd_stats():
-    con = sqlite3.connect(db_path(), timeout=10.0)
-    require_words_table(con)
+    con = connect_existing(readonly=True)
     total = con.execute("SELECT COUNT(*) FROM words").fetchone()[0]
     intro = con.execute("SELECT COUNT(*) FROM words WHERE introduced=1").fetchone()[0]
     today = today_local().isoformat()
@@ -477,13 +514,11 @@ def cmd_today(new_count=None, peek=False):
         # 定额走配置唯一真源（data/new_word_quota.json）；命令行显式传参
         # 才是临时覆盖。刹车阀仍在下面按负载压这个定额，两层分开。
         new_count = load_new_word_quota()
-    if peek:
-        # 只读模式（2026-12-03 盲检 B1 修）：SQLite 层 mode=ro 打开，
-        # 任何写操作都会直接报错、绝无静默落盘；以下分支一律不 INSERT/UPDATE。
-        con = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=10.0)
-    else:
-        con = sqlite3.connect(db_path(), timeout=10.0)
-    require_words_table(con)
+    # peek 只读模式（2026-12-03 盲检 B1 修）：SQLite 层 mode=ro 打开，
+    # 任何写操作都会直接报错、绝无静默落盘；以下分支一律不 INSERT/UPDATE。
+    # 连接统一走 connect_existing（审计 B13）：缺库先 fail、不建 0 字节文件，
+    # URI 改用 Path.as_uri() 拼，免手拼 file: 在特殊路径下出错。
+    con = connect_existing(readonly=peek)
     today = today_local().isoformat()
     # 先查当日已锁定名单（2026-12-06 P0-4 修）：同日二次调用 today 时，
     # 当日抽出的 new / rev_new 在 words 里已置 introduced=1, due=today，
@@ -552,8 +587,13 @@ def cmd_today(new_count=None, peek=False):
             (*saved_rev, today))}
         rev_new = [w for w in saved_rev if w in ungraded_rev]
     else:
+        # 当日刚抽出的新词不许同次进反向池（审计 B14）：上面的新词分支刚把它们
+        # 置 introduced=1，不排除就会被本查询捞中——正向还没学过就拉去反向拼写，
+        # 且与 --peek（不落盘置位、池里天然没有它们）口径自相矛盾。
+        today_new_set = saved_new_set | set(new)
         rev_pool = [r[0] for r in con.execute(
-            "SELECT word FROM words WHERE introduced=1 AND rev_introduced=0 AND tier=1")]
+            "SELECT word FROM words WHERE introduced=1 AND rev_introduced=0 AND tier=1")
+            if r[0] not in today_new_set]
         random.shuffle(rev_pool)
         rev_new = rev_pool[:10]
         if not peek:
@@ -580,8 +620,7 @@ def cmd_today(new_count=None, peek=False):
 
 
 def cmd_reveal(word):
-    con = sqlite3.connect(db_path(), timeout=10.0)
-    require_words_table(con)
+    con = connect_existing(readonly=True)
     row = con.execute("SELECT phonetic, meaning, example, hook FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if row:
@@ -641,8 +680,7 @@ def cmd_grade_rev(word, rating):
     rating = _parse_rating(rating)
     if rating is None:
         fail("评分必须是 1–4 的整数")
-    con = sqlite3.connect(db_path(), timeout=10.0)
-    require_words_table(con)
+    con = connect_existing(readonly=False)
     row = con.execute("SELECT rev_card, rev_introduced FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if not row:
@@ -657,7 +695,11 @@ def cmd_grade_rev(word, rating):
         con.close()
         print(f"[跳过] {word}（反向）10 秒内已有相同评分 {rating}，防重复提交（不重复改排期、不重复写流水）")
         return
-    card = Card.from_json(row[0])
+    try:
+        card = Card.from_json(row[0])
+    except Exception:
+        con.close()
+        fail(f"{word} 的 FSRS 卡数据损坏，解析失败——请人工检查 vocab.db 再继续（不许静默重置排期）")
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
     due = card.due.astimezone(TZ).date().isoformat()
@@ -676,8 +718,7 @@ def cmd_grade(word, rating):
     rating = _parse_rating(rating)
     if rating is None:
         fail("评分必须是 1–4 的整数")
-    con = sqlite3.connect(db_path(), timeout=10.0)
-    require_words_table(con)
+    con = connect_existing(readonly=False)
     row = con.execute("SELECT fsrs_card, introduced FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if not row:
@@ -691,7 +732,11 @@ def cmd_grade(word, rating):
         con.close()
         print(f"[跳过] {word} 10 秒内已有相同评分 {rating}，防重复提交（不重复改排期、不重复写流水）")
         return
-    card = Card.from_json(row[0])
+    try:
+        card = Card.from_json(row[0])
+    except Exception:
+        con.close()
+        fail(f"{word} 的 FSRS 卡数据损坏，解析失败——请人工检查 vocab.db 再继续（不许静默重置排期）")
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
     due = card.due.astimezone(TZ).date().isoformat()
@@ -709,8 +754,7 @@ def cmd_grade(word, rating):
 def cmd_export_week(path=None):
     """导出未来 7 天到期词（正向+反向）为一份纸面可用的离线清单：
     Muse 不可用时照着它自学，不让单词账挂零（降级预案用）。"""
-    con = sqlite3.connect(db_path(), timeout=10.0)
-    require_words_table(con)
+    con = connect_existing(readonly=True)
     t = today_local()
     horizon = (t + timedelta(days=7)).isoformat()
     fwd = con.execute(

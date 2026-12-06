@@ -49,13 +49,18 @@ import os
 import re
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 BASE = Path(__file__).resolve().parent.parent
 TZ = ZoneInfo("Asia/Shanghai")
-OUT_DIR = BASE / "data" / "block_checklists"
+
+
+def out_dir() -> Path:
+    """清单目录：遵循 BLOCK_CHECKLIST_DIR（与 learn.py/closing_check.py/
+    opening_brief.py 同口径，B17）；未设时用默认 data/block_checklists。"""
+    return Path(os.environ.get("BLOCK_CHECKLIST_DIR") or (BASE / "data" / "block_checklists"))
 def _default_ledger_dir() -> Path:
     if os.environ.get("BLOCK_CHECKLIST_LEDGER_DIR"):
         return Path(os.environ["BLOCK_CHECKLIST_LEDGER_DIR"])
@@ -76,6 +81,20 @@ SUBJECT_LEDGER = {
     "chinese": "真题逐题台账-语文.md",
 }
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def parse_ymd(s):
+    """严格校验 YYYY-MM-DD 真实日历日期：合法返回 date 对象，非法返回 None。
+    只对格式不够——2026-02-31、9999-99-99 这类假日期写进顺延行后，
+    closing_check/opening_brief 的字符串比较永远判不出逾期，门被永久
+    绕过（B04）。"""
+    if not isinstance(s, str) or not DATE_RE.match(s):
+        return None
+    try:
+        d = date.fromisoformat(s)
+    except ValueError:
+        return None
+    return d if d.isoformat() == s else None
 
 
 def fail(msg: str) -> int:
@@ -151,8 +170,8 @@ def cmd_pull(args: list) -> int:
     i = 0
     while i < len(args):
         if args[i] == "--date":
-            if i + 1 >= len(args) or not DATE_RE.match(args[i + 1]):
-                return fail("--date 后要跟 YYYY-MM-DD")
+            if i + 1 >= len(args) or parse_ymd(args[i + 1]) is None:
+                return fail("--date 后要跟合法的 YYYY-MM-DD 真实日期")
             date = args[i + 1]
             i += 2
         elif args[i] == "--items":
@@ -221,9 +240,10 @@ def cmd_pull(args: list) -> int:
         for topic, notes in by_kp[kp]:
             lines.append(f"- [ ] {kp}｜{topic}" + (f"（{notes}）" if notes else ""))
             n_items += 1
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    od = out_dir()
+    od.mkdir(parents=True, exist_ok=True)
     safe_block = re.sub(r"[\\/:*?\"<>|]", "_", block)
-    out = OUT_DIR / f"{date}-{safe_block}.md"
+    out = od / f"{date}-{safe_block}.md"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     back = out.read_text(encoding="utf-8")
     if back.count("- [ ]") != n_items or f"日期：{date}" not in back or src_line not in back:
@@ -257,7 +277,9 @@ def parse_checklist_full(path: Path) -> dict:
             source = "kp" if "无真题台账行" in line else "ledger"
         elif line.startswith("顺延："):
             m = re.search(r"(\d{4}-\d{2}-\d{2})", line)
-            if m:
+            if m and parse_ymd(m.group(1)) is not None:
+                # 顺延日期必须是真实日历日期：手工改成 9999-99-99 这类假日期
+                # 的顺延行不认（B04），按无顺延声明处理、让收尾门照常拦。
                 has_defer = True
                 defer_until = m.group(1)
                 cm = re.search(r"第\s*(\d+)\s*次", line)
@@ -317,8 +339,15 @@ def cmd_defer(args: list) -> int:
         else:
             rest.append(args[i])
             i += 1
-    if len(rest) != 2 or not DATE_RE.match(rest[1]):
+    if len(rest) != 2:
         return fail("用法: block_checklist.py defer <清单文件> <YYYY-MM-DD> [--choice clear|split|drop]")
+    until_d = parse_ymd(rest[1])
+    if until_d is None:
+        return fail(f"顺延日期必须是合法的 YYYY-MM-DD 真实日期: {rest[1]}")
+    max_until = datetime.now(TZ).date() + timedelta(days=30)
+    if until_d > max_until:
+        return fail(f"顺延日期不能超过今天起 30 天（收到 {rest[1]}，上限 {max_until.isoformat()}）")
+    # 不禁止过去日期：逾期清单补记顺延、三选一裁定落盘都要往回写（G44 口径）。
     path, until_day = Path(rest[0]), rest[1]
     if not path.exists():
         return fail(f"清单文件不存在: {path}")

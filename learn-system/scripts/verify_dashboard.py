@@ -12,7 +12,7 @@
 用法：
   .venv/bin/python scripts/verify_dashboard.py <getDashboard 输出存成的 JSON 文件>
 文件格式：getDashboard 动作返回的 JSON（顶层含 snapshot，或直接就是 snapshot）。
-比对项：generated_at、kp.total、kp.status_counts、四科 by_subject 条数、mock_exam（一模成绩段，2026-12-05 加入：空间存的快照若还没带上这段，就是同步没跟上，必须报出来，不许肉眼放行）。
+比对项：generated_at、kp.total、kp.status_counts、kp.due_count、四科 by_subject 条数与明细、mock_exam（一模成绩段，2026-12-05 加入：空间存的快照若还没带上这段，就是同步没跟上，必须报出来，不许肉眼放行）；vocab/stuck/weekly/target/mistakes 五段全字段比对（O08 扩展：due_count、by_subject 明细与 mistakes 段原先不在核对内）。
 任一项对不上 → 报错并退出码 1（不许报通过）；全对 → 打印 [核对] 通过并退出 0。
 """
 import json
@@ -55,15 +55,20 @@ def main(argv) -> int:
         errors.append(f"kp.total 对不上：空间 {vkp.get('total')} vs 本地 {lkp.get('total')}")
     if vkp.get("status_counts") != lkp.get("status_counts"):
         errors.append(f"status_counts 对不上：空间 {vkp.get('status_counts')} vs 本地 {lkp.get('status_counts')}")
+    if vkp.get("due_count") != lkp.get("due_count"):
+        errors.append(f"kp.due_count 对不上：空间 {vkp.get('due_count')} vs 本地 {lkp.get('due_count')}")
     lsub = {s: len(rows) for s, rows in (lkp.get("by_subject") or {}).items()}
     vsub = {s: len(rows) for s, rows in (vkp.get("by_subject") or {}).items()}
     if vsub != lsub:
         errors.append(f"分科条数对不上：空间 {vsub} vs 本地 {lsub}")
+    if (vkp.get("by_subject") or {}) != (lkp.get("by_subject") or {}):
+        errors.append("kp.by_subject 明细对不上：空间与本地导出的 KP 明细（标题/状态/下次复习）不一致")
     lm, vm = local.get("mock_exam"), live.get("mock_exam")
     if lm != vm:
         errors.append(f"mock_exam 对不上：空间 {vm} vs 本地 {lm}")
     # 核心批扩展核对：vocab / stuck / weekly / target 全字段防静默漂移
-    for sec in ("vocab", "stuck", "weekly", "target"):
+    # O08 扩展：mistakes 段同口径全字段比对
+    for sec in ("vocab", "stuck", "weekly", "target", "mistakes"):
         if live.get(sec) != local.get(sec):
             errors.append(f"{sec} 段对不上：空间与本地导出不一致")
     if errors:
@@ -72,7 +77,7 @@ def main(argv) -> int:
         return 1
     print(f"[核对] getDashboard 与本地导出一致：generated_at {local.get('generated_at')}，"
           f"KP {lkp.get('total')}，分科 {lsub}，状态 {lkp.get('status_counts')}，"
-          f"vocab/stuck/weekly/target 全齐")
+          f"vocab/stuck/weekly/target/mistakes 全齐")
     return 0
 
 

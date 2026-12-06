@@ -66,6 +66,9 @@ def load_words() -> list:
 
 
 def count_word(word: str, text: str) -> int:
+    # 首尾独立单引号放行（O06）：先去掉不夹在字母间的引号（'word' 的引语引号），
+    # 保留 don't 类缩写内撇号；否则被引号包住的词会被词界正则误杀、永远数不到。
+    text = re.sub(r"(?<![a-z])'|'(?![a-z])", " ", text)
     # 词界匹配：两侧不能是字母/撇号（don't 一类按整词在文本里出现才算）
     pat = re.compile(r"(?<![a-z'])" + re.escape(word) + r"(?![a-z'])")
     return len(pat.findall(text))

@@ -52,24 +52,40 @@ def _targets() -> dict:
             "notion": Path(notion)}
 
 
+def _validate_quota(data):
+    """结构校验（2026-12-07 审计 B18）：只验「字段在不在」不够—— quotas
+    必须是 非空 list、每条必须含非空字符串 label/items/per，否则 load 成功
+    后 render_block 会在下游抛 KeyError、绕过 .bak 回退。主文件与 .bak
+    回退分支共用同一把尺。"""
+    if not isinstance(data, dict) or not isinstance(data.get("effective_date"), str) \
+            or not data["effective_date"].strip():
+        raise ValueError("缺 effective_date 字段")
+    quotas = data.get("quotas")
+    if not isinstance(quotas, list) or not quotas:
+        raise ValueError("quotas 必须是非空列表")
+    for idx, item in enumerate(quotas):
+        if not isinstance(item, dict):
+            raise ValueError(f"quotas[{idx}] 必须是对象")
+        for k in ("label", "items", "per"):
+            if not isinstance(item.get(k), str) or not item[k].strip():
+                raise ValueError(f"quotas[{idx}] 缺有效字段 {k}")
+    return data
+
+
 def load_quota() -> dict:
     """读真源。读失败：回退 .bak 上一版并抛 QuotaError（不许读空）。"""
     try:
         data = json.loads(JSON_PATH.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or not data.get("quotas") \
-                or not data.get("effective_date"):
-            raise ValueError("缺 quotas 或 effective_date 字段")
-        return data
+        return _validate_quota(data)
     except Exception as e:
         restored = False
         if BAK_PATH.exists():
             try:
-                bak = json.loads(BAK_PATH.read_text(encoding="utf-8"))
-                if isinstance(bak, dict) and bak.get("quotas"):
-                    JSON_PATH.write_text(
-                        json.dumps(bak, ensure_ascii=False, indent=1),
-                        encoding="utf-8")
-                    restored = True
+                bak = _validate_quota(json.loads(BAK_PATH.read_text(encoding="utf-8")))
+                JSON_PATH.write_text(
+                    json.dumps(bak, ensure_ascii=False, indent=1),
+                    encoding="utf-8")
+                restored = True
             except Exception:
                 restored = False
         raise QuotaError(

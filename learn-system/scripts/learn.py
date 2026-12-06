@@ -392,6 +392,17 @@ def log_gate_override(gate_name: str, kp_id: str, title: str, reason: str):
     print(f"[留痕] {gate_name} 已放行并留痕（{kp_id or title}：{reason.strip()}）")
 
 
+def _record_override(pending_overrides, gate_name, kp_id, title, reason):
+    """放行留痕的统一入口（2026-12-07 审计 B07）：log 事件处理中只收集待写项，
+    由 cmd_log 在 commit + 回读全过后统一落盘——参数校验失败/SQL 报错/回读失败
+    的事件不许在 gate_overrides.jsonl 留下幽灵放行记录。pending 为 None（cmd_kp
+    等非 log 路径）时保持旧行为：立即写盘留痕。"""
+    if pending_overrides is not None:
+        pending_overrides.append((gate_name, kp_id, title, reason))
+    else:
+        log_gate_override(gate_name, kp_id, title, reason)
+
+
 def has_block_checklist_for_kp(kp_title: str) -> bool:
     """检查是否存在覆盖该 KP 的块清单（焊死 未学习 -> 已讲解 跃迁门，核心批）。
     清单必须至少有 1 个条目（勾选行）：空清单不算覆盖（2026-12-06 dsh 终审 P1-1，
@@ -425,20 +436,20 @@ def has_block_checklist_for_kp(kp_title: str) -> bool:
 LEARNED_STATUSES = {"已讲解", "理解待验证", "练习中", "已掌握", "需复习"}
 
 
-def enforce_checklist_on_activate(kp_id: str, title: str, old_status: str, new_status: str, override_reason=None):
+def enforce_checklist_on_activate(kp_id: str, title: str, old_status: str, new_status: str, override_reason=None, pending_overrides=None):
     """未学习 -> 任一已学态 必须先有块清单覆盖；无清单默认拒绝，传 override_reason 留痕后放行。"""
     if old_status != "未学习" or new_status not in LEARNED_STATUSES:
         return
     if has_block_checklist_for_kp(title):
         return
     if isinstance(override_reason, str) and override_reason.strip():
-        log_gate_override("checklist_activate", kp_id, title, override_reason)
+        _record_override(pending_overrides, "checklist_activate", kp_id, title, override_reason)
         return
     fail(f"KP「{title}」尚无块清单覆盖，禁止从「未学习」转为「{new_status}」"
          f"（先跑 block_checklist.py pull 拉清单；若 Ben 亲自放行请传 override_reason 留痕）")
 
 
-def enforce_evidence_on_mastered(kp_id: str, title: str, new_status: str, effective_evidence, override_reason=None):
+def enforce_evidence_on_mastered(kp_id: str, title: str, new_status: str, effective_evidence, override_reason=None, pending_overrides=None):
     """转入「已掌握」必须已有独立盲判回执（evidence 非空）——回执是全系统最硬的
     规矩（2026-12-06 dsh 终审 P1-2 配套）：无回执默认拒绝，override 留痕放行。"""
     if new_status != "已掌握":
@@ -446,7 +457,7 @@ def enforce_evidence_on_mastered(kp_id: str, title: str, new_status: str, effect
     if isinstance(effective_evidence, str) and effective_evidence.strip():
         return
     if isinstance(override_reason, str) and override_reason.strip():
-        log_gate_override("mastered_no_evidence", kp_id, title, override_reason)
+        _record_override(pending_overrides, "mastered_no_evidence", kp_id, title, override_reason)
         return
     fail(f"KP「{title}」转入「已掌握」必须带独立盲判回执 evidence（现为空）"
          f"（先盲判落回执；若 Ben 亲自放行请传 override_reason 留痕）")
@@ -456,18 +467,62 @@ def validate_kp_title(title):
     """KP 标题字符门（2026-12-06 dsh 终审 P0-3）：换行/制表符会把快照行劈开、
     让 dashboard_export 计数对不上并连锁收尾对账永久红；「|」是块清单 KP 行的
     分隔符、会让该点永远无法被清单覆盖；标题里伪造「（kp_xxxx）」会被快照
-    解析静默截断。一律在写入时拒绝，改名走 kp-rename 事件。"""
+    解析静默截断。一律在写入时拒绝，改名走 kp-rename 事件。
+    2026-12-07 审计 B02/B16 收紧：伪后缀正则与 dashboard_export 对齐为 1 位
+    hex 起（原 {6,} 放行 1–5 位短后缀、被快照解析在中途截断）；首尾空白直接
+    拒绝（清单侧按 strip 后标题匹配，带空白标题永远过不了块清单门成死锁）。"""
     if not isinstance(title, str) or not title.strip():
         fail("KP 标题不能为空")
+    if title != title.strip():
+        fail(f"KP 标题首尾不许有空白字符（会与块清单匹配脱节）: {title!r}")
     for ch in ("\n", "\r", "\t", "|"):
         if ch in title:
             fail(f"KP 标题含非法字符 {ch!r}（换行/制表/竖线会破坏快照与清单格式）: {title!r}")
-    if re.search(r"（kp_[0-9a-f]{6,}）", title):
+    if re.search(r"（kp_[0-9a-f]+(?:_[0-9a-f]+)?）", title):
         fail(f"KP 标题不许伪造 kp_id 后缀（会被快照解析截断）: {title!r}")
     return title
 
 
-def upsert_kp(conn, title, subject=None, description=None, status=None, evidence=None, checks_out=None, override_reason=None):
+# 严格类型校验工具（2026-12-07 审计 B19）：JSON 数字/字符串不许靠 Python 弱类型
+# 隐式混过——bool 是 int 子类（True 会被当 1 落库）、字符串数字会被 float()/int()
+# 静默转换、非法日期会被切片截断。attempt/review/metric/grid_timing/session/
+# stuck 各事件统一走这里，类型不对当场大声失败，不许静默放行非法值。
+def parse_strict_int(val, field_name):
+    if isinstance(val, bool) or not isinstance(val, int):
+        fail(f"{field_name} 必须是整数，收到: {val!r}")
+    return val
+
+
+def parse_strict_float(val, field_name):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        fail(f"{field_name} 必须是数字，收到: {val!r}")
+    f = float(val)
+    if not math.isfinite(f):
+        fail(f"{field_name} 必须是有限数字，收到: {val!r}")
+    return f
+
+
+def parse_ymd(val, field_name):
+    if not isinstance(val, str):
+        fail(f"{field_name} 必须是 YYYY-MM-DD 字符串，收到: {val!r}")
+    try:
+        d = date.fromisoformat(val)
+        if d.isoformat() != val:
+            raise ValueError
+    except ValueError:
+        fail(f"{field_name} 必须是 YYYY-MM-DD 格式的合法日期: {val!r}")
+    return d
+
+
+def require_str(val, field_name, allow_empty=False):
+    if not isinstance(val, str):
+        fail(f"{field_name} 必须是字符串，收到: {type(val).__name__}")
+    if not allow_empty and not val.strip():
+        fail(f"{field_name} 不能为空或纯空白")
+    return val
+
+
+def upsert_kp(conn, title, subject=None, description=None, status=None, evidence=None, checks_out=None, override_reason=None, pending_overrides=None):
     validate_kp_title(title)
     row = conn.execute("SELECT * FROM knowledge_points WHERE title = ?", (title,)).fetchone()
     ts = now_str()
@@ -477,16 +532,21 @@ def upsert_kp(conn, title, subject=None, description=None, status=None, evidence
     if row:
         kp_id = row["kp_id"]
         old_status = row["status"]
+        if old_status == ARCHIVED:
+            # 归档冻结封口（2026-12-07 审计 B01）：已归档 KP 一律拒收 kp 更新，
+            # 解除归档只走 unarchive 子命令（留 archive_log 痕迹）；旧版在此放行，
+            # 「未学习 → 归档 → mastery/kp 改已讲解」可绕过块清单门且零留痕。
+            fail(f"KP「{title}」（{kp_id}）已归档，冻结拒收 kp 更新（请先跑 learn.py unarchive {kp_id} 恢复）")
         if subject is not None:
             if subject not in subjects:
                 fail(f"未注册的学科: {subject}（已注册: {', '.join(subjects)}）")
             if subject != row["subject"]:
                 fail(f"标题已存在且学科不一致: 「{title}」记在 {row['subject']} 名下，不能改记到 {subject}")
         if status is not None:
-            enforce_checklist_on_activate(kp_id, title, old_status, status, override_reason=override_reason)
+            enforce_checklist_on_activate(kp_id, title, old_status, status, override_reason=override_reason, pending_overrides=pending_overrides)
             enforce_evidence_on_mastered(kp_id, title, status,
                                          evidence if evidence is not None else row["evidence"],
-                                         override_reason=override_reason)
+                                         override_reason=override_reason, pending_overrides=pending_overrides)
         fields, vals = [], []
         if description is not None:
             fields.append("description = ?"); vals.append(description)
@@ -511,8 +571,8 @@ def upsert_kp(conn, title, subject=None, description=None, status=None, evidence
         # 标题 MD5 前 10 位撞上别的标题：加随机后缀，不许主键冲突裸崩（审计 K12）
         kp_id = kp_id + "_" + uuid.uuid4().hex[:6]
     if status in LEARNED_STATUSES:
-        enforce_checklist_on_activate(kp_id, title, "未学习", status, override_reason=override_reason)
-    enforce_evidence_on_mastered(kp_id, title, status, evidence, override_reason=override_reason)
+        enforce_checklist_on_activate(kp_id, title, "未学习", status, override_reason=override_reason, pending_overrides=pending_overrides)
+    enforce_evidence_on_mastered(kp_id, title, status, evidence, override_reason=override_reason, pending_overrides=pending_overrides)
     conn.execute(
         "INSERT INTO knowledge_points(kp_id, title, subject, description, status, evidence, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
         (kp_id, title, subject, description or "", status or "未学习", evidence or "", ts, ts),
@@ -570,10 +630,12 @@ def require_kp(conn, kp_id):
     return row
 
 
-def handle_event(conn, ev):
+def handle_event(conn, ev, pending_overrides=None):
     etype = ev.get("event")
     ts = now_str()
     checks = []
+    if pending_overrides is None:
+        pending_overrides = []
     if etype == "kp":
         title = ev.get("title")
         if not title:
@@ -583,7 +645,8 @@ def handle_event(conn, ev):
             check_event_status(status)
         kp_id = upsert_kp(conn, title, subject=ev.get("subject"),
                           description=ev.get("description"), status=status, evidence=ev.get("evidence"),
-                          checks_out=checks, override_reason=ev.get("override_reason"))
+                          checks_out=checks, override_reason=ev.get("override_reason"),
+                          pending_overrides=pending_overrides)
         expect = {"title": title}
         if ev.get("description") is not None:
             expect["description"] = ev["description"]
@@ -594,7 +657,8 @@ def handle_event(conn, ev):
         checks.append((f"kp {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,), expect))
         print(f"[ok] kp {kp_id} {title}")
     elif etype == "session":
-        subj = ev.get("subject", "")
+        subj = require_str(ev.get("subject", ""), "session.subject", allow_empty=True)
+        summary = require_str(ev.get("summary", ""), "session.summary", allow_empty=True)
         if subj and subj not in get_subjects(conn):
             fail(f"session 的 subject 未注册: {subj}（已注册: {', '.join(get_subjects(conn))}）")
         sid = ev.get("id")
@@ -604,9 +668,9 @@ def handle_event(conn, ev):
             return
         sid = sid or gen_auto_id(conn, "sessions", "id", "s_")
         conn.execute("INSERT INTO sessions(id, subject, summary, created_at) VALUES(?,?,?,?)",
-                     (sid, subj, ev.get("summary", ""), ts))
+                     (sid, subj, summary, ts))
         checks.append((f"session {sid}", "SELECT * FROM sessions WHERE id = ?", (sid,),
-                       {"subject": subj, "summary": ev.get("summary", "")}))
+                       {"subject": subj, "summary": summary}))
         print(f"[ok] session {sid}")
     elif etype == "attempt":
         eid = ev.get("event_id")
@@ -619,14 +683,14 @@ def handle_event(conn, ev):
             if kp["status"] == ARCHIVED:
                 ovr = ev.get("override_reason")
                 if isinstance(ovr, str) and ovr.strip():
-                    log_gate_override("attempt_archived_kp", kp_id, kp["title"], ovr)
+                    _record_override(pending_overrides, "attempt_archived_kp", kp_id, kp["title"], ovr)
                 else:
                     fail(f"KP「{kp['title']}」已归档，冻结拒收 attempt"
                          f"（先 unarchive 恢复；若 Ben 亲自放行请传 override_reason 留痕）")
             if kp["status"] == "未学习":
                 ovr = ev.get("override_reason")
                 if isinstance(ovr, str) and ovr.strip():
-                    log_gate_override("attempt_unlearned_kp", kp_id, kp["title"], ovr)
+                    _record_override(pending_overrides, "attempt_unlearned_kp", kp_id, kp["title"], ovr)
                 else:
                     fail(f"KP「{kp['title']}」当前仍为「未学习」，禁止直接记 attempt"
                          f"（先拉块清单并转为已讲解；若 Ben 亲自放行请传 override_reason 留痕）")
@@ -637,13 +701,14 @@ def handle_event(conn, ev):
         if not isinstance(verdict, str) or not verdict.strip():
             fail("attempt 必须带非空当场判定 verdict（核心批：判定门合并进 attempt，不许抢跑无判定落账）")
         verdict_clean = verdict.strip()
-        try:
-            hl = int(ev.get("hint_level", 0))
-        except (TypeError, ValueError):
-            fail("attempt 的 hint_level 必须是整数")
+        # hint_level 严格整数（B19）：bool 是 int 子类、True 旧版被 int() 静默转 1 落库
+        hl = parse_strict_int(ev.get("hint_level", 0), "attempt.hint_level")
         if not (0 <= hl <= 3):
             # 负数等价于「无提示独立答对」、会污染掌握判定（2026-12-06 dsh 终审 P1-5）
             fail(f"attempt 的 hint_level 必须在 0–3 之间，收到: {hl}")
+        question = require_str(ev.get("question", ""), "attempt.question", allow_empty=True)
+        answer = require_str(ev.get("answer", ""), "attempt.answer", allow_empty=True)
+        method = require_str(ev.get("method", ""), "attempt.method", allow_empty=True)
         method_ok = ev.get("method_ok")
         if method_ok is None:
             mo = None
@@ -657,8 +722,8 @@ def handle_event(conn, ev):
         eid_final = eid or gen_auto_id(conn, "attempts", "event_id", "att_")
         conn.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, verdict, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                      (eid_final,
-                      kp_id, ev.get("question", ""), ev.get("answer", ""), ev.get("result"),
-                      hl, ev.get("method", ""), mo, verdict_clean, ts))
+                      kp_id, question, answer, ev.get("result"),
+                      hl, method, mo, verdict_clean, ts))
         checks.append((f"attempt {eid_final}", "SELECT * FROM attempts WHERE event_id = ?", (eid_final,),
                        {"result": ev.get("result"), "verdict": verdict_clean}))
         print(f"[ok] attempt 已记录（{eid_final}{'，自动编号' if not eid else ''}，判定：{verdict_clean}）")
@@ -673,10 +738,12 @@ def handle_event(conn, ev):
         cat = ev.get("category", "")
         if cat not in CATEGORIES:
             hint(f"category 不在八类内: {cat}（brief 里会统计成未分类）")
+        cause = require_str(ev.get("cause", ""), "mistake.cause", allow_empty=True)
+        correction = require_str(ev.get("correction", ""), "mistake.correction", allow_empty=True)
         eid_final = eid or gen_auto_id(conn, "mistakes", "event_id", "mis_")
         conn.execute("INSERT INTO mistakes(event_id, kp_id, category, cause, correction, created_at) VALUES(?,?,?,?,?,?)",
                      (eid_final,
-                      kp_id, cat, ev.get("cause", ""), ev.get("correction", ""), ts))
+                      kp_id, cat, cause, correction, ts))
         checks.append((f"mistake {eid_final}", "SELECT * FROM mistakes WHERE event_id = ?", (eid_final,),
                        {"category": cat}))
         print(f"[ok] mistake 已记录（{eid_final}{'，自动编号' if not eid else ''}）")
@@ -709,14 +776,21 @@ def handle_event(conn, ev):
         if kp["status"] == ARCHIVED:
             ovr = ev.get("override_reason")
             if isinstance(ovr, str) and ovr.strip():
-                log_gate_override("review_archived_kp", kp_id, kp["title"], ovr)
+                _record_override(pending_overrides, "review_archived_kp", kp_id, kp["title"], ovr)
             else:
                 fail(f"KP「{kp['title']}」已归档，冻结拒收 review（归档后不许再推 FSRS 排期；"
                      f"先 unarchive 恢复；若 Ben 亲自放行请传 override_reason 留痕）")
-        try:
-            hl = int(ev.get("hint_level", 0))
-        except (TypeError, ValueError):
-            fail("review 的 hint_level 必须是整数")
+        if kp["status"] == "未学习":
+            # 与 attempt 同口径拦截（2026-12-07 审计 B15）：旧版只拦归档，未学习 KP
+            # 可直接记 review 写 last_reviewed_at，之后真激活时排期重置被误跳过。
+            ovr = ev.get("override_reason")
+            if isinstance(ovr, str) and ovr.strip():
+                _record_override(pending_overrides, "review_unlearned_kp", kp_id, kp["title"], ovr)
+            else:
+                fail(f"KP「{kp['title']}」当前仍为「未学习」，禁止直接记 review"
+                     f"（先拉块清单并转为已讲解；若 Ben 亲自放行请传 override_reason 留痕）")
+        # hint_level 严格整数（B19）：bool 不许被 int() 静默转成 1
+        hl = parse_strict_int(ev.get("hint_level", 0), "review.hint_level")
         if not (0 <= hl <= 3):
             fail(f"review 的 hint_level 必须在 0–3 之间，收到: {hl}")
         # 评分: 优先用 rating(1-4 或 again/hard/good/easy)；缺省时由 result+hint_level 映射（兼容旧契约）
@@ -808,12 +882,16 @@ def handle_event(conn, ev):
         if not kp_id:
             fail("mastery 事件缺 kp_id")
         kp = require_kp(conn, kp_id)
+        if kp["status"] == ARCHIVED:
+            # 归档冻结封口（2026-12-07 审计 B01）：mastery 不许把已归档 KP 直接改回
+            # 活跃态——旧版在此零检查，「归档 → mastery」可绕块清单门复活且不留痕。
+            fail(f"KP「{kp['title']}」（{kp_id}）已归档，冻结拒收 mastery（请先跑 learn.py unarchive {kp_id} 恢复）")
         status = ev.get("status")
         check_event_status(status)
-        enforce_checklist_on_activate(kp_id, kp["title"], kp["status"], status, override_reason=ev.get("override_reason"))
+        enforce_checklist_on_activate(kp_id, kp["title"], kp["status"], status, override_reason=ev.get("override_reason"), pending_overrides=pending_overrides)
         enforce_evidence_on_mastered(kp_id, kp["title"], status,
                                      ev.get("evidence") if ev.get("evidence") is not None else kp["evidence"],
-                                     override_reason=ev.get("override_reason"))
+                                     override_reason=ev.get("override_reason"), pending_overrides=pending_overrides)
         # evidence 只在事件显式给出时才写：旧版无条件覆写成 ev.get("evidence","")，
         # 后续任一不带回执的状态变更都会把盲判回执静默清空（2026-12-06 dsh 终审 P0-2）
         if ev.get("evidence") is not None:
@@ -831,14 +909,11 @@ def handle_event(conn, ev):
             checks.append(act_chk)
         print(f"[ok] mastery {kp_id} -> {status}")
     elif etype == "stuck":
-        title = ev.get("title")
-        if not title:
-            fail("stuck 事件缺 title")
-        subj = ev.get("subject")
-        if not subj:
-            fail("stuck 事件缺 subject")
+        title = require_str(ev.get("title"), "stuck.title").strip()
+        subj = require_str(ev.get("subject"), "stuck.subject")
         if subj not in get_subjects(conn):
             fail(f"未注册的学科: {subj}（已注册: {', '.join(get_subjects(conn))}）")
+        detail = require_str(ev.get("detail", ""), "stuck.detail", allow_empty=True)
         kp_id = ev.get("kp_id")
         if kp_id:
             require_kp(conn, kp_id)
@@ -856,7 +931,7 @@ def handle_event(conn, ev):
             return
         sid = sid or gen_auto_id(conn, "stuck_points", "id", "stk_")
         conn.execute("INSERT INTO stuck_points(id, kp_id, subject, title, detail, status, created_at) VALUES(?,?,?,?,?,?,?)",
-                     (sid, kp_id, subj, title, ev.get("detail", ""), "open", ts))
+                     (sid, kp_id, subj, title, detail, "open", ts))
         checks.append((f"stuck {sid}", "SELECT * FROM stuck_points WHERE id = ?", (sid,),
                        {"title": title, "status": "open"}))
         print(f"[ok] stuck {sid} {title}（已入池）")
@@ -878,24 +953,36 @@ def handle_event(conn, ev):
                 ).fetchone()
                 passed_re = None
                 if has_re:
+                    # 通过复验必须是无提示独立通过（rating>=3）：带提示的 Hard 只算
+                    # 费劲通过、不算独立复验（2026-12-07 审计 B15 必改项）。
                     passed_re = conn.execute(
-                        "SELECT id FROM review_events WHERE kp_id = ? AND result = 'pass' "
-                        "AND created_at >= ? LIMIT 1",
+                        "SELECT id, created_at FROM review_events WHERE kp_id = ? AND result = 'pass' "
+                        "AND rating >= 3 AND created_at >= ? LIMIT 1",
                         (row["kp_id"], row["created_at"] or "")
                     ).fetchone()
                 if not passed_re:
                     ovr = ev.get("override_reason")
                     if isinstance(ovr, str) and ovr.strip():
-                        log_gate_override("stuck_close_no_review", row["kp_id"], row["title"], ovr)
+                        _record_override(pending_overrides, "stuck_close_no_review", row["kp_id"], row["title"], ovr)
                     else:
-                        fail(f"卡点 {sid}（{row['kp_id']}）尚无入池后通过的 review_events 复验流水，禁止直接 closed"
+                        fail(f"卡点 {sid}（{row['kp_id']}）尚无入池后无提示通过（rating>=3）的 review_events 复验流水，禁止直接 closed"
                              f"（先跑 review 复验；若 Ben 亲自放行请传 override_reason 留痕）")
+                else:
+                    # 延迟口径只提示不拦（B15 保守档）：通过复验距入池不足 2 天时出声，
+                    # 「rechecking 前置 + 延迟 ≥2 天」焊成硬门与否留 Ben 拍板。
+                    try:
+                        _sd = date.fromisoformat(str(row["created_at"])[:10])
+                        _rd = date.fromisoformat(str(passed_re["created_at"])[:10])
+                        if (_rd - _sd).days < 2:
+                            hint(f"卡点 {sid} 的通过复验距入池不足 2 天（协议口径为延迟 ≥2 天复验），本次放行但请注意")
+                    except (TypeError, ValueError):
+                        pass
             else:
                 # 无 KP 的卡点没有 review_events 可查：旧版整段跳过、直接放行
                 # （2026-12-06 dsh 终审 P1-3）。一律走留门：关闭必须带 Ben 放行理由留痕。
                 ovr = ev.get("override_reason")
                 if isinstance(ovr, str) and ovr.strip():
-                    log_gate_override("stuck_close_no_kp", None, row["title"], ovr)
+                    _record_override(pending_overrides, "stuck_close_no_kp", None, row["title"], ovr)
                 else:
                     fail(f"卡点 {sid} 未挂 KP、没有复验流水可核，禁止直接 closed"
                          f"（确认已当面复验通过后，传 override_reason 写明依据留痕放行）")
@@ -921,25 +1008,16 @@ def handle_event(conn, ev):
                        {"status": status, "closed_at": closed_at, "recheck_at": recheck_at}))
         print(f"[ok] stuck {sid} -> {status}")
     elif etype == "metric":
-        name = ev.get("name")
-        if not name:
-            fail("metric 事件缺 name")
-        try:
-            value = float(ev.get("value"))
-        except Exception:
-            fail("metric 事件的 value 必须是数字")
-        if not math.isfinite(value):
-            # NaN/Infinity 入 sqlite 变 NULL、回读判失败但行已提交（2026-12-06 dsh 终审 P2-1）
-            fail(f"metric 事件的 value 必须是有限数字，收到: {ev.get('value')!r}")
-        # day 可选（补账用，2026-12-06 dsh 终审 P2-3）：格式与 recheck_at 同口径
-        # 严格校验，且不许写未来日期；缺省记今天。
-        mday = ev.get("day") or today().isoformat()
-        try:
-            _md = date.fromisoformat(str(mday))
-            if _md.isoformat() != str(mday):
-                raise ValueError
-        except ValueError:
-            fail(f"metric 的 day 必须是 YYYY-MM-DD 格式的日期: {mday}")
+        # name/value 严格类型（B19）：纯空白名、value=true 旧版都静默落库
+        name = require_str(ev.get("name"), "metric.name").strip()
+        # NaN/Infinity 入 sqlite 变 NULL、回读判失败但行已提交（2026-12-06 dsh 终审 P2-1），
+        # parse_strict_float 已含有限性校验
+        value = parse_strict_float(ev.get("value"), "metric.value")
+        # day 可选（补账用，2026-12-06 dsh 终审 P2-3）：格式严格校验，且不许写未来
+        # 日期；缺省记今天。显式传 "" 也要拒——不许用 or 把空串静默吞成今天（B19）。
+        mday_raw = ev.get("day") if ev.get("day") is not None else today().isoformat()
+        _md = parse_ymd(mday_raw, "metric.day")
+        mday = _md.isoformat()
         if _md > today():
             fail(f"metric 的 day 不许写未来日期: {mday}")
         ins_cur = conn.execute("INSERT INTO metrics(name, value, note, day, created_at) VALUES(?,?,?,?,?)",
@@ -970,19 +1048,16 @@ def handle_event(conn, ev):
                 fail(f"grid_timing 的 started_at/ended_at 不是合法时间: {started} / {ended}")
         if minutes is None:
             fail("grid_timing 缺 minutes（也没给齐 started_at/ended_at 可算）——计时缺数不许凭空补")
-        try:
-            minutes = float(minutes)
-        except Exception:
-            fail("grid_timing 的 minutes 必须是数字")
-        if not math.isfinite(minutes) or minutes < 0:
+        # minutes 严格数字（B19）：字符串数字不许靠 float() 静默混过
+        minutes = parse_strict_float(minutes, "grid_timing.minutes")
+        if minutes < 0:
             fail("grid_timing 的 minutes 必须是有限的非负数字")
-        day = (ev.get("day") or ts)[:10]
-        try:
-            _gd = date.fromisoformat(str(day))
-            if _gd.isoformat() != str(day):
-                raise ValueError
-        except ValueError:
-            fail(f"grid_timing 的 day 必须是 YYYY-MM-DD 格式的日期: {day}")
+        # day 严格校验（B19）：旧版 (ev.get("day") or ts)[:10] 会把
+        # "2026-12-06GARBAGE" 静默截断成合法日期落库、整数 day 直接裸 TypeError
+        raw_day = ev.get("day")
+        day = ts[:10] if raw_day is None else raw_day
+        _gd = parse_ymd(day, "grid_timing.day")
+        day = _gd.isoformat()
         if _gd > today() + timedelta(days=7):
             # 2099-01-01 这类日期照收会把计时记进没人会看的日子（dsh 终审 P2 附注）；
             # 但 day 是场景日期（记录周可提前/补记几天内），放宽到未来 7 天为止，
@@ -1004,6 +1079,9 @@ def handle_event(conn, ev):
         if not kp_id:
             fail("kp-rename 事件缺 kp_id")
         kp = require_kp(conn, kp_id)
+        if kp["status"] == ARCHIVED:
+            # 归档冻结封口（2026-12-07 审计 B01）：已归档 KP 拒收改名，先 unarchive
+            fail(f"KP「{kp['title']}」（{kp_id}）已归档，冻结拒收改名（请先跑 learn.py unarchive {kp_id} 恢复）")
         new_title = validate_kp_title(ev.get("title"))
         clash = conn.execute("SELECT kp_id FROM knowledge_points WHERE title = ? AND kp_id != ?",
                              (new_title, kp_id)).fetchone()
@@ -1039,9 +1117,14 @@ def cmd_log(args):
         # 合法 JSON 但不是对象时旧版直接 AttributeError 裸 traceback（dsh 终审 P2-2）
         fail(f"事件必须是单个 JSON 对象，收到: {type(ev).__name__}")
     conn = connect()
-    checks = handle_event(conn, ev) or []
+    # 放行留痕延后落盘（B07）：handle_event 只收集 pending_overrides，全部校验
+    # 通过、commit 成功且回读核对无误后才统一写入 gate_overrides.jsonl
+    pending_overrides = []
+    checks = handle_event(conn, ev, pending_overrides) or []
     conn.commit(); conn.close()
     verify_writes(checks)
+    for gname, kpid, ttl, rsn in pending_overrides:
+        log_gate_override(gname, kpid, ttl, rsn)
 
 
 def parse_n(args, default=5):
@@ -1093,7 +1176,15 @@ def cmd_brief(args):
     kp_count = conn.execute("SELECT COUNT(*) c FROM knowledge_points WHERE status != ?", (ARCHIVED,)).fetchone()["c"]
     archived_count = conn.execute("SELECT COUNT(*) c FROM knowledge_points WHERE status = ?", (ARCHIVED,)).fetchone()["c"]
     sess_count = conn.execute("SELECT COUNT(*) c FROM sessions").fetchone()["c"]
-    if kp_count == 0 and sess_count == 0 and archived_count == 0:
+    # 空库判据补齐（2026-12-07 审计 B12）：只有卡点/指标/错题/作答而还没建 KP 时
+    # 旧版误报「数据库为空」，把已有数据全部隐藏；四表全为 0 才算真空库。
+    other_count = (
+        conn.execute("SELECT COUNT(*) c FROM stuck_points").fetchone()["c"]
+        + conn.execute("SELECT COUNT(*) c FROM metrics").fetchone()["c"]
+        + conn.execute("SELECT COUNT(*) c FROM mistakes").fetchone()["c"]
+        + conn.execute("SELECT COUNT(*) c FROM attempts").fetchone()["c"]
+    )
+    if kp_count == 0 and sess_count == 0 and archived_count == 0 and other_count == 0:
         print("数据库为空：尚无知识点与学习记录。先确认学科与目标再建档，不要编历史。")
         conn.close()
         return
@@ -1118,12 +1209,17 @@ def cmd_brief(args):
             print(f"  - {r['title']}（到期 {r['next_due_at']}）")
     else:
         print("  无")
-    mrows = conn.execute("SELECT category, COUNT(*) c FROM mistakes GROUP BY category ORDER BY c DESC").fetchall()
+    mrows = conn.execute("SELECT category, COUNT(*) c FROM mistakes GROUP BY category").fetchall()
     if mrows:
-        print("错题分类统计:")
+        # 映射后二次聚合（O01）：库里两种非八类原始值（如 "" 与「粗心」）旧版各打
+        # 一行「未分类: 1」，brief 与仪表盘出现重复未分类项；先归一再计数。
+        agg = {}
         for r in mrows:
             cat = r["category"] if r["category"] in CATEGORIES else "未分类"
-            print(f"  {cat}: {r['c']}")
+            agg[cat] = agg.get(cat, 0) + r["c"]
+        print("错题分类统计:")
+        for cat, cnt in sorted(agg.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  {cat}: {cnt}")
     srows = conn.execute("SELECT id, title, status, created_at, recheck_at FROM stuck_points WHERE status IN ('open','rechecking')").fetchall()
     def _age_days(created):
         # created_at 任一行是 NULL/异格式时只跳过该行，不许整个 brief 崩（审计 K12）
@@ -1209,7 +1305,11 @@ def cmd_selfcheck():
     need = {"subjects", "knowledge_points", "sessions", "attempts", "mistakes", "reviews", "stuck_points", "metrics"}
     missing = need - tables
     if missing:
-        problems.append(f"缺表: {', '.join(sorted(missing))}")
+        # 缺表先退出（2026-12-07 审计 B19）：0 字节残库旧版只记 problems 不返回，
+        # 下一行立刻查不存在的表、裸 OperationalError Traceback 收尾。
+        print(f"[失败] selfcheck: 缺表: {', '.join(sorted(missing))}（跑 learn.py init 建表）", file=sys.stderr)
+        conn.close()
+        sys.exit(1)
     bad = conn.execute("SELECT title, status FROM knowledge_points WHERE status NOT IN (%s)" %
                        ",".join("?" * len(STATUSES)), STATUSES).fetchall()
     for r in bad:
@@ -1281,6 +1381,9 @@ def cmd_archive(args, unarchive=False):
         log_cur = conn.execute("INSERT INTO archive_log(kp_id, prev_status, action, created_at) VALUES(?,?,?,?)",
                                (kp_id, ARCHIVED, "unarchive", ts))
         conn.execute("UPDATE knowledge_points SET status=?, updated_at=? WHERE kp_id=?", (prev, ts, kp_id))
+        # 恢复活跃态时补建排期行（O03）：归档前若 reviews 行缺失，旧版恢复后
+        # selfcheck 报「KP 没有复习排期行」；init_review 有才跳过、无则补建。
+        init_review(conn, kp_id)
         conn.commit(); conn.close()
         verify_writes([(f"unarchive {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,), {"status": prev}),
                        (f"archive_log {kp_id}", "SELECT * FROM archive_log WHERE id = ?", (log_cur.lastrowid,), {"action": "unarchive"})])
@@ -1291,26 +1394,33 @@ def main():
     if len(sys.argv) < 2:
         fail("用法: learn.py init|brief|kp|log|due|snap|selfcheck|archive|unarchive")
     cmd, args = sys.argv[1], sys.argv[2:]
-    if cmd == "init":
-        cmd_init()
-    elif cmd == "brief":
-        cmd_brief(args)
-    elif cmd == "kp":
-        cmd_kp(args)
-    elif cmd == "log":
-        cmd_log(args)
-    elif cmd == "due":
-        cmd_due(args)
-    elif cmd == "snap":
-        cmd_snap()
-    elif cmd == "selfcheck":
-        cmd_selfcheck()
-    elif cmd == "archive":
-        cmd_archive(args)
-    elif cmd == "unarchive":
-        cmd_archive(args, unarchive=True)
-    else:
-        fail(f"未知子命令: {cmd}")
+    try:
+        if cmd == "init":
+            cmd_init()
+        elif cmd == "brief":
+            cmd_brief(args)
+        elif cmd == "kp":
+            cmd_kp(args)
+        elif cmd == "log":
+            cmd_log(args)
+        elif cmd == "due":
+            cmd_due(args)
+        elif cmd == "snap":
+            cmd_snap()
+        elif cmd == "selfcheck":
+            cmd_selfcheck()
+        elif cmd == "archive":
+            cmd_archive(args)
+        elif cmd == "unarchive":
+            cmd_archive(args, unarchive=True)
+        else:
+            fail(f"未知子命令: {cmd}")
+    except sqlite3.OperationalError as e:
+        # 残库（0 字节/未 init）读命令裸 Traceback 兜底（2026-12-07 审计 B19）：
+        # 缺表一律转成干净 [失败] 并指路 init，其余 OperationalError 原样抛。
+        if "no such table" in str(e):
+            fail(f"数据库缺表或未初始化（{e}）——先跑 learn.py init")
+        raise
 
 
 if __name__ == "__main__":

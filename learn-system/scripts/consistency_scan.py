@@ -40,6 +40,8 @@ for d in [HOME / "workspace/custom-skills/learn",
           HOME / "workspace/custom-skills/evening-session",
           HOME / "workspace/custom-skills/exercise-session",
           HOME / "workspace/custom-skills/system-change-check"]:
+    if not d.exists():
+        fail(f"技能目录不存在: {d}")
     SCAN_FILES += [p for p in d.rglob("*.md") if ".bak" not in p.name]
 SCAN_FILES += [HOME / "AGENTS.md"]
 # 仓库根 README 在活机上位于暂存区、在骨架仓克隆上位于 BASE.parent/README.md；
@@ -242,7 +244,7 @@ def check_schema_dup(src: str = None) -> list:
                 if c.strip()]
 
     out = []
-    for t in ["stuck_points", "metrics", "archive_log"]:
+    for t in ["stuck_points", "metrics", "archive_log", "grid_timings"]:
         a, b = grab(head, t), grab(tail, t)
         if a is None or b is None:
             out.append(f"learn.py 表 {t}：双份有一份找不到（connect 侧 {a is not None}，SCHEMA 侧 {b is not None}）")

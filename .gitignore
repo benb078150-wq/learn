@@ -1,28 +1,23 @@
-# 个人数据只进私有仓库 learn-data，禁止误入本公开仓库
 *.db
-*.db.bak*
-learn-system/data/backups/
-# 运行环境与缓存
+*.db.bak-*
 .venv/
 __pycache__/
 *.pyc
-# 生成物、运行态状态与私密配置（人工维护的源配置如 weekly_quota.json / new_word_quota.json / tiers.csv / exam_freq_original.csv 不忽略）
-learn-system/data/dashboard.json
-learn-system/data/dashboard_parts/
-learn-system/data/snapshots/
-learn-system/data/canary_config.json
-learn-system/data/canary_stamps.json
-learn-system/data/owe.json
-learn-system/data/verdict_log/
-learn-system/data/block_checklists/
-learn-system/data/drift_log.json
-learn-system/data/rule_budget.json
-learn-system/data/regression_baseline.json
-learn-system/data/weekly_quota_notion.md
-learn-system/data/exam_freq_original.preview.csv
-learn-system/data/dict/ecdict.csv
 
-# 放行留痕含 Ben 原话理由，绝不进公开仓（2026-12-06 dsh 审阅 P2-7）
-learn-system/data/gate_overrides.jsonl
-# 定额配置的回退备份不进仓
+# 生成物不进版本库（2026-12-01 考古清理）
+data/dashboard.json
+data/snapshots/
+
+# 词频重数预览不进版本库
+data/*.preview.csv
+
+# 收尾对账运行态（48h 到期，不进版本库）
+data/owe.json
+data/rest_days.json
+data/canary_config.json
+data/canary_stamps.json
+data/dashboard_parts/
+
+# 放行留痕（含 Ben 原话理由）与定额回退备份不进版本库（2026-12-06）
+data/gate_overrides.jsonl
 *.json.bak
