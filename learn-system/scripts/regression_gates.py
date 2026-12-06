@@ -1828,6 +1828,40 @@ def main():
         gate("G58 stats到期排除当日新引入（正向1/反向0）",
              rc_s58 == 0 and m58 is not None and m58.group(1) == "1" and m58.group(2) == "0",
              f"stats rc={rc_s58}, 正向/反向={m58.groups() if m58 else None}")
+
+        # G59 重装路径演练（dsh 终审第四节）：全新词库从零到可用全程无裸 traceback
+        v59 = iso49 / "vocab59.db"
+        env59 = {"VOCAB_DB": str(v59)}
+        rc_s59a, _o59a, e59a = run(py, ["scripts/vocab.py", "stats"], tmp, env_extra=env59)
+        rc_i59, _o59b, _e59b = run(py, ["scripts/vocab.py", "init"], tmp, env_extra=env59)
+        rc_s59b, o59b, _e59c = run(py, ["scripts/vocab.py", "stats"], tmp, env_extra=env59)
+        # 无词典 build：副本 data/dict 可能被 G57 链入词典，先挪开、测完还原
+        dict59 = tmp / "data" / "dict" / "ecdict.csv"
+        moved59 = None
+        if dict59.exists() or dict59.is_symlink():
+            moved59 = tmp / "data" / "dict" / "ecdict.csv.g59bak"
+            dict59.rename(moved59)
+        wl59 = iso49 / "wl59.txt"
+        wl59.write_text("able\n", encoding="utf-8")
+        try:
+            rc_b59a, _o59d, e59d = run(py, ["scripts/vocab.py", "build", str(wl59)], tmp,
+                                       env_extra=env59)
+        finally:
+            if moved59 is not None:
+                moved59.rename(dict59)
+        rc_b59b, _o59e, _e59e = run(py, ["scripts/vocab.py", "build", str(wl59)], tmp,
+                                        env_extra=env59)
+        rc_s59c, o59c, _e59f = run(py, ["scripts/vocab.py", "stats"], tmp, env_extra=env59)
+        rc_p59, _o59f, _e59g = run(py, ["scripts/vocab.py", "today", "--peek"], tmp,
+                                   env_extra=env59)
+        gate("G59 重装路径：未建库干净报错＋init建库＋无词典干净报错＋build后可用",
+             rc_s59a != 0 and "[失败]" in e59a and "init" in e59a and "Traceback" not in e59a
+             and rc_i59 == 0 and rc_s59b == 0 and "总词数 0" in o59b
+             and rc_b59a != 0 and "词典缺失" in e59d and "Traceback" not in e59d
+             and rc_b59b == 0 and rc_s59c == 0 and "总词数 1" in o59c
+             and rc_p59 == 0,
+             f"未建库 rc={rc_s59a}, init rc={rc_i59}, 空库stats rc={rc_s59b}, "
+             f"无词典build rc={rc_b59a}, build rc={rc_b59b}, stats1 rc={rc_s59c}, peek rc={rc_p59}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     failed = [n for n, ok, _ in RESULTS if not ok]

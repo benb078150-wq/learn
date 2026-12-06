@@ -168,6 +168,8 @@ def clean_meaning(raw: str) -> str:
 
 
 def load_ecdict():
+    if not ECDICT.exists():
+        fail(f"词典缺失: {ECDICT}——把 ECDICT 的 ecdict.csv 放到 data/dict/ 再跑（见该目录 README）")
     d = {}
     with open(ECDICT, encoding="utf-8", newline="") as f:
         for row in csv.DictReader(f):
@@ -221,18 +223,55 @@ def fallback_lookup(word, d):
     return None
 
 
+# 词库三表唯一定义（2026-12-06 重装路径修复）：init 与 build 共用，不许再各写一份
+VOCAB_SCHEMA = [
+    # words 带齐全部 12 列（含反向卡与例句/钩子列），避免新机 build 后未跑 migrate 即崩（2026-12-06 P1-3）
+    ("CREATE TABLE IF NOT EXISTS words (word TEXT PRIMARY KEY, phonetic TEXT, "
+     "meaning TEXT, fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, "
+     "example TEXT, hook TEXT, rev_card TEXT, rev_introduced INTEGER DEFAULT 0, "
+     "rev_due TEXT, tier INTEGER DEFAULT 4)"),
+    ("CREATE TABLE IF NOT EXISTS review_log ("
+     "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+     "card_id INTEGER, word TEXT, direction TEXT, "
+     "review_time INTEGER, review_rating INTEGER, "
+     "review_state INTEGER, review_duration INTEGER)"),
+    ("CREATE TABLE IF NOT EXISTS today_picks "
+     "(date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))"),
+]
+
+
+def init_vocab_db(con):
+    for ddl in VOCAB_SCHEMA:
+        con.execute(ddl)
+
+
+def cmd_init():
+    """建词库空表（重装路径，2026-12-06 dsh 终审第四节）：全新机器跑完 install.sh
+    后若没人建词库，stats/today 直接撞「no such table」裸 traceback——init 先建齐三表。"""
+    p = db_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(p, timeout=10.0)
+    init_vocab_db(con)
+    con.commit()
+    con.close()
+    print(f"词库已初始化: {p}（words/review_log/today_picks 三表就绪，接着 build <词表> 导入）")
+
+
+def require_words_table(con):
+    """读词库命令的前置门：表没建时给人话下一步，不许裸 traceback（重装路径修复）。"""
+    row = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='words'").fetchone()
+    if row is None:
+        fail("词库还没建：先跑 vocab.py init 建表，再 build <词表> 导入"
+             "（或从 learn-data 私有仓恢复 data/vocab.db）")
+
+
 def cmd_build(path):
     lines = [l.strip().lower() for l in open(path, encoding="utf-8") if l.strip()]
     words = list(dict.fromkeys(lines))
     d = load_ecdict()
     con = sqlite3.connect(db_path(), timeout=10.0)
-    # 建库即带齐全部 12 列（含反向卡与例句/钩子列），避免新机 build 后未跑 migrate 即崩（2026-12-06 P1-3）
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS words (word TEXT PRIMARY KEY, phonetic TEXT, "
-        "meaning TEXT, fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, "
-        "example TEXT, hook TEXT, rev_card TEXT, rev_introduced INTEGER DEFAULT 0, "
-        "rev_due TEXT, tier INTEGER DEFAULT 4)"
-    )
+    init_vocab_db(con)
     tier_map = load_tier_map()
     used_ids = set()
     for fc_s, rc_s in con.execute("SELECT fsrs_card, rev_card FROM words").fetchall():
@@ -285,6 +324,7 @@ def cmd_build(path):
 
 def cmd_migrate():
     con = sqlite3.connect(db_path(), timeout=10.0)
+    require_words_table(con)
     cols = [r[1] for r in con.execute("PRAGMA table_info(words)")]
     for col, ddl in [
         ("example", "ALTER TABLE words ADD COLUMN example TEXT"),
@@ -352,6 +392,7 @@ def cmd_enrich():
     if not items:
         fail("enrich 收到空数组，没有要存的词")
     con = sqlite3.connect(db_path(), timeout=10.0)
+    require_words_table(con)
     done = []
     for item in items:
         if not isinstance(item, dict) or not item.get("word"):
@@ -402,6 +443,7 @@ def _parse_rating(rating):
 
 def cmd_stats():
     con = sqlite3.connect(db_path(), timeout=10.0)
+    require_words_table(con)
     total = con.execute("SELECT COUNT(*) FROM words").fetchone()[0]
     intro = con.execute("SELECT COUNT(*) FROM words WHERE introduced=1").fetchone()[0]
     today = today_local().isoformat()
@@ -441,6 +483,7 @@ def cmd_today(new_count=None, peek=False):
         con = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True, timeout=10.0)
     else:
         con = sqlite3.connect(db_path(), timeout=10.0)
+    require_words_table(con)
     today = today_local().isoformat()
     # 先查当日已锁定名单（2026-12-06 P0-4 修）：同日二次调用 today 时，
     # 当日抽出的 new / rev_new 在 words 里已置 introduced=1, due=today，
@@ -538,6 +581,7 @@ def cmd_today(new_count=None, peek=False):
 
 def cmd_reveal(word):
     con = sqlite3.connect(db_path(), timeout=10.0)
+    require_words_table(con)
     row = con.execute("SELECT phonetic, meaning, example, hook FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if row:
@@ -598,6 +642,7 @@ def cmd_grade_rev(word, rating):
     if rating is None:
         fail("评分必须是 1–4 的整数")
     con = sqlite3.connect(db_path(), timeout=10.0)
+    require_words_table(con)
     row = con.execute("SELECT rev_card, rev_introduced FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if not row:
@@ -632,6 +677,7 @@ def cmd_grade(word, rating):
     if rating is None:
         fail("评分必须是 1–4 的整数")
     con = sqlite3.connect(db_path(), timeout=10.0)
+    require_words_table(con)
     row = con.execute("SELECT fsrs_card, introduced FROM words WHERE word=?",
                       (word.lower(),)).fetchone()
     if not row:
@@ -664,6 +710,7 @@ def cmd_export_week(path=None):
     """导出未来 7 天到期词（正向+反向）为一份纸面可用的离线清单：
     Muse 不可用时照着它自学，不让单词账挂零（降级预案用）。"""
     con = sqlite3.connect(db_path(), timeout=10.0)
+    require_words_table(con)
     t = today_local()
     horizon = (t + timedelta(days=7)).isoformat()
     fwd = con.execute(
@@ -687,7 +734,7 @@ def cmd_export_week(path=None):
         print(text)
 
 
-USAGE = ("用法: vocab.py build <wordlist.txt> | stats | today [新词数] | reveal <word> | "
+USAGE = ("用法: vocab.py init | build <wordlist.txt> | stats | today [新词数] | reveal <word> | "
          "grade <word> <1-4> | grade-rev <word> <1-4> | enrich | export-week [路径] | migrate")
 
 if __name__ == "__main__":
@@ -695,7 +742,9 @@ if __name__ == "__main__":
         fail(USAGE)
     cmd = sys.argv[1]
     try:
-        if cmd == "build":
+        if cmd == "init":
+            cmd_init()
+        elif cmd == "build":
             cmd_build(sys.argv[2])
         elif cmd == "stats":
             cmd_stats()
@@ -727,3 +776,6 @@ if __name__ == "__main__":
             fail(f"未知子命令: {cmd}。{USAGE}")
     except IndexError:
         fail(f"参数不够。{USAGE}")
+    except sqlite3.Error as e:
+        # 库文件不存在/打不开时旧版裸 traceback（重装路径修复）：给人话下一步
+        fail(f"词库打开失败: {e}——先跑 vocab.py init 建库，或从 learn-data 恢复 data/vocab.db")

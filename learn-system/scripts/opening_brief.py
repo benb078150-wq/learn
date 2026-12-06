@@ -372,7 +372,9 @@ def main() -> int:
         lc.close()
         vc.close()
     except sqlite3.Error as e:
-        return fail(f"查账本失败: {e}")
+        extra = ("（多半是账本还没建：先跑 learn.py init 与 vocab.py init）"
+                 if "no such table" in str(e) else "")
+        return fail(f"查账本失败: {e}{extra}")
 
     # ---------- 输出 ----------
     out = []
