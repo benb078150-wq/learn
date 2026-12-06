@@ -30,7 +30,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-TZ = ZoneInfo("Asia/Shanghai")
+try:
+    TZ = ZoneInfo("Asia/Shanghai")
+except Exception as e:
+    # 与 learn.py 同口径：缺 tzdata 时给人话报错，不许裸 traceback（2026-12-06 dsh 终审 P2-c）
+    print(f"[失败] 时区数据不可用（Asia/Shanghai）: {e}——先装 tzdata 再跑", file=sys.stderr)
+    sys.exit(1)
 
 
 def today_local() -> date:
@@ -264,9 +269,12 @@ def cmd_build(path):
             phon, mean, frq = "", "", 0
             missing.append(w)
         con.execute(
-            "INSERT OR IGNORE INTO words (word, phonetic, meaning, fsrs_card, introduced, due, "
+            "INSERT INTO words (word, phonetic, meaning, fsrs_card, introduced, due, "
             "example, hook, rev_card, rev_introduced, rev_due, tier) "
-            "VALUES (?,?,?,?,0,NULL,NULL,NULL,?,0,NULL,?)",
+            "VALUES (?,?,?,?,0,NULL,NULL,NULL,?,0,NULL,?) "
+            # 已有词只许更新 tier：旧版 INSERT OR IGNORE 让 tiers.csv 改层永不生效、
+            # 改分层只能手改库（2026-12-06 dsh 终审 P2-4）；FSRS 卡与学习状态不许被 build 覆盖
+            "ON CONFLICT(word) DO UPDATE SET tier=excluded.tier",
             (w, phon, mean, _new_unique_card_json(), _new_unique_card_json(), tier_map.get(w, tier_of(frq))),
         )
     con.commit()
@@ -375,7 +383,9 @@ def cmd_enrich():
             con.close()
             fail(f"enrich 回读失败：{word} 的例句/钩子与刚写入的不一致")
     con.close()
-    for word, _f in done:
+    # 同一批里同词出现两次只报一次（数据按最后一条写、对账无误，纯输出去重；
+    # 2026-12-06 dsh 终审 P2-h）
+    for word in dict.fromkeys(w for w, _f in done):
         print(f"已给 {word} 配上例句和钩子")
     if len(done) > 1:
         print(f"[回读] 批量 enrich {len(done)} 词已从盘回读核对")
@@ -395,11 +405,18 @@ def cmd_stats():
     total = con.execute("SELECT COUNT(*) FROM words").fetchone()[0]
     intro = con.execute("SELECT COUNT(*) FROM words WHERE introduced=1").fetchone()[0]
     today = today_local().isoformat()
+    # 到期口径与 today 命令对齐（2026-12-06 dsh 终审 P2-5）：今天刚引入的新词
+    # 还在本场名单里、不算「到期复习」——旧版 stats 把它们也数进去，仪表盘的
+    # 今日到期每天假高约一个新词定额。today_picks 表与 words 同在 build 时建。
     due = con.execute(
-        "SELECT COUNT(*) FROM words WHERE introduced=1 AND due<=?", (today,)
+        "SELECT COUNT(*) FROM words WHERE introduced=1 AND due<=? "
+        "AND word NOT IN (SELECT word FROM today_picks WHERE date=? AND kind='new')",
+        (today, today)
     ).fetchone()[0]
     rev_due = con.execute(
-        "SELECT COUNT(*) FROM words WHERE rev_introduced=1 AND rev_due<=?", (today,)
+        "SELECT COUNT(*) FROM words WHERE rev_introduced=1 AND rev_due<=? "
+        "AND word NOT IN (SELECT word FROM today_picks WHERE date=? AND kind='rev_new')",
+        (today, today)
     ).fetchone()[0]
     # 今日到期 = 正向 + 反向合计（2026-11-29 审计 K1 口径对齐：此前只数正向，
     # 仪表盘文案却写「含反向卡」，数字少计、标签与口径不符）

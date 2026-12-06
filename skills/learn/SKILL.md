@@ -30,7 +30,7 @@ $PY $LP due ; $PY $LP snap
 # opening_brief.py / closing_check.py [rest|owe] / block_checklist.py [pull|verify|defer]
 ```
 
-十一种事件字段 / 留门放行留痕 / 配套脚本 / 失败分支 / 演练隔离 → 本 skill 的 `rules/cli.md`。
+十二种事件字段 / 留门放行留痕 / 配套脚本 / 失败分支 / 演练隔离 → 本 skill 的 `rules/cli.md`。
 
 ## 硬规则
 0. **全局范围（Ben 2026-11-18 定）：一切学习以山东专升本考试大纲为准，不是考研。** 原文见两条腿协议开头，本条不复述。

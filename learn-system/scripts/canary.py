@@ -39,11 +39,15 @@ STAMPS = BASE / "data/canary_stamps.json"
 # 与 weekly-backup-learn-db 是 Ben 点名补盯的两项（静默失败后果最重：对账是兜底、
 # 备份挂了没人知道），容忍按各自周期 1.5 倍——日任务 24h×1.5=36h、周任务
 # 168h×1.5=252h。其余任务维持原宽限，不再扩围。
+# 省 token 例外（2026-12-06 Ben 批准，Gemini 审阅成本节第 1、2 名落地）：
+# dashboard-sync 夜间 00:00–07:00 停跑（任务书第 0 步自检退出），末戳 23:28 到
+# 首戳 07:28 间隔 8h，容忍放宽到 9h；dagang-2027-watch 在 2027-02-21 恢复日检
+# 前为周检（每周三），容忍按周任务口径 24*8，恢复日检时由恢复任务改回 26。
 EXPECTED = {
-    "dashboard-sync": 3,
+    "dashboard-sync": 9,
     "daily-closing-check": 36,
     "daily-todo-refresh": 26,
-    "dagang-2027-watch": 26,
+    "dagang-2027-watch": 24 * 8,
     "weekly-backup-learn-db": 252,
     "weekly-memory-tidy": 24 * 8,
 }

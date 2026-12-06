@@ -24,6 +24,19 @@ BASE = Path(__file__).resolve().parent.parent
 TZ = ZoneInfo("Asia/Shanghai")
 TODAY = datetime.now(TZ).date()
 
+
+def _atomic_write_text(path: Path, text: str):
+    """原子写（同目录临时文件 + fsync + os.replace；与 canary/closing_check 同口径，
+    2026-12-06 dsh 终审 P2-e：dashboard.json 旧版 write_text 直写，写一半崩掉会留下
+    半份 JSON 让下一轮同步读到坏快照）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
 # 247 估算基线已作废删除（2026-12-06 P2-3），现行成绩基线以 mock_exam（metrics 实测）为准
 TARGET = {
     "total": 320,
@@ -334,7 +347,7 @@ def main():
         calendar.append({**item, "days_left": (d - TODAY).days})
 
     snapshot = {
-        "generated_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M"),
+        "generated_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "target": TARGET,
         "mock_exam": read_mock_exam(),
         "calendar": calendar,
@@ -365,14 +378,13 @@ def main():
         "weekly": load_weekly_items(),
         "governance": [
             {"name": "半月复盘", "detail": f"下一次 {next_review_date()} 晚，Muse 拉数据出调整单，Ben 拍板才改"},
-            {"name": "大纲盯守", "detail": "2027 大纲已发布并对账完（2026-11-30）；现在每天盯准考证打印时间与招生后续通知，公布了就报"},
+            {"name": "大纲盯守", "detail": "2027 大纲已发布并对账完（2026-11-30）；准考证打印时间 2027-02-21 前每周三盯一次、之后恢复每日，公布了就报"},
             {"name": "备份", "detail": "每周三中午自动备份账本 + 导出离线单词包"},
             {"name": "断档盯守", "detail": "48 小时无学习动静询问一次；满 3 天自动省电模式"},
         ],
     }
     out = dashboard_out_path()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(snapshot, ensure_ascii=False, indent=1), encoding="utf-8")
+    _atomic_write_text(out, json.dumps(snapshot, ensure_ascii=False, indent=1))
     print(json.dumps({"ok": True, "kp_total": len(kps), "path": str(out)}))
 
 

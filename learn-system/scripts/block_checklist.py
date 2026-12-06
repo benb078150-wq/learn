@@ -246,6 +246,7 @@ def parse_checklist_full(path: Path) -> dict:
     """完整解析块清单，含 B9 顺延到期日、连续顺延次数与三选一裁定（核心批）。"""
     text = path.read_text(encoding="utf-8")
     fdate, kps, unchecked, has_defer, source = None, [], 0, False, None
+    total_items = 0
     defer_until, defer_count, defer_choice = None, 0, None
     for line in text.splitlines():
         if line.startswith("日期："):
@@ -272,8 +273,12 @@ def parse_checklist_full(path: Path) -> dict:
                 defer_choice = val
         elif line.startswith("- [ ]"):
             unchecked += 1
+            total_items += 1
+        elif line.startswith("- [x]") or line.startswith("- [X]"):
+            total_items += 1
     return {
         "date": fdate, "kps": kps, "unchecked": unchecked,
+        "total": total_items,
         "has_defer": has_defer, "defer_until": defer_until,
         "defer_count": defer_count, "defer_choice": defer_choice,
         "source": source,
@@ -372,9 +377,13 @@ def cmd_verify(args: list) -> int:
     if not path.exists():
         return fail(f"清单文件不存在: {path}")
     info = parse_checklist_full(path)
-    print(f"清单 {path.name}：日期 {info['date']}，KP {len(info['kps'])} 个，未勾 {info['unchecked']} 项，"
+    print(f"清单 {path.name}：日期 {info['date']}，KP {len(info['kps'])} 个，条目 {info['total']} 项，未勾 {info['unchecked']} 项，"
           f"顺延声明 {'有（至 ' + str(info['defer_until']) + '，第 ' + str(info['defer_count']) + ' 次）' if info['has_defer'] else '无'}，"
           f"来源 {info['source'] or '未标'}")
+    if info["total"] == 0:
+        # 空清单旧版只数未勾行、0 项被判「全部勾完」（2026-12-06 dsh 终审 P1-1）
+        print("[未过] 空清单：一个条目都没有，不算清单（先用 pull 按台账/知识点拉出条目）", file=sys.stderr)
+        return 1
     if info["unchecked"] == 0:
         print("[通过] 全部勾完")
         return 0

@@ -233,7 +233,9 @@ def run_checks(day: str):
                 info = cl_mod.parse_checklist_full(f)
                 if info["date"] != day:
                     continue
-                covered.update(info["kps"])
+                if info.get("total", 0) >= 1:
+                    # 空清单不算覆盖（2026-12-06 dsh 终审 P1-1，与 block_checklist verify 同口径）
+                    covered.update(info["kps"])
                 if info["unchecked"] > 0 and not info["has_defer"]:
                     unchecked_files.append(f"{f.name}（未勾 {info['unchecked']} 项）")
         missing = sorted(required - covered)

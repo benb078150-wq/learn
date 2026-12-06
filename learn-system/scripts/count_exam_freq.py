@@ -43,7 +43,10 @@ def load_papers() -> dict:
         if not p.exists():
             fail(f"原卷转写缺失: {p}（预期六年官方原卷，缺一份就不许数）")
         text = p.read_text(encoding="utf-8")
-        if "解析" in p.name or "答案" in p.name:
+        # 绊线：路径由本脚本按「{年}-英语/paper.txt」构造、文件名恒为 paper.txt，
+        # 旧版查 p.name 里的「解析」永远不成立（2026-12-06 dsh 终审附注点名）。
+        # 改查整条路径：哪天存档目录改名或混入解析卷目录，这道绊线才会响。
+        if "解析" in str(p) or "答案" in str(p):
             fail(f"入口收紧违规: {p} 不是原卷")
         papers[y] = text.lower()
     return papers

@@ -27,6 +27,7 @@ G13↔2026-12-02 晚抢跑事故（答完没给判定就跳下一格，Ben 指�
 """
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -1299,12 +1300,23 @@ def main():
         iso39 = tmp / "iso_g39"
         iso39.mkdir()
         l39 = iso39 / "learning.db"
-        env39 = {"LEARN_DB": str(l39), "LEARN_SNAP": str(iso39 / "snapshots/status.md")}
+        cl39 = iso39 / "block_checklists"
+        cl39.mkdir()
+        env39 = {"LEARN_DB": str(l39), "LEARN_SNAP": str(iso39 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(cl39)}
         run(py, ["scripts/learn.py", "init"], tmp, env_extra=env39)
         rc_k39, out_k39, _ = run(py, ["scripts/learn.py", "kp", "G39降级KP", "--subject", "math"], tmp, env_extra=env39)
         kp39 = out_k39.strip().splitlines()[-1]
+        # 2026-12-06 dsh 终审修复批后：直跳已掌握被清单门+回执门拦死，夹具改走正规
+        # 路径（拉清单 -> 已讲解 -> 带盲判回执转已掌握），降级行为本身不变。
+        (cl39 / "g39.md").write_text(
+            f"# 块清单\n日期：{shanghai_today()}\n科目：math\nKP：G39降级KP\n\n- [x] 子项1\n",
+            encoding="utf-8")
         run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env39,
-            inp=json.dumps({"event": "mastery", "kp_id": kp39, "status": "已掌握"}, ensure_ascii=False))
+            inp=json.dumps({"event": "mastery", "kp_id": kp39, "status": "已讲解"}, ensure_ascii=False))
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env39,
+            inp=json.dumps({"event": "mastery", "kp_id": kp39, "status": "已掌握",
+                            "evidence": "独立盲判回执：pass"}, ensure_ascii=False))
         rc_rv39, out_rv39, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env39,
                                    inp=json.dumps({"event": "review", "kp_id": kp39, "rating": 1}))
         c39 = sqlite3.connect(l39)
@@ -1605,6 +1617,217 @@ def main():
         gate("G48 全新库init后selfcheck通过（reviews带fsrs_card列）",
              rc_i48 == 0 and rc_s48 == 0 and rc_c48 == 0,
              f"init rc={rc_i48}, snap rc={rc_s48}, selfcheck rc={rc_c48}")
+
+        # ================= dsh 终审修复批 G49–G58（2026-12-06 晚） =================
+        iso49 = tmp / "iso_g49"
+        iso49.mkdir()
+        l49 = iso49 / "learning.db"
+        cl49 = iso49 / "block_checklists"
+        cl49.mkdir()
+        env49 = {"LEARN_DB": str(l49),
+                 "LEARN_SNAP": str(iso49 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(cl49)}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env49)
+        T49 = shanghai_today()
+
+        def _log49(ev, env=env49):
+            return run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env,
+                       inp=json.dumps(ev, ensure_ascii=False))
+
+        def _kp49(title, subject="math"):
+            rc, out, _ = run(py, ["scripts/learn.py", "kp", title, "--subject", subject],
+                             tmp, env_extra=env49)
+            return rc, out.strip().splitlines()[-1] if rc == 0 else None
+
+        def _cl49(fname, kp_titles, items=("- [x] 子项1",)):
+            (cl49 / fname).write_text(
+                f"# 块清单\n日期：{T49}\n科目：math\nKP：{'|'.join(kp_titles)}\n\n"
+                + "\n".join(items) + "\n", encoding="utf-8")
+
+        def _db49(sql, args=()):
+            c = sqlite3.connect(l49)
+            r = c.execute(sql, args).fetchone()
+            c.close()
+            return r
+
+        # G49 mastery 不带 evidence 不许清空已有盲判回执（dsh 终审 P0-2）
+        _cl49("g49.md", ["G49回执KP"])
+        _, kp49 = _kp49("G49回执KP")
+        _log49({"event": "mastery", "kp_id": kp49, "status": "已讲解"})
+        _log49({"event": "mastery", "kp_id": kp49, "status": "练习中",
+                "evidence": "独立盲判回执：pass"})
+        rc_m49, _o49, _e49 = _log49({"event": "mastery", "kp_id": kp49, "status": "已讲解"})
+        row49 = _db49("SELECT status, evidence FROM knowledge_points WHERE kp_id=?", (kp49,))
+        gate("G49 mastery无回执不清空已有evidence",
+             rc_m49 == 0 and row49 is not None and row49[0] == "已讲解"
+             and row49[1] == "独立盲判回执：pass",
+             f"rc={rc_m49}, status={row49[0] if row49 else None}, evidence={row49[1] if row49 else None!r}")
+
+        # G50 状态机补边：未学习->练习中同样要清单门；已掌握要 evidence 门（P1-2）
+        _, kp50a = _kp49("G50绕门KP", "computer")
+        rc_m50a, _o50a, _e50a = _log49({"event": "mastery", "kp_id": kp50a, "status": "练习中"})
+        rc_k50a, _o50b, _e50b = _log49({"event": "kp", "title": "G50绕门KP", "status": "练习中"})
+        _cl49("g50.md", ["G50回执门KP"])
+        _, kp50b = _kp49("G50回执门KP")
+        _log49({"event": "mastery", "kp_id": kp50b, "status": "已讲解"})
+        rc_m50b, _o50c, _e50c = _log49({"event": "mastery", "kp_id": kp50b, "status": "已掌握"})
+        rc_m50c, _o50d, _e50d = _log49({"event": "mastery", "kp_id": kp50b, "status": "已掌握",
+                                        "evidence": "独立盲判回执：pass"})
+        gate("G50 未学习->练习中要清单门＋已掌握要evidence门",
+             rc_m50a != 0 and rc_k50a != 0 and rc_m50b != 0 and rc_m50c == 0,
+             f"绕门mastery rc={rc_m50a}, 绕门kp rc={rc_k50a}, 无回执已掌握 rc={rc_m50b}, 带回执 rc={rc_m50c}")
+
+        # G51 空清单不算覆盖、verify 判未过（P1-1）
+        (cl49 / "g51.md").write_text(
+            f"# 块清单 · 空\n日期：{T49}\n科目：math\nKP：G51空单KP\n来源：无真题台账行\n",
+            encoding="utf-8")
+        rc_v51, _ov51, _ev51 = run(py, ["scripts/block_checklist.py", "verify",
+                                        str(cl49 / "g51.md")], tmp, env_extra=env49)
+        _, kp51 = _kp49("G51空单KP")
+        rc_m51a, _o51a, _e51a = _log49({"event": "mastery", "kp_id": kp51, "status": "已讲解"})
+        _cl49("g51.md", ["G51空单KP"])
+        rc_m51b, _o51b, _e51b = _log49({"event": "mastery", "kp_id": kp51, "status": "已讲解"})
+        gate("G51 空清单verify未过＋不算覆盖、补条目后放行",
+             rc_v51 != 0 and rc_m51a != 0 and rc_m51b == 0,
+             f"verify rc={rc_v51}, 空单跃迁 rc={rc_m51a}, 补条目后 rc={rc_m51b}")
+
+        # G52 无 KP 卡点 closed 必须走留门（P1-3）
+        _log49({"event": "stuck", "title": "G52无KP卡点", "subject": "math"})
+        sid52 = _db49("SELECT id FROM stuck_points WHERE title='G52无KP卡点'")[0]
+        rc_s52a, _o52a, _e52a = _log49({"event": "stuck-update", "id": sid52, "status": "closed"})
+        rc_s52b, _o52b, _e52b = _log49({"event": "stuck-update", "id": sid52, "status": "closed",
+                                        "override_reason": "Ben 当面复验通过（回归门造景）"})
+        st52 = _db49("SELECT status FROM stuck_points WHERE id=?", (sid52,))
+        gate("G52 无KP卡点closed无放行被拒＋留痕放行通过",
+             rc_s52a != 0 and rc_s52b == 0 and st52 is not None and st52[0] == "closed",
+             f"无放行 rc={rc_s52a}, 留痕 rc={rc_s52b}, status={st52[0] if st52 else None}")
+
+        # G53 归档 KP 冻结拒收 attempt/review（P1-4）
+        _cl49("g53.md", ["G53归档KP"])
+        _, kp53 = _kp49("G53归档KP")
+        _log49({"event": "mastery", "kp_id": kp53, "status": "已讲解"})
+        rc_ar53, _o53a, _e53a = run(py, ["scripts/learn.py", "archive", kp53], tmp, env_extra=env49)
+        rc_a53, _o53b, _e53b = _log49({"event": "attempt", "kp_id": kp53, "question": "Q",
+                                       "result": "right", "verdict": "对"})
+        rc_r53, _o53c, _e53c = _log49({"event": "review", "kp_id": kp53, "rating": 3})
+        gate("G53 归档后attempt/review被冻结拒绝",
+             rc_ar53 == 0 and rc_a53 != 0 and rc_r53 != 0,
+             f"archive rc={rc_ar53}, attempt rc={rc_a53}, review rc={rc_r53}")
+
+        # G54 输入校验：hint_level 越界、NaN 指标、非对象 JSON（P1-5/P2-1/P2-2）
+        rc_h54a, _o54a, _e54a = _log49({"event": "attempt", "kp_id": kp49, "question": "Q",
+                                        "result": "right", "verdict": "对", "hint_level": -1})
+        rc_h54b, _o54b, _e54b = _log49({"event": "attempt", "kp_id": kp49, "question": "Q",
+                                        "result": "right", "verdict": "对", "hint_level": 4})
+        rc_n54, _o54c, e54c = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env49,
+                                  inp='{"event":"metric","name":"G54nan","value":NaN}')
+        nan54 = _db49("SELECT COUNT(*) FROM metrics WHERE name='G54nan'")
+        rc_j54, _o54d, e54d = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env49,
+                                  inp='[1,2]')
+        gate("G54 hint越界被拒＋NaN不落账＋非对象JSON干净失败",
+             rc_h54a != 0 and rc_h54b != 0 and rc_n54 != 0
+             and nan54 is not None and nan54[0] == 0
+             and rc_j54 != 0 and "[失败]" in e54d and "Traceback" not in e54d,
+             f"hint-1 rc={rc_h54a}, hint4 rc={rc_h54b}, NaN rc={rc_n54}/落账={nan54[0] if nan54 else '?'}, "
+             f"非对象 rc={rc_j54}/干净失败={'[失败]' in e54d and 'Traceback' not in e54d}")
+
+        # G55 metric 补账 day＋grid_timing/metric 未来日期被拒（P2-3＋附注）
+        rc_d55a, _o55a, _e55a = _log49({"event": "metric", "name": "G55补账", "value": 1,
+                                        "day": "2026-12-01"})
+        d55 = _db49("SELECT day FROM metrics WHERE name='G55补账'")
+        rc_d55b, _o55b, _e55b = _log49({"event": "metric", "name": "G55未来", "value": 1,
+                                        "day": "2099-01-01"})
+        rc_d55c, _o55c, _e55c = _log49({"event": "grid_timing", "grid": "grid1",
+                                        "minutes": 10, "day": "2099-01-01"})
+        gate("G55 metric支持补账day＋未来日期被拒",
+             rc_d55a == 0 and d55 is not None and d55[0] == "2026-12-01"
+             and rc_d55b != 0 and rc_d55c != 0,
+             f"补账 rc={rc_d55a}/day={d55[0] if d55 else None}, metric未来 rc={rc_d55b}, grid未来 rc={rc_d55c}")
+
+        # G56 标题字符门＋kp-rename 改名（P0-3）
+        rc_t56a, _o56a, _e56a = _log49({"event": "kp", "title": "坏\n标题", "subject": "math"})
+        rc_t56b, _o56b, _e56b = _log49({"event": "kp", "title": "带|竖线", "subject": "math"})
+        rc_t56c, _o56c, _e56c = _log49({"event": "kp", "title": "伪装（kp_deadbeef）尾",
+                                        "subject": "math"})
+        _, kp56 = _kp49("G56旧名点")
+        rc_r56a, _o56d, _e56d = _log49({"event": "kp-rename", "kp_id": kp56, "title": "G56新名点"})
+        t56 = _db49("SELECT title FROM knowledge_points WHERE kp_id=?", (kp56,))
+        rc_r56b, _o56e, _e56e = _log49({"event": "kp-rename", "kp_id": kp56,
+                                        "title": "G49回执KP"})
+        gate("G56 坏标题被拒＋改名成功＋改名撞车被拒",
+             rc_t56a != 0 and rc_t56b != 0 and rc_t56c != 0
+             and rc_r56a == 0 and t56 is not None and t56[0] == "G56新名点"
+             and rc_r56b != 0,
+             f"换行 rc={rc_t56a}, 竖线 rc={rc_t56b}, 伪造id rc={rc_t56c}, "
+             f"改名 rc={rc_r56a}/title={t56[0] if t56 else None}, 撞车 rc={rc_r56b}")
+
+        # G57 tiers.csv 改层经 build 生效（P2-4）：预置错层、build 后被真源纠正且学习状态保留
+        import csv as _csv57
+        with open(tmp / "data" / "tiers.csv", encoding="utf-8") as f57:
+            rows57 = [r for r in _csv57.reader(f57) if len(r) >= 2 and r[1].isdigit()]
+        w57, tier57 = rows57[0][0], int(rows57[0][1])
+        v57 = iso49 / "vocab57.db"
+        env57 = {"VOCAB_DB": str(v57)}
+        s57 = ("import sqlite3, json\n"
+               "from fsrs import Card\n"
+               f"con = sqlite3.connect(r'{v57}')\n"
+               "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+               "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+               "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 4)')\n"
+               "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+               "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+               "review_duration INTEGER)')\n"
+               "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+               f"con.execute('INSERT INTO words VALUES (?,?,?,?,1,NULL,NULL,NULL,?,0,NULL,999)', "
+               f"('{w57}', '', '义', json.dumps(Card().to_json()), json.dumps(Card().to_json())))\n"
+               "con.commit(); con.close()\n")
+        run(py, ["-c", s57], tmp)
+        # build 正路需要 ECDICT 词典：副本默认不带 data/dict，夹具把活机词典链进来（只读）
+        dict57 = tmp / "data" / "dict"
+        dict57.mkdir(exist_ok=True)
+        src57 = BASE / "data" / "dict" / "ecdict.csv"
+        if src57.exists() and not (dict57 / "ecdict.csv").exists():
+            (dict57 / "ecdict.csv").symlink_to(src57)
+        wl57 = iso49 / "wl57.txt"
+        wl57.write_text(w57 + "\n", encoding="utf-8")
+        rc_b57, _o57, _e57 = run(py, ["scripts/vocab.py", "build", str(wl57)], tmp, env_extra=env57)
+        c57 = sqlite3.connect(v57)
+        row57 = c57.execute("SELECT tier, introduced FROM words WHERE word=?", (w57,)).fetchone()
+        c57.close()
+        gate("G57 build后tier被tiers.csv纠正且introduced保留",
+             rc_b57 == 0 and row57 is not None and row57[0] == tier57 and row57[1] == 1,
+             f"build rc={rc_b57}, tier={row57[0] if row57 else None}(应={tier57}), "
+             f"introduced={row57[1] if row57 else None}")
+
+        # G58 stats 到期口径与 today 对齐：当日新引入词不算到期（P2-5）
+        v58 = iso49 / "vocab58.db"
+        env58 = {"VOCAB_DB": str(v58)}
+        s58 = ("import sqlite3, json\n"
+               "from fsrs import Card\n"
+               f"con = sqlite3.connect(r'{v58}')\n"
+               "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+               "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+               "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 1)')\n"
+               "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+               "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+               "review_duration INTEGER)')\n"
+               "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+               f"cj = json.dumps(Card().to_json())\n"
+               f"con.execute('INSERT INTO words VALUES (?,?,?,?,1,?,NULL,NULL,?,0,NULL,1)', "
+               f"('g58newword', '', '义', cj, '{T49}', cj))\n"
+               f"con.execute('INSERT INTO words VALUES (?,?,?,?,1,?,NULL,NULL,?,0,NULL,1)', "
+               f"('g58oldword', '', '义', cj, '{T49}', cj))\n"
+               f"con.execute('INSERT INTO words VALUES (?,?,?,?,0,NULL,NULL,NULL,?,1,?,1)', "
+               f"('g58revword', '', '义', cj, cj, '{T49}'))\n"
+               f"con.execute('INSERT INTO today_picks VALUES (?,?,?)', ('{T49}', 'g58newword', 'new'))\n"
+               f"con.execute('INSERT INTO today_picks VALUES (?,?,?)', ('{T49}', 'g58revword', 'rev_new'))\n"
+               "con.commit(); con.close()\n")
+        run(py, ["-c", s58], tmp)
+        rc_s58, out58, _e58 = run(py, ["scripts/vocab.py", "stats"], tmp, env_extra=env58)
+        m58 = re.search(r"正向 (\d+)、反向 (\d+)", out58)
+        gate("G58 stats到期排除当日新引入（正向1/反向0）",
+             rc_s58 == 0 and m58 is not None and m58.group(1) == "1" and m58.group(2) == "0",
+             f"stats rc={rc_s58}, 正向/反向={m58.groups() if m58 else None}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     failed = [n for n, ok, _ in RESULTS if not ok]

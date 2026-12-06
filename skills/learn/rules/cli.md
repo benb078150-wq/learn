@@ -36,17 +36,23 @@ bash 单引号内可安全包含双引号、中文与空格。长 JSON 可先写
 | `archive <kp_id>` | 归档知识点 | 置第七态 `已归档`：退出总数、到期队列、快照与仪表盘计数，历史 attempts/reviews/mistakes 保留不删；归档前状态记入 `archive_log`，重复归档幂等回 `[跳过]` |
 | `unarchive <kp_id>` | 取消归档 | 按 `archive_log` 记录恢复归档前状态（无记录则恢复为 `需复习`） |
 
-## 3. log 的十一种事件（JSON 契约）
+## 3. log 的十二种事件（JSON 契约）
 
-每条都要带 `event`。`event_id` 可选，带上则**幂等**（重复提交回 `[跳过]`，不覆盖旧内容）；不带时由系统按时间戳＋递增序自动编号。
+每条都要带 `event`。`event_id` 可选，带上则**幂等**（重复提交回 `[跳过]`，不覆盖旧内容）；不带时由系统按时间戳＋递增序自动编号。输入先过校验：JSON 必须是单个对象、含 `NaN`/`Infinity` 直接拒（2026-12-06 dsh 终审修复批）。
 
-**留门放行全程留痕（`override_reason`）**：以下三处强门禁默认拒绝——① `未学习 -> 已讲解` 无块清单覆盖；② 对 `未学习` KP 记 `attempt`；③ 带 `kp_id` 的卡点无 `review_events` 通过流水却直接 `stuck-update` 转 `closed`。仅当 Ben 亲自放行时，才可在事件 JSON 中附非空 `"override_reason":"<原话/理由>"`，脚本会打印 `[留痕]` 并将 `{ts, gate, kp_id, title, reason}` 写入同库目录 `gate_overrides.jsonl` 并回读核对。
+**留门放行全程留痕（`override_reason`）**：以下强门禁默认拒绝——① `未学习` 转任一已学态（已讲解/理解待验证/练习中/需复习/已掌握）无块清单覆盖（清单至少 1 个条目，空清单不算）；② 对 `未学习` KP 记 `attempt`；③ 卡点 `stuck-update` 转 `closed` 无入池后通过的 `review_events` 流水（未挂 KP 的卡点无流水可查，一律走留门）；④ 转 `已掌握` 时无独立盲判回执 `evidence`；⑤ 对 `已归档` KP 记 `attempt`/`review`（归档冻结）。仅当 Ben 亲自放行时，才可在事件 JSON 中附非空 `"override_reason":"<原话/理由>"`，脚本会打印 `[留痕]` 并将 `{ts, gate, kp_id, title, reason}` 写入同库目录 `gate_overrides.jsonl` 并回读核对。
 
 ### kp — 建/更新知识点
 ```json
 {"event":"kp","title":"级数收敛与通项极限","subject":"math","description":"可选","status":"未学习","evidence":"可选"}
 ```
-同 `title` 已存在 → UPDATE，不报错（但所给 `subject` 与原记录不一致会报错）。新建时 `subject` 必填，四科：math / english / computer / chinese。新建成功即自动生成 FSRS 排期行（排期次日到期；首次从 `未学习` 激活到已学状态时自动把未复习过的到期日重置为次日并回读核对）。kp/mastery 事件的 `status` 只许六态，直置 `已归档` 会报错——归档走 `archive` 子命令。从 `未学习` 转为 `已讲解` 必须已有块清单覆盖，否则被拒（留门放行传 `override_reason`）。
+同 `title` 已存在 → UPDATE，不报错（但所给 `subject` 与原记录不一致会报错）。新建时 `subject` 必填，四科：math / english / computer / chinese。新建成功即自动生成 FSRS 排期行（排期次日到期；首次从 `未学习` 激活到已学状态时自动把未复习过的到期日重置为次日并回读核对）。kp/mastery 事件的 `status` 只许六态，直置 `已归档` 会报错——归档走 `archive` 子命令。从 `未学习` 转为任一已学态必须已有块清单覆盖，否则被拒（留门放行传 `override_reason`）。**标题字符门**：标题含换行/制表/竖线 `|`、或伪造 `（kp_xxxx）` 后缀会被拒（会破坏快照与清单格式）；标题写错改名走 `kp-rename` 事件，不许新建一个点顶替。
+
+### kp-rename — 知识点改名（2026-12-06 新增）
+```json
+{"event":"kp-rename","kp_id":"kp_xxx","title":"新标题"}
+```
+按 `kp_id` 改名，新标题同样过字符门、且不许与已有标题撞车；错名点不再靠新建顶替。
 
 ### session — 一次学习会话
 ```json
@@ -58,7 +64,7 @@ bash 单引号内可安全包含双引号、中文与空格。长 JSON 可先写
 ```json
 {"event":"attempt","event_id":"evt_001","kp_id":"kp_xxx","question":"题目","answer":"我的答案","result":"right","verdict":"正确，步骤完整","hint_level":0,"method":"比值判别法","method_ok":true}
 ```
-`result` 用 `right` / `wrong`。**`verdict` 必填非空字符串**（判定门已合并进 `attempt` 一步落账，缺或空直接被拒并随回读门核对）。若挂了 `kp_id` 且该 KP 仍为 `未学习`，禁止直接记 `attempt`（先拉块清单并转 `已讲解`；留门放行传 `override_reason`）。`hint_level` 0=无提示。`method` / `method_ok`（可选，混题用）：动手前选的方法及选得对不对（`method_ok` 只认 `true`/`false` 或 `0`/`1`）。
+`result` 用 `right` / `wrong`。**`verdict` 必填非空字符串**（判定门已合并进 `attempt` 一步落账，缺或空直接被拒并随回读门核对）。若挂了 `kp_id` 且该 KP 仍为 `未学习`，禁止直接记 `attempt`（先拉块清单并转 `已讲解`；留门放行传 `override_reason`）；KP 已归档同样冻结拒收。`hint_level` 0=无提示，只许 0–3，越界被拒（负数会冒充独立答对）。`method` / `method_ok`（可选，混题用）：动手前选的方法及选得对不对（`method_ok` 只认 `true`/`false` 或 `0`/`1`）。
 
 ### mistake — 一道错题
 ```json
@@ -88,7 +94,7 @@ bash 单引号内可安全包含双引号、中文与空格。长 JSON 可先写
 {"event":"mastery","kp_id":"kp_xxx","status":"已掌握","evidence":"盲判四条全过"}
 ```
 `status` 必须取六态之一：`未学习 / 已讲解 / 理解待验证 / 练习中 / 已掌握 / 需复习`（第七态 `已归档` 不经 mastery 设置，走 `archive` 子命令）。
-`kp_id` 不存在 → 直接失败，不会凭空建点。从 `未学习` 转为 `已讲解` 必须已有块清单覆盖（否则被拒，留门放行传 `override_reason`）。
+`kp_id` 不存在 → 直接失败，不会凭空建点。从 `未学习` 转为任一已学态必须已有块清单覆盖（否则被拒，留门放行传 `override_reason`）。转 `已掌握` 必须已有 `evidence` 盲判回执（本次事件给或库里已有），否则被拒。**`evidence` 只在事件显式给出时才写**：不带 `evidence` 的状态变更不会清空已有回执。
 
 ### stuck — 卡点入池（第五轮审计新增，卡点池的数据实体）
 ```json
@@ -100,19 +106,19 @@ bash 单引号内可安全包含双引号、中文与空格。长 JSON 可先写
 ```json
 {"event":"stuck-update","id":"stk_xxx","status":"rechecking","recheck_at":"2026-11-23"}
 ```
-`status` 取：`open`（在池）/ `rechecking`（当晚销账过关、必填 `recheck_at` 为 YYYY-MM-DD）/ `closed`（复验也过了，真关闭；挂了 `kp_id` 时须查到入池后通过的 `review_events` 流水，否则被拒，留门放行传 `override_reason`）/ `downgraded`（重新诊断后降级处理）。
+`status` 取：`open`（在池）/ `rechecking`（当晚销账过关、必填 `recheck_at` 为 YYYY-MM-DD）/ `closed`（复验也过了，真关闭；挂了 `kp_id` 时须查到入池后通过的 `review_events` 流水，未挂 KP 时无流水可查、一律须留门放行，否则被拒）/ `downgraded`（重新诊断后降级处理）。
 
 ### metric — 指标记账（第五轮审计新增，验腿指标的数据出处）
 ```json
 {"event":"metric","name":"cold_test_rate","value":0.8,"note":"抽 20 词裸测"}
 ```
-常用 name（`opening_brief.py` 唯一认英文名）：`cold_test_rate`（冷测通过率）、`weekly_en_quota` / `weekly_en_grammar` / `weekly_cs_quota` / `weekly_cn_writing` / `weekly_math_proof`（周定额完成数）、`monthly_essay_timed`（月度整篇限时作文）、`school_test_score`（学校测验分数）、`blind_unjudged`（未盲判计数）、`vocab_due_stock`（单词到期存量，周验腿记一次）。brief 会列出每项最新一条。
+常用 name（`opening_brief.py` 唯一认英文名）：`cold_test_rate`（冷测通过率）、`weekly_en_quota` / `weekly_en_grammar` / `weekly_cs_quota` / `weekly_cn_writing` / `weekly_math_proof`（周定额完成数）、`monthly_essay_timed`（月度整篇限时作文）、`school_test_score`（学校测验分数）、`blind_unjudged`（未盲判计数）、`vocab_due_stock`（单词到期存量，周验腿记一次）。brief 会列出每项最新一条。可选 `day`（YYYY-MM-DD）补账，缺省记今天；未来日期与 `NaN` 值会被拒。
 
 ### grid_timing — 晚间场五格实测计时（2026-12-07 记录周起）
 ```json
 {"event":"grid_timing","grid":"grid1","started_at":"2026-12-07 19:00:00","ended_at":"2026-12-07 19:25:00"}
 ```
-`grid` 取 `mindmap` / `grid1` / `grid2` / `grid3` / `grid4` / `grid5`；可直给 `minutes` 或给齐 `started_at`＋`ended_at` 自动推算，两样都缺直接失败。
+`grid` 取 `mindmap` / `grid1` / `grid2` / `grid3` / `grid4` / `grid5`；可直给 `minutes` 或给齐 `started_at`＋`ended_at` 自动推算，两样都缺直接失败。`day` 是场景日期，须为合法日期且离今天不超过 7 天，超出按写错拒。
 
 ## 4. 失败分支
 
