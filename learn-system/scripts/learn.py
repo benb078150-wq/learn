@@ -225,7 +225,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     streak_ok INTEGER DEFAULT 0,
     streak_fail INTEGER DEFAULT 0,
     last_result TEXT,
-    last_reviewed_at TEXT
+    last_reviewed_at TEXT,
+    fsrs_card TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS stuck_points (
     id TEXT PRIMARY KEY,

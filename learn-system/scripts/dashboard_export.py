@@ -122,8 +122,8 @@ def read_mock_exam():
 
     只带总分、总差距和四科分数（科目名→分数）：目标分页面从 target
     段按科目名对齐现算（与总览 hero 的差距算法同路），不在这里重复
-    携带——core 段有 6000 字节上限（dashboard_parts），成绩段必须
-    精简，否则整段切不开、每小时同步会断。"""
+    携带——core 段有 8000 字节上限（dashboard_parts，2026-12-06 由 6000 上调），
+    成绩段必须精简，否则整段切不开、每小时同步会断。"""
     db = learn_db_path()
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10.0)

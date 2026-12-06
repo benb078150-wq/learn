@@ -23,7 +23,7 @@ closing_check.py 代码对账，开场此前没有代码管，这个脚本补开
   today_picks（今日已锁定名单）。注意：不许调 vocab.py today——它会
   锁名单并置 introduced，是写操作；本脚本只读 SELECT 同口径计数。
 - 新词刹车阀：与 vocab.py cmd_today 同公式（负载=正向到期+反向到期；
-  ≤140 给 14、141–180 给 8、>180 给 0），仅作报告，实际锁定以
+  ≤140 给真源定额、141–180 给 8、>180 给 0），仅作报告，实际锁定以
   vocab.py today 为准。
 - 章节轮巡（协议第十二节试行②，2026-12-03 细化）：已学 KP 的最后触碰日
   = attempts 最近一天与 reviews.last_reviewed_at 取晚者（再无记录时用
@@ -289,7 +289,7 @@ def main() -> int:
         rev_due = vc.execute(
             "SELECT COUNT(*) FROM words WHERE rev_introduced=1 AND rev_due<=?", (t,)).fetchone()[0]
         load_total = fwd_due + rev_due
-        valve = 14 if load_total <= 140 else (8 if load_total <= 180 else 0)
+        valve = quota_base if load_total <= 140 else (8 if load_total <= 180 else 0)
         eff_quota = max(0, min(quota_base, valve))
         picks_new = [r[0] for r in vc.execute(
             "SELECT word FROM today_picks WHERE date=? AND kind='new'", (t,))]

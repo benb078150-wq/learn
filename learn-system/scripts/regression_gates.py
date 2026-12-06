@@ -931,8 +931,9 @@ def main():
 
         # G30 vocab.py today 同日二次调用不重影、已评词不复活、不虚增负载（2026-12-06 第 1 批 P0-4）：
         # 在独立隔离库（VOCAB_DB）放 130 个到期词 + 50 个未学层1词：
-        # 1) 首次调 today：load=130, valve=14, new=12, rev_new=10, 重叠=0；
-        # 2) 未评分二次调 today：load 仍 130, valve 仍 14, new 仍 12, rev_new 仍 10, 重叠=0；
+        # 1) 首次调 today：load=130, valve=12（2026-12-06 晚改：刹车一档 valve=请求定额
+        #    本身、不再写死 14——旧断言 valve==14 是把写死值焊进门里，随 P1-4 修复同步改）, new=12, rev_new=10, 重叠=0；
+        # 2) 未评分二次调 today：load 仍 130, valve 仍 12, new 仍 12, rev_new 仍 10, 重叠=0；
         # 3) 中间评完 3 个新词、2 个到期词、2 个反向新词，再调 today：
         #    已评的 3 个新词不复活（new 剩 9）、已评的 2 个反向新词不复活（rev_new 剩 8）、
         #    已评的 2 个到期词消失（due=128, load=128）、重叠仍=0；
@@ -990,8 +991,8 @@ def main():
         j30_4 = json.loads(out_t4) if rc_t4 == 0 else {}
         gate("G30 vocab today 同日二调不重影＋已评词不复活＋全清不重抽",
              rc_t1 == 0 and rc_t2 == 0 and rc_t3 == 0 and rc_t4 == 0
-             and j30_1.get("load_count") == 130 and j30_1.get("valve_cap") == 14
-             and j30_2.get("load_count") == 130 and j30_2.get("valve_cap") == 14
+             and j30_1.get("load_count") == 130 and j30_1.get("valve_cap") == 12
+             and j30_2.get("load_count") == 130 and j30_2.get("valve_cap") == 12
              and len(j30_2.get("new_words", [])) == 12 and ov2_fwd == 0 and ov2_rev == 0
              and j30_3.get("load_count") == 128 and len(j30_3.get("new_words", [])) == 9
              and len(j30_3.get("rev_new", [])) == 8 and ov3_fwd == 0 and ov3_rev == 0
@@ -1560,6 +1561,50 @@ def main():
         gate("G46 verify_dashboard扩展核对vocab/stuck/weekly/target",
              rc_vd_ok == 0 and rc_vd_bad == 1 and "vocab" in evdb,
              f"全齐rc={rc_vd_ok}, 篡改vocab拒rc={rc_vd_bad}")
+
+        # G47 dashboard core 段超 6000 不拦同步（2026-12-06 20:28 事故：
+        # core 涨到 6030 字节，旧 6000 上限把整轮同步拦停；空间只认一个 core 段，
+        # 修法是把上限提到 8000，距约 22KB 的单推截断实测点仍有 2.7 倍余量）。
+        # 造一个 core 约 7500 字节的合成快照：必须切段成功且每段都不超上限。
+        # dashboard_parts.py 按脚本自身位置取 data/dashboard.json，故合成快照
+        # 直接写进临时副本的 data/ 目录（不碰活机导出文件）。
+        (tmp / "data").mkdir(exist_ok=True)
+        fake47 = {
+            "generated_at": "2026-12-06 20:28",
+            "target": {"total": 320},
+            "calendar": [{"name": "X", "date": "2027-01-13", "note": "垫" * 900, "days_left": 38}],
+            "syllabus_2027": {"title": "大纲", "summary": "垫" * 700, "items": []},
+            "weekly": [{"name": "周定额", "detail": "垫" * 500}],
+            "vocab": {"total": 1892}, "stuck": [], "mistakes": [], "today_tasks": [],
+            "governance": {}, "mock_exam": {},
+            "kp": {"total": 2, "status_counts": {"已讲解": 1, "未学习": 1},
+                   "by_subject": {"math": [{"kp_id": "k1", "title": "极限"}]}},
+        }
+        (tmp / "data" / "dashboard.json").write_text(
+            json.dumps(fake47, ensure_ascii=False), encoding="utf-8")
+        rc_p47, _op47, _ep47 = run(py, ["scripts/dashboard_parts.py"], tmp)
+        man47 = json.loads((tmp / "data" / "dashboard_parts" / "manifest.json").read_text(encoding="utf-8")) \
+            if (tmp / "data" / "dashboard_parts" / "manifest.json").exists() else {"parts": []}
+        max47 = max((p["bytes"] for p in man47["parts"]), default=0)
+        core47 = next((p["bytes"] for p in man47["parts"] if p["part"] == "core"), 0)
+        gate("G47 core段7500字节切段成功且每段不超8000",
+             rc_p47 == 0 and 6000 < core47 <= 8000 and max47 <= 8000,
+             f"rc={rc_p47}, core={core47}, 最大段={max47}")
+
+        # G48 全新库 init 后 selfcheck 必须通过（2026-12-06 dsh 审阅 P1-1 实证：
+        # SCHEMA 的 reviews 缺 fsrs_card 列、靠 connect() 迁移兜底，新库在第一次
+        # 写入前 selfcheck 直查该列报「FSRS 引擎不可用: no such column: fsrs_card」，
+        # 报错还甩锅 FSRS。修法：SCHEMA 建表直接带 fsrs_card 列，迁移只兜存量库。）
+        iso48 = tmp / "iso_g48"
+        iso48.mkdir()
+        env48 = {"LEARN_DB": str(iso48 / "learning.db"),
+                 "LEARN_SNAP": str(iso48 / "snapshots" / "status.md")}
+        rc_i48, _oi48, _ei48 = run(py, ["scripts/learn.py", "init"], tmp, env_extra=env48)
+        rc_s48, _os48, _es48 = run(py, ["scripts/learn.py", "snap"], tmp, env_extra=env48)
+        rc_c48, _oc48, e_c48 = run(py, ["scripts/learn.py", "selfcheck"], tmp, env_extra=env48)
+        gate("G48 全新库init后selfcheck通过（reviews带fsrs_card列）",
+             rc_i48 == 0 and rc_s48 == 0 and rc_c48 == 0,
+             f"init rc={rc_i48}, snap rc={rc_s48}, selfcheck rc={rc_c48}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     failed = [n for n, ok, _ in RESULTS if not ok]

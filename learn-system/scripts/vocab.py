@@ -451,10 +451,12 @@ def cmd_today(new_count=None, peek=False):
         if r[0] not in saved_rev_set]
     # 新词刹车（两条腿协议第四节，第五轮审计修订）：负载按正向到期+反向到期合计，
     # 旧版只数正向、低估真实负载约四成。刹车只防真爆仓（如病后积压）：
-    # 总负载 ≤140 正常给 14，141–180 降到 8，>180 停新词先清账。
+    # 总负载 ≤140 正常给真源定额（data/new_word_quota.json，不许写死数字——
+    # 2026-12-06 dsh 审阅实证：旧版首档写死 14，定额调到 12 时靠 min() 侥幸没咬人，
+    # 但日后温度计上浮定额会被这道写死上限静默吃掉），141–180 降到 8，>180 停新词先清账。
     # （稳态总负载约 85–140，阈值按马斯克框架的 FSRS 模拟标定。）
     load_total = len(due) + len(rev_due)
-    valve = 14 if load_total <= 140 else (8 if load_total <= 180 else 0)
+    valve = new_count if load_total <= 140 else (8 if load_total <= 180 else 0)
     if new_count < 0:
         # 负数会让切片 window[:-5] 反而吐出一大批新词、刹车阀被绕过（审计 K9）
         fail(f"today 的新词数不能是负数: {new_count}")

@@ -21,3 +21,8 @@ learn-system/data/regression_baseline.json
 learn-system/data/weekly_quota_notion.md
 learn-system/data/exam_freq_original.preview.csv
 learn-system/data/dict/ecdict.csv
+
+# 放行留痕含 Ben 原话理由，绝不进公开仓（2026-12-06 dsh 审阅 P2-7）
+learn-system/data/gate_overrides.jsonl
+# 定额配置的回退备份不进仓
+*.json.bak
