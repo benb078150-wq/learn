@@ -1,11 +1,23 @@
 # 个人数据只进私有仓库 learn-data，禁止误入本公开仓库
 *.db
 *.db.bak*
-data/backups/
+learn-system/data/backups/
 # 运行环境与缓存
 .venv/
 __pycache__/
 *.pyc
-# 生成物
-data/dashboard.json
-data/snapshots/
+# 生成物、运行态状态与私密配置（人工维护的源配置如 weekly_quota.json / new_word_quota.json / tiers.csv / exam_freq_original.csv 不忽略）
+learn-system/data/dashboard.json
+learn-system/data/dashboard_parts/
+learn-system/data/snapshots/
+learn-system/data/canary_config.json
+learn-system/data/canary_stamps.json
+learn-system/data/owe.json
+learn-system/data/verdict_log/
+learn-system/data/block_checklists/
+learn-system/data/drift_log.json
+learn-system/data/rule_budget.json
+learn-system/data/regression_baseline.json
+learn-system/data/weekly_quota_notion.md
+learn-system/data/exam_freq_original.preview.csv
+learn-system/data/dict/ecdict.csv

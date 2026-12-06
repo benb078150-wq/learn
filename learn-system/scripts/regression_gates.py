@@ -63,16 +63,81 @@ def run(py, args, cwd, inp=None, env_extra=None):
     return r.returncode, r.stdout, r.stderr
 
 
+def _bootstrap_missing_dbs(tmp: Path, py: Path):
+    """P3-1 回归自举兜底（2026-12-06）：骨架仓不含活库，若临时副本缺 learning.db
+    或 vocab.db，自动构造最小合规夹具供全套门控运行；活机两库俱在时不触发。"""
+    ldb = tmp / "data/learning.db"
+    vdb = tmp / "data/vocab.db"
+    if not ldb.exists():
+        rc, _o, err = run(py, ["scripts/learn.py", "init"], tmp)
+        if rc != 0:
+            raise RuntimeError(f"自举 learning.db 失败: {err}")
+        for title, subj in [
+            ("极限的定义", "math"),
+            ("中值定理与证明", "math"),
+            ("文言篇目：师说", "chinese"),
+            ("文言篇目：兰亭集序", "chinese"),
+            ("词性判断与句子成分", "english"),
+            ("非谓语动词", "english"),
+            ("进制转换", "computer"),
+        ]:
+            rc, _o, err = run(py, ["scripts/learn.py", "kp", title, "--subject", subj], tmp)
+            if rc != 0:
+                raise RuntimeError(f"自举 KP 失败 ({title}): {err}")
+        for mn, val in [
+            ("一模成绩-总分", 260), ("一模成绩-数学", 71), ("一模成绩-英语", 55),
+            ("一模成绩-计算机", 66), ("一模成绩-语文", 68),
+        ]:
+            run(py, ["scripts/learn.py", "log", "-"], tmp,
+                inp=json.dumps({"event": "metric", "name": mn, "value": val}, ensure_ascii=False))
+        run(py, ["scripts/learn.py", "log", "-"], tmp,
+            inp=json.dumps({"event": "mistake", "category": "概念错误",
+                            "cause": "自举夹具", "correction": "自举夹具"}, ensure_ascii=False))
+    if not vdb.exists():
+        snippet = (
+            "import sqlite3, json\n"
+            "from datetime import datetime, timedelta\n"
+            "from zoneinfo import ZoneInfo\n"
+            "from fsrs import Card\n"
+            "t = datetime.now(ZoneInfo('Asia/Shanghai')).date()\n"
+            "y = (t - timedelta(days=1)).isoformat()\n"
+            "con = sqlite3.connect('data/vocab.db')\n"
+            "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+            "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+            "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 4)')\n"
+            "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "card_id INTEGER, word TEXT, direction TEXT, review_time INTEGER, "
+            "review_rating INTEGER, review_state INTEGER, review_duration INTEGER)')\n"
+            "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, "
+            "PRIMARY KEY(date, word, kind))')\n"
+            "base = 1790000000000\n"
+            "for i in range(220):\n"
+            "    fc = json.loads(Card().to_json()); fc['card_id'] = base + i * 2\n"
+            "    rc = json.loads(Card().to_json()); rc['card_id'] = base + i * 2 + 1\n"
+            "    intro = 1 if i < 30 else 0\n"
+            "    due = y if intro else None\n"
+            "    tier = 1 if i < 100 else (2 if i < 160 else 3)\n"
+            "    con.execute('INSERT INTO words VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', "
+            "(f'w{i:03d}', '', f'义{i}', json.dumps(fc), intro, due, '', '', json.dumps(rc), 0, None, tier))\n"
+            "con.commit(); con.close()\n"
+        )
+        rc, _o, err = run(py, ["-c", snippet], tmp)
+        if rc != 0:
+            raise RuntimeError(f"自举 vocab.db 失败: {err}")
+
+
 def make_copy() -> Path:
     tmp = Path(tempfile.mkdtemp(prefix="learn-regression-"))
     shutil.copytree(BASE / "scripts", tmp / "scripts")
     (tmp / "data").mkdir()
     for f in ["learning.db", "vocab.db", "tiers.csv", "exam_freq_original.csv",
-              "new_word_quota.json", "new_word_quota.json.bak"]:
+              "new_word_quota.json", "new_word_quota.json.bak",
+              "weekly_quota.json", "weekly_quota.json.bak"]:
         src = BASE / "data" / f
         if src.exists():
             shutil.copy2(src, tmp / "data" / f)
     os.symlink(BASE / ".venv", tmp / ".venv")
+    _bootstrap_missing_dbs(tmp, tmp / ".venv/bin/python")
     return tmp
 
 
@@ -268,45 +333,36 @@ def main():
              and "block_checklist" not in out2,
              f"缺清单 rc={rc1}, 补清单后 block_checklist 消失={'block_checklist' not in out2}")
 
-        # G13 判定门（2026-12-02 晚「抢跑」事故：Ben 答对菱形，Muse 没给判定
-        # 就跳下一格）：副本里今天已有 attempt（G12 刚造了一条）而判定记录为 0，
-        # 收尾对账必须报 verdict_gap；用 verdict_gate.py hit 把判定记录补到与
-        # attempt 等数后，verdict_gap 必须消失。本门只卡记录数对不对得上，
-        # 判定内容对不对仍靠人，不许假装全自动。
+        # G13 判定门（核心批合并进 attempts.verdict，1:1 绑定每条 attempt）：
+        # G12 直插的 attempt 无 verdict，收尾对账必须报 verdict_gap；补齐当场判定 verdict 后
+        # verdict_gap 必须消失。
         c = sqlite3.connect(tmp / "data/learning.db")
         n_att = c.execute("SELECT COUNT(*) FROM attempts WHERE substr(created_at, 1, 10) = ?",
                           (today_str,)).fetchone()[0]
         c.close()
         rc1, out1, _e = run(py, ["scripts/closing_check.py"], tmp)
-        hit_ok = True
-        for i in range(n_att):
-            rc_h, out_h, _e = run(py, ["scripts/verdict_gate.py", "hit",
-                                       f"回归测试判定{i + 1}", "right"], tmp)
-            hit_ok = hit_ok and rc_h == 0 and "[回读]" in out_h
+        c = sqlite3.connect(tmp / "data/learning.db")
+        c.execute("UPDATE attempts SET verdict = '对（回归补齐判定）' "
+                  "WHERE substr(created_at, 1, 10) = ? AND COALESCE(TRIM(verdict), '') = ''",
+                  (today_str,))
+        c.commit(); c.close()
         rc2, out2, _e = run(py, ["scripts/closing_check.py"], tmp)
         gate("G13 判定门拦缺/补齐放行", n_att > 0 and "verdict_gap" in out1
-             and hit_ok and "verdict_gap" not in out2,
+             and "verdict_gap" not in out2,
              f"attempt={n_att}, 缺判定检出={'verdict_gap' in out1}, "
              f"补齐后消失={'verdict_gap' not in out2}")
 
-        # G15 判定坏行不堵后续判定（2026-12-03 盲检 B10 修：旧版 hit 复用严格读，
-        # 一行坏行会让此后每次 hit 都失败）：先落一条好判定，再手写一行坏行，
-        # 此后 hit 必须照常成功（容忍读核对本次写入），count 仍须因坏行报错（严格审计）。
-        rc_h1, out_h1, _e = run(py, ["scripts/verdict_gate.py", "hit",
-                                     "回归测试判定-坏行前", "right"], tmp)
-        vdir = tmp / "data/verdict_log"
-        vfiles = sorted(vdir.glob("*.jsonl")) if vdir.exists() else []
-        bad_appended = False
-        if vfiles:
-            with vfiles[-1].open("a", encoding="utf-8") as f:
-                f.write('{"broken": \n')
-            bad_appended = True
-        rc_h2, out_h2, _e = run(py, ["scripts/verdict_gate.py", "hit",
-                                     "回归测试判定-坏行后", "right"], tmp)
-        rc_c, _oc, _ec = run(py, ["scripts/verdict_gate.py", "count"], tmp)
-        gate("G15 判定坏行不堵 hit、count 仍报错", rc_h1 == 0 and bad_appended
-             and rc_h2 == 0 and "[回读]" in out_h2 and rc_c != 0,
-             f"首 hit rc={rc_h1}, 坏行已追加={bad_appended}, 坏行后 hit rc={rc_h2}, count rc={rc_c}")
+        # G15 判定门退场验收（核心批：verdict_gate.py 已删并合进 attempt.verdict）：
+        # 确认 verdict_gate.py 已删除，attempt 缺 verdict / 空白 verdict 均被 learn.py 拒收。
+        vg_gone15 = not (tmp / "scripts/verdict_gate.py").exists()
+        rc_nv15a, _onv15a, env15a = run(py, ["scripts/learn.py", "log", "-"], tmp,
+                                        inp=json.dumps({"event": "attempt", "question": "无判定", "result": "right"}))
+        rc_nv15b, _onv15b, env15b = run(py, ["scripts/learn.py", "log", "-"], tmp,
+                                        inp=json.dumps({"event": "attempt", "question": "空判定", "result": "right", "verdict": "   "}))
+        gate("G15 verdict_gate已退场＋无判定attempt被拒",
+             vg_gone15 and rc_nv15a != 0 and "verdict" in env15a
+             and rc_nv15b != 0 and "verdict" in env15b,
+             f"已删={vg_gone15}, 缺verdict rc={rc_nv15a}, 空verdict rc={rc_nv15b}")
 
         # G16 owe 上限跨天累计（2026-12-03 盲检 B8 修：旧版只数当日 owe，
         # 昨天未到期的不计数，跨天可超「同时最多 2 条」）：副本里先埋一条昨天未到期
@@ -422,12 +478,17 @@ def main():
         # 内容不同的两条不丢、同内容连写两条都在（不拦截不吞），且收尾对账
         # 必须把同日同内容标 [疑似重复] 只警告。
         c = sqlite3.connect(tmp / "data/learning.db")
-        kp18 = c.execute("SELECT kp_id FROM knowledge_points WHERE status != '已归档' LIMIT 1").fetchone()[0]
+        r18 = c.execute("SELECT kp_id FROM knowledge_points WHERE status NOT IN ('未学习', '已归档') LIMIT 1").fetchone()
+        if r18 is None:
+            r18 = c.execute("SELECT kp_id FROM knowledge_points WHERE status != '已归档' LIMIT 1").fetchone()
+            c.execute("UPDATE knowledge_points SET status='已讲解' WHERE kp_id=?", (r18[0],))
+            c.commit()
+        kp18 = r18[0]
         c.close()
 
         def _att18(q):
             return json.dumps({"event": "attempt", "kp_id": kp18, "question": q,
-                               "answer": "x", "result": "right"}, ensure_ascii=False)
+                               "answer": "x", "result": "right", "verdict": "对"}, ensure_ascii=False)
         rc_a, _oa, _ea = run(py, ["scripts/learn.py", "log", "-"], tmp, inp=_att18("回归防重复甲"))
         rc_b, _ob, _eb = run(py, ["scripts/learn.py", "log", "-"], tmp, inp=_att18("回归防重复乙"))
         rc_c, _oc, _ec = run(py, ["scripts/learn.py", "log", "-"], tmp, inp=_att18("回归防重复甲"))
@@ -458,6 +519,10 @@ def main():
         # G20 周定额单一出处（2026-12-03 Ben 拍板，盲检待裁 R3 最小版）：
         # quota_sync 从 JSON 生成标记段、--check 能核对、篡改后 --check 与
         # closing_check 都必须报不一致、JSON 损坏时大声失败并回退 .bak 上一版。
+        wq_path20 = tmp / "data/weekly_quota.json"
+        wqb_path20 = tmp / "data/weekly_quota.json.bak"
+        wq_orig20 = wq_path20.read_bytes() if wq_path20.exists() else None
+        wqb_orig20 = wqb_path20.read_bytes() if wqb_path20.exists() else None
         qdir = tmp / "quota_fixtures"
         qdir.mkdir()
         proto20 = qdir / "proto.md"
@@ -466,7 +531,7 @@ def main():
         _marker = "<!-- weekly-quota:begin -->\n（待生成）\n<!-- weekly-quota:end -->\n"
         proto20.write_text("# 协议占位\n" + _marker, encoding="utf-8")
         cron20.write_text("# 任务书占位\n" + _marker, encoding="utf-8")
-        (tmp / "data/weekly_quota.json").write_text(json.dumps(
+        wq_path20.write_text(json.dumps(
             {"effective_date": "2026-12-03",
              "quotas": [{"subject": "english", "label": "英语题量",
                          "items": "翻译 2 小段", "per": "周"}],
@@ -481,14 +546,23 @@ def main():
         rc_k2, _ok2, _ek2 = run(py, ["scripts/quota_sync.py", "--check"], tmp, env_extra=env20)
         _rcc2, out_cc20, _e = run(py, ["scripts/closing_check.py"], tmp, env_extra=env20)
         rc_s2, _os2, _es2 = run(py, ["scripts/quota_sync.py"], tmp, env_extra=env20)
-        (tmp / "data/weekly_quota.json").write_text("{broken json", encoding="utf-8")
+        wq_path20.write_text("{broken json", encoding="utf-8")
         rc_bk, _obk, _ebk = run(py, ["scripts/quota_sync.py", "--check"], tmp, env_extra=env20)
         restored20 = False
         try:
-            restored20 = json.loads((tmp / "data/weekly_quota.json").read_text(
+            restored20 = json.loads(wq_path20.read_text(
                 encoding="utf-8")).get("effective_date") == "2026-12-03"
         except Exception:
             restored20 = False
+        # 复原 weekly_quota.json 避免假夹具污染后续用例（P3-1）
+        if wq_orig20 is not None:
+            wq_path20.write_bytes(wq_orig20)
+        elif wq_path20.exists():
+            wq_path20.unlink()
+        if wqb_orig20 is not None:
+            wqb_path20.write_bytes(wqb_orig20)
+        elif wqb_path20.exists():
+            wqb_path20.unlink()
         gate("G20 周定额生成/核对/篡改检出/损坏回退",
              rc_s == 0 and rc_k == 0 and rc_k2 != 0
              and "weekly_quota_mismatch" in out_cc20 and rc_s2 == 0
@@ -618,6 +692,8 @@ def main():
         # 场景在副本里把负载钉死为 20（≤140，阀值 14 不压定额），只看定额层。
         q25 = tmp / "data/new_word_quota.json"
         q25b = tmp / "data/new_word_quota.json.bak"
+        q25_orig = q25.read_bytes() if q25.exists() else None
+        q25b_orig = q25b.read_bytes() if q25b.exists() else None
         today25 = shanghai_today()
         yday25 = (date.fromisoformat(today25) - timedelta(days=1)).isoformat()
 
@@ -666,6 +742,11 @@ def main():
         q25.write_text("{broken json", encoding="utf-8")
         q25b.write_text("{also broken", encoding="utf-8")
         rc_q4, _oq4, _eq4 = run(py, ["scripts/vocab.py", "today"], tmp)
+        # 复原 new_word_quota.json 及 .bak，避免双坏夹具污染后续用例（P3-1）
+        if q25_orig is not None:
+            q25.write_bytes(q25_orig)
+        if q25b_orig is not None:
+            q25b.write_bytes(q25b_orig)
         gate("G25 新词定额读配置＋损坏回退＋双坏大声失败",
              rc_q1 == 0 and n_q1 == 5 and qb1 == 5
              and rc_q2 != 0 and restored25 == 7
@@ -701,6 +782,784 @@ def main():
              and rc_m3 != 0 and rc_m4 != 0,
              f"新增 rc={rc_m1}，改分类 rc={rc_m2} 回读={row26}, "
              f"不存在编号 rc={rc_m3}，非法分类 rc={rc_m4}")
+
+        # G27 owe 跨天同名续记不超上限（2026-12-06 P0-1 修：旧版 cmd_owe 去重只认
+        # 当日 day==today，先攒满 2 条活 owe 后跨天续记昨日同名缺项会写出第 3 条活 owe，
+        # 顶破 OWE_MAX_ACTIVE=2 并锁死对账）：预置 2 条昨日未到期活 owe（recheck_overdue
+        # 与乙），今日续记同名 recheck_overdue 必须成功，续记后活 owe 总数仍为 2（不超过
+        # 上限）、旧的昨日同名条目已被替换为今日条目，且跑 closing_check 正常覆盖不报超限。
+        _now27 = _dt2.now(_ZI2("Asia/Shanghai"))
+        _today27 = _now27.date().isoformat()
+        _yday27 = (_now27 - _td2(days=1)).date().isoformat()
+        _exp27 = (_now27 + _td2(hours=24)).isoformat()
+        (tmp / "data/owe.json").write_text(json.dumps([
+            {"day": _yday27, "check": "recheck_overdue", "reason": "session_not_held",
+             "note": "G27 昨日同名种子", "created_at": _now27.strftime("%Y-%m-%d %H:%M:%S"),
+             "expires_at": _exp27},
+            {"day": _yday27, "check": "回归测试缺项乙", "reason": "session_not_held",
+             "note": "G27 昨日异名种子", "created_at": _now27.strftime("%Y-%m-%d %H:%M:%S"),
+             "expires_at": _exp27},
+        ], ensure_ascii=False, indent=1), encoding="utf-8")
+        _owes_pre27 = json.loads((tmp / "data/owe.json").read_text(encoding="utf-8"))
+        _live_pre27 = [o for o in _owes_pre27
+                       if _dt2.fromisoformat(o["expires_at"]) > _now27]
+        rc_r27, _or27, _er27 = run(py, ["scripts/closing_check.py", "owe",
+                                        "recheck_overdue", "session_not_held", "G27跨天续记"], tmp)
+        _now27_post = _dt2.now(_ZI2("Asia/Shanghai"))
+        _owes_post27 = json.loads((tmp / "data/owe.json").read_text(encoding="utf-8"))
+        _live_post27 = [o for o in _owes_post27
+                        if _dt2.fromisoformat(o["expires_at"]) > _now27_post]
+        _days_same27 = [o["day"] for o in _live_post27 if o.get("check") == "recheck_overdue"]
+        _rc_cc27, out_cc27, err_cc27 = run(py, ["scripts/closing_check.py"], tmp)
+        gate("G27 owe 跨天同名续记不超上限",
+             len(_live_pre27) == 2 and rc_r27 == 0 and len(_live_post27) <= 2
+             and len(_live_post27) == 2 and _days_same27 == [_today27]
+             and "超过上限" not in err_cc27 and "[owe 覆盖] recheck_overdue" in out_cc27,
+             f"续记前活 owe={len(_live_pre27)}，续记 rc={rc_r27}，续记后活 owe={len(_live_post27)} "
+             f"(同名日期={_days_same27})，对账无超限={'超过上限' not in err_cc27}")
+
+        # G28 环境变量库隔离（2026-12-06 第 0 批 P3-2）：LEARN_DB / VOCAB_DB / LEARN_SNAP
+        # 指向独立隔离目录时，opening_brief / closing_check / block_checklist /
+        # dashboard_export 必须全部只读隔离库与隔离快照，绝不混读默认 data/*.db、
+        # 也不覆写默认 data/dashboard.json。
+        iso28 = tmp / "iso_g28"
+        iso28.mkdir()
+        iso_ldb = iso28 / "learning.db"
+        iso_vdb = iso28 / "vocab.db"
+        iso_snap = iso28 / "snapshots" / "status.md"
+        env28 = {
+            "LEARN_DB": str(iso_ldb),
+            "VOCAB_DB": str(iso_vdb),
+            "LEARN_SNAP": str(iso_snap),
+            "BLOCK_CHECKLIST_LEDGER_DIR": str(fake_led),
+        }
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env28)
+        run(py, ["scripts/learn.py", "kp", "G28隔离哨兵KP", "--subject", "english"], tmp, env_extra=env28)
+        for _mn28, _mv28 in [("一模成绩-总分", 399), ("一模成绩-数学", 99), ("一模成绩-英语", 100),
+                             ("一模成绩-计算机", 100), ("一模成绩-语文", 100)]:
+            run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env28,
+                inp=json.dumps({"event": "metric", "name": _mn28, "value": _mv28}, ensure_ascii=False))
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env28,
+            inp=json.dumps({"event": "mistake", "category": "概念错误",
+                            "cause": "G28", "correction": "G28"}, ensure_ascii=False))
+        c28 = sqlite3.connect(iso_ldb)
+        c28.execute("INSERT INTO stuck_points(id, kp_id, subject, title, detail, status, created_at, recheck_at) "
+                    "VALUES('stk_g28_iso', NULL, 'english', 'G28隔离逾期卡点', '', 'rechecking', '2026-11-01', '2026-11-10')")
+        c28.commit(); c28.close()
+        v28_snip = (
+            "import sqlite3\n"
+            "from fsrs import Card\n"
+            f"con = sqlite3.connect(r'{iso_vdb}')\n"
+            "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+            "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+            "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 1)')\n"
+            "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+            "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+            "review_duration INTEGER)')\n"
+            "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+            "for i in range(5):\n"
+            "    con.execute('INSERT INTO words VALUES (?,?,?,?,0,NULL,\"\",\"\",?,0,NULL,1)', "
+            "(f'iso_w{i}', '', '义', Card().to_json(), Card().to_json()))\n"
+            "con.commit(); con.close()\n"
+        )
+        run(py, ["-c", v28_snip], tmp)
+        # 记录默认 data/dashboard.json 导出前内容，断言隔离导出不覆盖它
+        def_dash_p = tmp / "data/dashboard.json"
+        def_dash_pre = def_dash_p.read_text(encoding="utf-8") if def_dash_p.exists() else None
+        rc_ob28, out_ob28, _ = run(py, ["scripts/opening_brief.py"], tmp, env_extra=env28)
+        rc_cc28, out_cc28, _ = run(py, ["scripts/closing_check.py"], tmp, env_extra=env28)
+        rc_bc28, _obc28, _ = run(py, ["scripts/block_checklist.py", "pull", "english",
+                                      "G28隔离零行", "G28隔离哨兵KP", "--date", shanghai_today()],
+                                 tmp, env_extra=env28)
+        rc_de28, _ode28, _ = run(py, ["scripts/dashboard_export.py"], tmp, env_extra=env28)
+        iso_dash_p = iso28 / "dashboard.json"
+        iso_dash = json.loads(iso_dash_p.read_text(encoding="utf-8")) if iso_dash_p.exists() else {}
+        def_dash_post = def_dash_p.read_text(encoding="utf-8") if def_dash_p.exists() else None
+        gate("G28 环境变量库隔离（LEARN_DB/VOCAB_DB）",
+             rc_ob28 == 0 and "G28隔离逾期卡点" in out_ob28
+             and "G28隔离逾期卡点" in out_cc28
+             and rc_bc28 == 0
+             and rc_de28 == 0
+             and iso_dash.get("kp", {}).get("total") == 1
+             and iso_dash.get("mock_exam", {}).get("total") == 399
+             and iso_dash.get("vocab", {}).get("total") == 5
+             and def_dash_post == def_dash_pre,
+             f"ob rc={rc_ob28}, cc见隔离卡点={'G28隔离逾期卡点' in out_cc28}, "
+             f"bc rc={rc_bc28}, de rc={rc_de28}, iso_kp={iso_dash.get('kp', {}).get('total')}, "
+             f"iso_mock={iso_dash.get('mock_exam', {}).get('total')}, "
+             f"iso_vocab={iso_dash.get('vocab', {}).get('total')}, 默认dashboard未动={def_dash_post == def_dash_pre}")
+
+        # G29 vocab.py migrate 逐词唯一反向 card_id（2026-12-06 第 1 批 P0-2 病根）：
+        # 在独立隔离库（VOCAB_DB）构造 50 词：其中 5 词已有非空 rev_card（存量不动），
+        # 45 词 rev_card 为 NULL。跑 vocab.py migrate 后：5 词原 rev_card 零变动，
+        # 50 张反向卡 distinct card_id == 50，且与 50 张正向卡 card_id 交集为 0。
+        v29_db = tmp / "iso_g29_vocab.db"
+        v29_setup = (
+            "import sqlite3, json\n"
+            "from fsrs import Card\n"
+            f"con = sqlite3.connect(r'{v29_db}')\n"
+            "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+            "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, tier INTEGER DEFAULT 1)')\n"
+            "base = 1795000000000\n"
+            "for i in range(50):\n"
+            "    fc = json.loads(Card().to_json()); fc['card_id'] = base + i\n"
+            "    con.execute('INSERT INTO words VALUES (?,?,?,?,0,NULL,1)', (f'mword{i:02d}', '', '义', json.dumps(fc)))\n"
+            "con.execute('ALTER TABLE words ADD COLUMN rev_card TEXT')\n"
+            "for i in range(5):\n"
+            "    rc = json.loads(Card().to_json()); rc['card_id'] = base + 9000 + i\n"
+            "    con.execute('UPDATE words SET rev_card=? WHERE word=?', (json.dumps(rc), f'mword{i:02d}'))\n"
+            "con.commit(); con.close()\n"
+        )
+        run(py, ["-c", v29_setup], tmp)
+        c29_pre = sqlite3.connect(v29_db)
+        keep5_pre = dict(c29_pre.execute(
+            "SELECT word, rev_card FROM words WHERE rev_card IS NOT NULL ORDER BY word").fetchall())
+        c29_pre.close()
+        rc_m29, _om29, _em29 = run(py, ["scripts/vocab.py", "migrate"], tmp,
+                                   env_extra={"VOCAB_DB": str(v29_db)})
+        c29_post = sqlite3.connect(v29_db)
+        rows29 = c29_post.execute("SELECT word, fsrs_card, rev_card FROM words ORDER BY word").fetchall()
+        c29_post.close()
+        keep5_post = {w: rc for w, _fc, rc in rows29 if w in keep5_pre}
+        fwd29 = {json.loads(fc)["card_id"] for _w, fc, _rc in rows29}
+        rev29 = [json.loads(rc)["card_id"] for _w, _fc, rc in rows29 if rc]
+        gate("G29 vocab migrate 逐词唯一反向 card_id＋存量不动",
+             rc_m29 == 0 and len(rev29) == 50 and len(set(rev29)) == 50
+             and len(fwd29 & set(rev29)) == 0 and keep5_post == keep5_pre,
+             f"rc={rc_m29}, rev_distinct={len(set(rev29))}/50, 正反交集={len(fwd29 & set(rev29))}, "
+             f"存量5词未动={keep5_post == keep5_pre}")
+
+        # G30 vocab.py today 同日二次调用不重影、已评词不复活、不虚增负载（2026-12-06 第 1 批 P0-4）：
+        # 在独立隔离库（VOCAB_DB）放 130 个到期词 + 50 个未学层1词：
+        # 1) 首次调 today：load=130, valve=14, new=12, rev_new=10, 重叠=0；
+        # 2) 未评分二次调 today：load 仍 130, valve 仍 14, new 仍 12, rev_new 仍 10, 重叠=0；
+        # 3) 中间评完 3 个新词、2 个到期词、2 个反向新词，再调 today：
+        #    已评的 3 个新词不复活（new 剩 9）、已评的 2 个反向新词不复活（rev_new 剩 8）、
+        #    已评的 2 个到期词消失（due=128, load=128）、重叠仍=0；
+        # 4) 把剩余新词全评完再调 today：new=[]（不重抽第二批新词）。
+        v30_db = tmp / "iso_g30_vocab.db"
+        env30 = {"VOCAB_DB": str(v30_db)}
+        yday30 = (date.fromisoformat(shanghai_today()) - timedelta(days=1)).isoformat()
+        v30_setup = (
+            "import sqlite3, json\n"
+            "from fsrs import Card\n"
+            f"con = sqlite3.connect(r'{v30_db}')\n"
+            "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+            "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+            "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 1)')\n"
+            "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+            "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+            "review_duration INTEGER)')\n"
+            "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+            "base = 1796000000000\n"
+            "for i in range(180):\n"
+            "    fc = json.loads(Card().to_json()); fc['card_id'] = base + i * 2\n"
+            "    rc = json.loads(Card().to_json()); rc['card_id'] = base + i * 2 + 1\n"
+            "    intro = 1 if i < 130 else 0\n"
+            f"    due = '{yday30}' if intro else None\n"
+            "    con.execute('INSERT INTO words VALUES (?,?,?,?,?,?,?,?,?,?,?,1)', "
+            "(f't30w{i:03d}', '', '义', json.dumps(fc), intro, due, '', '', json.dumps(rc), 0, None))\n"
+            "con.commit(); con.close()\n"
+        )
+        run(py, ["-c", v30_setup], tmp)
+        # 强制使用定额 12（与新词配置文件隔离）
+        rc_t1, out_t1, _ = run(py, ["scripts/vocab.py", "today", "12"], tmp, env_extra=env30)
+        j30_1 = json.loads(out_t1) if rc_t1 == 0 else {}
+        rc_t2, out_t2, _ = run(py, ["scripts/vocab.py", "today", "12"], tmp, env_extra=env30)
+        j30_2 = json.loads(out_t2) if rc_t2 == 0 else {}
+        ov2_fwd = len(set(j30_2.get("due_reviews", [])) & set(j30_2.get("new_words", [])))
+        ov2_rev = len(set(j30_2.get("rev_due", [])) & set(j30_2.get("rev_new", [])))
+        # 中间评 3 个新词、2 个到期词、2 个反向新词
+        graded_new = j30_1.get("new_words", [])[:3]
+        graded_due = j30_1.get("due_reviews", [])[:2]
+        graded_rev = j30_1.get("rev_new", [])[:2]
+        for w in graded_new + graded_due:
+            run(py, ["scripts/vocab.py", "grade", w, "3"], tmp, env_extra=env30)
+        for w in graded_rev:
+            run(py, ["scripts/vocab.py", "grade-rev", w, "3"], tmp, env_extra=env30)
+        rc_t3, out_t3, _ = run(py, ["scripts/vocab.py", "today", "12"], tmp, env_extra=env30)
+        j30_3 = json.loads(out_t3) if rc_t3 == 0 else {}
+        ov3_fwd = len(set(j30_3.get("due_reviews", [])) & set(j30_3.get("new_words", [])))
+        ov3_rev = len(set(j30_3.get("rev_due", [])) & set(j30_3.get("rev_new", [])))
+        no_resurrect_new = not (set(graded_new) & set(j30_3.get("new_words", []))) and not (set(graded_new) & set(j30_3.get("due_reviews", [])))
+        no_resurrect_rev = not (set(graded_rev) & set(j30_3.get("rev_new", []))) and not (set(graded_rev) & set(j30_3.get("rev_due", [])))
+        # 把剩余 9 个新词全评完，再调 today：new_words 应为空且不重抽
+        for w in j30_3.get("new_words", []):
+            run(py, ["scripts/vocab.py", "grade", w, "3"], tmp, env_extra=env30)
+        rc_t4, out_t4, _ = run(py, ["scripts/vocab.py", "today", "12"], tmp, env_extra=env30)
+        j30_4 = json.loads(out_t4) if rc_t4 == 0 else {}
+        gate("G30 vocab today 同日二调不重影＋已评词不复活＋全清不重抽",
+             rc_t1 == 0 and rc_t2 == 0 and rc_t3 == 0 and rc_t4 == 0
+             and j30_1.get("load_count") == 130 and j30_1.get("valve_cap") == 14
+             and j30_2.get("load_count") == 130 and j30_2.get("valve_cap") == 14
+             and len(j30_2.get("new_words", [])) == 12 and ov2_fwd == 0 and ov2_rev == 0
+             and j30_3.get("load_count") == 128 and len(j30_3.get("new_words", [])) == 9
+             and len(j30_3.get("rev_new", [])) == 8 and ov3_fwd == 0 and ov3_rev == 0
+             and no_resurrect_new and no_resurrect_rev
+             and len(j30_4.get("new_words", [])) == 0,
+             f"1调load={j30_1.get('load_count')}/v={j30_1.get('valve_cap')}, "
+             f"2调load={j30_2.get('load_count')}/v={j30_2.get('valve_cap')}/ov={ov2_fwd}+{ov2_rev}, "
+             f"评后3调load={j30_3.get('load_count')}/new={len(j30_3.get('new_words', []))}/rev_new={len(j30_3.get('rev_new', []))}/不复活={no_resurrect_new and no_resurrect_rev}, "
+             f"全清4调new={len(j30_4.get('new_words', []))}")
+
+        # G31 canary_stamps.json 损坏大声报错不吞空（2026-12-06 第 2 批 P1-4，不动 EXPECTED 名单）
+        st31 = tmp / "data/canary_stamps.json"
+        st31_orig = st31.read_bytes() if st31.exists() else None
+        bad_raw31 = '{"dashboard-sync": "2026-12-06T01:00:00+08:00", BROKEN'
+        st31.write_text(bad_raw31, encoding="utf-8")
+        rc_cs31, _ocs31, ecs31 = run(py, ["scripts/canary.py", "stamp", "daily-todo-refresh"], tmp)
+        rc_cc31, _occ31, ecc31 = run(py, ["scripts/canary.py", "check"], tmp)
+        preserved31 = st31.read_text(encoding="utf-8") == bad_raw31
+        if st31_orig is not None:
+            st31.write_bytes(st31_orig)
+        else:
+            st31.unlink()
+        gate("G31 canary 坏文件报错不吞空",
+             rc_cs31 != 0 and "损坏" in ecs31 and rc_cc31 != 0 and "损坏" in ecc31 and preserved31,
+             f"stamp rc={rc_cs31}, check rc={rc_cc31}, 原坏文件未被覆写={preserved31}")
+
+        # G32 新词定额真源贯通 opening_brief 与 dashboard_export（2026-12-06 第 2 批 P1-1）：
+        # new_word_quota.json=12、低负载 valve=14、已砍状态下近 7 天裸答率 >80%：
+        # dashboard_export 输出 new_quota_today==12，opening_brief 报今晚定额 12 且温度计
+        # 建议 12 → 14（不许从写死 14 算成 14 → 16）。
+        iso32 = tmp / "iso_g32"
+        iso32.mkdir()
+        l32, v32 = iso32 / "learning.db", iso32 / "vocab.db"
+        env32 = {"LEARN_DB": str(l32), "VOCAB_DB": str(v32), "LEARN_SNAP": str(iso32 / "snapshots/status.md")}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env32)
+        run(py, ["scripts/learn.py", "kp", "G32测试KP", "--subject", "math"], tmp, env_extra=env32)
+        c32 = sqlite3.connect(l32)
+        c32.execute("INSERT INTO metrics(name, value, note, day, created_at) "
+                    "VALUES('温度计调额', 12, '砍：14->12', '2026-11-25', '2026-11-25 08:00:00')")
+        c32.commit(); c32.close()
+        v32_setup = (
+            "import sqlite3, json\n"
+            "from datetime import datetime\n"
+            "from zoneinfo import ZoneInfo\n"
+            "from fsrs import Card\n"
+            f"con = sqlite3.connect(r'{v32}')\n"
+            "con.execute('CREATE TABLE words (word TEXT PRIMARY KEY, phonetic TEXT, meaning TEXT, "
+            "fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, example TEXT, hook TEXT, "
+            "rev_card TEXT, rev_introduced INTEGER DEFAULT 0, rev_due TEXT, tier INTEGER DEFAULT 1)')\n"
+            "con.execute('CREATE TABLE review_log (id INTEGER PRIMARY KEY AUTOINCREMENT, card_id INTEGER, "
+            "word TEXT, direction TEXT, review_time INTEGER, review_rating INTEGER, review_state INTEGER, "
+            "review_duration INTEGER)')\n"
+            "con.execute('CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))')\n"
+            "now_ms = int(datetime.now(ZoneInfo('Asia/Shanghai')).timestamp() * 1000)\n"
+            "for i in range(30):\n"
+            "    con.execute('INSERT INTO words VALUES (?,?,?,?,0,NULL,\"\",\"\",?,0,NULL,1)', "
+            "(f'q32w{i:02d}', '', '义', Card().to_json(), Card().to_json()))\n"
+            "for i in range(110):\n"
+            "    con.execute('INSERT INTO review_log(card_id, word, direction, review_time, review_rating, review_state, review_duration) "
+            "VALUES(?,?,?,?,?,1,NULL)', (i, f'q32w{i % 30:02d}', 'fwd', now_ms - (i + 1) * 10000, 3 if i < 95 else 1))\n"
+            "con.commit(); con.close()\n"
+        )
+        run(py, ["-c", v32_setup], tmp)
+        q32_p = tmp / "data/new_word_quota.json"
+        q32_orig = q32_p.read_bytes()
+        q32_p.write_text(json.dumps({"effective_date": shanghai_today(), "new_words_per_day": 12}), encoding="utf-8")
+        rc_de32, _ode32, _ede32 = run(py, ["scripts/dashboard_export.py"], tmp, env_extra=env32)
+        dj32 = json.loads((iso32 / "dashboard.json").read_text(encoding="utf-8")) if rc_de32 == 0 else {}
+        rc_ob32, out_ob32, _eob32 = run(py, ["scripts/opening_brief.py"], tmp, env_extra=env32)
+        q32_p.write_bytes(q32_orig)
+        gate("G32 新词定额真源贯通开场与仪表盘（12→14）",
+             rc_de32 == 0 and dj32.get("vocab", {}).get("new_quota_today") == 12
+             and rc_ob32 == 0 and "今晚新词定额 12 个" in out_ob32
+             and "建议定额 12 → 14" in out_ob32 and "建议定额 14 → 16" not in out_ob32,
+             f"de rc={rc_de32} quota={dj32.get('vocab', {}).get('new_quota_today')}, "
+             f"ob rc={rc_ob32} 12→14={'建议定额 12 → 14' in out_ob32}")
+
+        # G33 dashboard_export 总数核对＋碰撞后缀兼容＋0错题/无成绩空值分支（2026-12-06 第 2 批 P1-5）
+        iso33 = tmp / "iso_g33"
+        iso33.mkdir()
+        l33, v33 = iso33 / "learning.db", iso33 / "vocab.db"
+        env33 = {"LEARN_DB": str(l33), "VOCAB_DB": str(v33), "LEARN_SNAP": str(iso33 / "snapshots/status.md")}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env33)
+        c33 = sqlite3.connect(l33)
+        c33.execute("INSERT INTO knowledge_points(kp_id, title, subject, status, created_at, updated_at) "
+                    "VALUES('kp_abcdef1234_9a0b1c', '碰撞后缀KP', 'math', '未学习', '2026-12-06', '2026-12-06')")
+        c33.commit(); c33.close()
+        shutil.copy2(v32, v33)
+        rc_de33a, _o33a, _e33a = run(py, ["scripts/dashboard_export.py"], tmp, env_extra=env33)
+        dj33 = json.loads((iso33 / "dashboard.json").read_text(encoding="utf-8")) if rc_de33a == 0 else {}
+        # 插入一个非法非 hex kp_id 让 parse_kps 解析数 < 头部总数：必须大声报错非零退出
+        c33 = sqlite3.connect(l33)
+        c33.execute("INSERT INTO knowledge_points(kp_id, title, subject, status, created_at, updated_at) "
+                    "VALUES('kp_BADID_ZZZ', '坏ID触发核总数', 'math', '未学习', '2026-12-06', '2026-12-06')")
+        c33.commit(); c33.close()
+        rc_de33b, _o33b, err33b = run(py, ["scripts/dashboard_export.py"], tmp, env_extra=env33)
+        gate("G33 仪表盘导出核总数＋碰撞后缀＋0错题/无成绩不崩",
+             rc_de33a == 0 and dj33.get("kp", {}).get("total") == 1
+             and dj33.get("mistakes") == [] and dj33.get("mock_exam") is None
+             and rc_de33b != 0 and "不一致" in err33b,
+             f"空值+后缀 rc={rc_de33a} total={dj33.get('kp', {}).get('total')} "
+             f"mock={dj33.get('mock_exam')} mistakes={dj33.get('mistakes')}, 总数不符 rc={rc_de33b}")
+
+        # G34 预建 KP 激活重置到期日＋grade/review 10秒同分双写防重（2026-12-06 第 2 批 P1-6 ②③）
+        iso34 = tmp / "iso_g34"
+        iso34.mkdir()
+        l34, v34 = iso34 / "learning.db", iso34 / "vocab.db"
+        env34 = {"LEARN_DB": str(l34), "VOCAB_DB": str(v34), "LEARN_SNAP": str(iso34 / "snapshots/status.md")}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env34)
+        rc_kp34, out_kp34, _ = run(py, ["scripts/learn.py", "kp", "预建待激活KP", "--subject", "computer"], tmp, env_extra=env34)
+        kp34 = out_kp34.strip().splitlines()[-1]
+        old_due34 = (date.fromisoformat(shanghai_today()) - timedelta(days=10)).isoformat()
+        tom34 = (date.fromisoformat(shanghai_today()) + timedelta(days=1)).isoformat()
+        c34 = sqlite3.connect(l34)
+        c34.execute("UPDATE reviews SET next_due_at=?, last_reviewed_at=NULL WHERE kp_id=?", (old_due34, kp34))
+        c34.commit(); c34.close()
+        cl34_dir = tmp / "data/block_checklists"
+        cl34_dir.mkdir(parents=True, exist_ok=True)
+        (cl34_dir / f"{shanghai_today()}-G34测试清单.md").write_text(
+            f"# 块清单 · G34\n日期：{shanghai_today()}\n科目：computer\nKP：预建待激活KP\n\n- [x] 已讲\n",
+            encoding="utf-8",
+        )
+        rc_act34, _oact34, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env34,
+                                   inp=json.dumps({"event": "mastery", "kp_id": kp34, "status": "已讲解"}, ensure_ascii=False))
+        c34 = sqlite3.connect(l34)
+        new_due34 = c34.execute("SELECT next_due_at FROM reviews WHERE kp_id=?", (kp34,)).fetchone()[0]
+        c34.close()
+        rc_due34, out_due34, _ = run(py, ["scripts/learn.py", "due"], tmp, env_extra=env34)
+        # review 同分短窗防重
+        rc_r34a, out_r34a, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env34,
+                                   inp=json.dumps({"event": "review", "kp_id": kp34, "rating": 3}))
+        rc_r34b, out_r34b, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env34,
+                                   inp=json.dumps({"event": "review", "kp_id": kp34, "rating": 3}))
+        c34 = sqlite3.connect(l34)
+        n_re34 = c34.execute("SELECT COUNT(*) FROM review_events WHERE kp_id=?", (kp34,)).fetchone()[0]
+        stk34 = c34.execute("SELECT streak_ok FROM reviews WHERE kp_id=?", (kp34,)).fetchone()[0]
+        c34.close()
+        # vocab grade 同分短窗防重
+        shutil.copy2(v32, v34)
+        vc34 = sqlite3.connect(v34)
+        vc34.execute("DELETE FROM review_log")
+        vc34.execute("UPDATE words SET introduced=1, due=? WHERE word='q32w00'", (shanghai_today(),))
+        vc34.commit(); vc34.close()
+        rc_g34a, out_g34a, _ = run(py, ["scripts/vocab.py", "grade", "q32w00", "4"], tmp, env_extra=env34)
+        vc34 = sqlite3.connect(v34)
+        due_g34a = vc34.execute("SELECT due FROM words WHERE word='q32w00'").fetchone()[0]
+        vc34.close()
+        rc_g34b, out_g34b, _ = run(py, ["scripts/vocab.py", "grade", "q32w00", "4"], tmp, env_extra=env34)
+        vc34 = sqlite3.connect(v34)
+        due_g34b = vc34.execute("SELECT due FROM words WHERE word='q32w00'").fetchone()[0]
+        n_vl34 = vc34.execute("SELECT COUNT(*) FROM review_log WHERE word='q32w00'").fetchone()[0]
+        vc34.close()
+        gate("G34 预建KP激活重置到期＋短窗同分双写防重",
+             rc_kp34 == 0 and rc_act34 == 0 and new_due34 == tom34
+             and rc_due34 == 0 and "预建待激活KP" not in out_due34
+             and rc_r34a == 0 and rc_r34b == 0 and "[跳过]" in out_r34b and n_re34 == 1 and stk34 == 1
+             and rc_g34a == 0 and rc_g34b == 0 and "[跳过]" in out_g34b and n_vl34 == 1 and due_g34a == due_g34b,
+             f"激活到期={new_due34}(期望{tom34})无假逾期={'预建待激活KP' not in out_due34}, "
+             f"review重发跳过={'[跳过]' in out_r34b}/rows={n_re34}/streak={stk34}, "
+             f"grade重发跳过={'[跳过]' in out_g34b}/rows={n_vl34}/due不变={due_g34a == due_g34b}")
+
+        # G35 opening_brief 唯一认 cli.md 英文 metric 名＋kp 事件激活带回读（2026-12-06 第 3 批 P1-2）
+        iso35 = tmp / "iso_g35"
+        iso35.mkdir()
+        l35, v35 = iso35 / "learning.db", iso35 / "vocab.db"
+        env35 = {"LEARN_DB": str(l35), "VOCAB_DB": str(v35), "LEARN_SNAP": str(iso35 / "snapshots/status.md")}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env35)
+        rc_k35a, out_k35a, _ = run(py, ["scripts/learn.py", "kp", "G35激活KP", "--subject", "math"], tmp, env_extra=env35)
+        kp35 = out_k35a.strip().splitlines()[-1]
+        c35 = sqlite3.connect(l35)
+        c35.execute("UPDATE reviews SET next_due_at=?, last_reviewed_at=NULL WHERE kp_id=?", (old_due34, kp35))
+        c35.commit(); c35.close()
+        (cl34_dir / f"{shanghai_today()}-G35测试清单.md").write_text(
+            f"# 块清单 · G35\n日期：{shanghai_today()}\n科目：math\nKP：G35激活KP\n\n- [x] 已讲\n",
+            encoding="utf-8",
+        )
+        # 通过 kp 事件（而非 mastery）把 未学习 激活为 已讲解：须同时重置到期日并回读 2 项
+        rc_k35b, out_k35b, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env35,
+                                   inp=json.dumps({"event": "kp", "title": "G35激活KP", "status": "已讲解"}, ensure_ascii=False))
+        c35 = sqlite3.connect(l35)
+        due35 = c35.execute("SELECT next_due_at FROM reviews WHERE kp_id=?", (kp35,)).fetchone()[0]
+        c35.close()
+        # 写入 cli.md 英文名指标，并放一条旧中文名「计算机定额」验证不再误认中文名
+        for _m35, _v35 in [("cold_test_rate", 0.85), ("weekly_en_quota", 1), ("计算机定额", 9)]:
+            run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env35,
+                inp=json.dumps({"event": "metric", "name": _m35, "value": _v35}, ensure_ascii=False))
+        shutil.copy2(v32, v35)
+        rc_ob35, out_ob35, _ = run(py, ["scripts/opening_brief.py"], tmp, env_extra=env35)
+        gate("G35 指标名唯一认英文＋kp事件激活带回读",
+             rc_k35a == 0 and rc_k35b == 0 and "[回读] 2 项" in out_k35b and due35 == tom34
+             and rc_ob35 == 0
+             and "cold_test_rate = 0.85" in out_ob35
+             and "weekly_en_quota = 1.0" in out_ob35
+             and "计算机定额 = 9" not in out_ob35
+             and "name=weekly_cs_quota" in out_ob35,
+             f"kp激活回读2项={'[回读] 2 项' in out_k35b}/due={due35}, "
+             f"ob rc={rc_ob35}, 命中英文={'cold_test_rate = 0.85' in out_ob35 and 'weekly_en_quota = 1.0' in out_ob35}, "
+             f"不认旧中文={'计算机定额 = 9' not in out_ob35}")
+
+        # G36 全新安装链路：vocab.py build 一次建全 12 列+唯一卡号＋safe_commit.sh 双路径（2026-12-06 第 4 批 P1-3）
+        iso36 = tmp / "iso_g36"
+        iso36.mkdir()
+        v36 = iso36 / "vocab.db"
+        env36 = {"VOCAB_DB": str(v36)}
+        wl36 = iso36 / "words.txt"
+        wl36.write_text("apple\nbanana\ncherry\n", encoding="utf-8")
+        ec36 = tmp / "data/dict/ecdict.csv"
+        ec36.parent.mkdir(parents=True, exist_ok=True)
+        ec36_orig = ec36.read_bytes() if ec36.exists() else None
+        ec36.write_text(
+            "word,phonetic,definition,translation\n"
+            "apple,æpl,fruit,苹果\n"
+            "banana,bəˈnɑːnə,fruit,香蕉\n"
+            "cherry,ˈtʃeri,fruit,樱桃\n",
+            encoding="utf-8",
+        )
+        rc_b36, _ob36, eb36 = run(py, ["scripts/vocab.py", "build", str(wl36)], tmp, env_extra=env36)
+        rc_t36, _ot36, et36 = run(py, ["scripts/vocab.py", "today"], tmp, env_extra=env36)
+        rc_s36, _os36, es36 = run(py, ["scripts/vocab.py", "stats"], tmp, env_extra=env36)
+        if ec36_orig is not None:
+            ec36.write_bytes(ec36_orig)
+        else:
+            ec36.unlink()
+        cols36, uniq36 = set(), False
+        if v36.exists():
+            vc36 = sqlite3.connect(v36)
+            cols36 = {r[1] for r in vc36.execute("PRAGMA table_info(words)").fetchall()}
+            rows36 = vc36.execute("SELECT fsrs_card, rev_card FROM words").fetchall()
+            vc36.close()
+            fids36 = [json.loads(r[0])["card_id"] for r in rows36]
+            rids36 = [json.loads(r[1])["card_id"] for r in rows36]
+            uniq36 = (len(rows36) == 3 and len(set(fids36)) == 3
+                      and len(set(rids36)) == 3 and set(fids36).isdisjoint(set(rids36)))
+        sc36_txt = (tmp / "scripts/safe_commit.sh").read_text(encoding="utf-8")
+        sc36_dual = ("$ROOT/git-hooks/pre-commit" in sc36_txt
+                     and "$ROOT/learn-system/git-hooks/pre-commit" in sc36_txt)
+        need_cols36 = {"word", "phonetic", "meaning", "fsrs_card", "introduced", "due",
+                       "example", "hook", "rev_card", "rev_introduced", "rev_due", "tier"}
+        gate("G36 新建词库12列唯一卡号＋safe_commit双路径",
+             rc_b36 == 0 and rc_t36 == 0 and rc_s36 == 0
+             and need_cols36.issubset(cols36) and uniq36 and sc36_dual,
+             f"build={rc_b36} today={rc_t36} stats={rc_s36}, 12列全={need_cols36.issubset(cols36)}, "
+             f"卡号唯一无交叉={uniq36}, safe_commit双路径={sc36_dual}")
+
+        # G37 dashboard_export 去掉过时基线 247 并动态读取 weekly_quota.json（2026-12-06 第 4 批 P2-3）
+        wq37_p = tmp / "data/weekly_quota.json"
+        wq37_orig = wq37_p.read_bytes()
+        wq37_data = json.loads(wq37_orig.decode("utf-8"))
+        wq37_data["quotas"][0]["label"] = "G37动态定额项"
+        wq37_p.write_text(json.dumps(wq37_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        rc_de37, _ode37, _ede37 = run(py, ["scripts/dashboard_export.py"], tmp, env_extra=env32)
+        dj37 = json.loads((iso32 / "dashboard.json").read_text(encoding="utf-8")) if rc_de37 == 0 else {}
+        wq37_p.write_bytes(wq37_orig)
+        tgt37 = dj37.get("target", {})
+        no_base37 = ("baseline_total" not in tgt37
+                     and all("baseline" not in s for s in tgt37.get("subjects", [])))
+        wk37 = dj37.get("weekly", [])
+        dyn_wk37 = bool(wk37) and wk37[0].get("name") == "G37动态定额项"
+        gate("G37 仪表盘导出无过时基线＋动态读周定额真源",
+             rc_de37 == 0 and no_base37 and dyn_wk37,
+             f"de rc={rc_de37}, 无247/baseline={no_base37}, 首项动态同步={wk37[0].get('name') if wk37 else None}")
+
+        # G38 只读命令不持写锁（只读库可跑 due/brief/snap/selfcheck）＋JSON 原子写无残留 .tmp（2026-12-06 第 4 批 P2-4）
+        iso38 = tmp / "iso_g38"
+        iso38.mkdir()
+        l38 = iso38 / "learning.db"
+        snap38 = iso38 / "snapshots/status.md"
+        env38 = {"LEARN_DB": str(l38), "LEARN_SNAP": str(snap38)}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env38)
+        run(py, ["scripts/learn.py", "kp", "G38只读KP", "--subject", "math"], tmp, env_extra=env38)
+        run(py, ["scripts/learn.py", "snap"], tmp, env_extra=env38)
+        os.chmod(l38, 0o444)
+        try:
+            rc_d38, _od38, _ed38 = run(py, ["scripts/learn.py", "due"], tmp, env_extra=env38)
+            rc_b38, _ob38, _eb38 = run(py, ["scripts/learn.py", "brief"], tmp, env_extra=env38)
+            rc_sn38, _osn38, _esn38 = run(py, ["scripts/learn.py", "snap"], tmp, env_extra=env38)
+            rc_sc38, _osc38, _esc38 = run(py, ["scripts/learn.py", "selfcheck"], tmp, env_extra=env38)
+        finally:
+            os.chmod(l38, 0o666)
+        # 原子写核对：closing_check owe + canary stamp 后无残留 .tmp（先清空 owe.json 防前序用例占满上限2）
+        owe38_p = tmp / "data/owe.json"
+        owe38_orig = owe38_p.read_bytes() if owe38_p.exists() else None
+        owe38_p.write_text("[]", encoding="utf-8")
+        st38_p = tmp / "data/canary_stamps.json"
+        st38_orig = st38_p.read_bytes() if st38_p.exists() else None
+        rc_ow38, _oow38, _eow38 = run(py, ["scripts/closing_check.py", "owe", "g38_chk", "checker_bug", "atom"], tmp)
+        rc_cs38, _ocs38, _ecs38 = run(py, ["scripts/canary.py", "stamp", "daily-todo-refresh"], tmp)
+        leftover_tmp38 = list((tmp / "data").glob(".*.tmp"))
+        if owe38_orig is not None:
+            owe38_p.write_bytes(owe38_orig)
+        elif owe38_p.exists():
+            owe38_p.unlink()
+        if st38_orig is not None:
+            st38_p.write_bytes(st38_orig)
+        elif st38_p.exists():
+            st38_p.unlink()
+        gate("G38 只读命令不写库＋JSON原子写无临时残留",
+             rc_d38 == 0 and rc_b38 == 0 and rc_sn38 == 0 and rc_sc38 == 0
+             and rc_ow38 == 0 and rc_cs38 == 0 and not leftover_tmp38,
+             f"只读库 due={rc_d38}/brief={rc_b38}/snap={rc_sn38}/selfcheck={rc_sc38}, "
+             f"owe={rc_ow38}/stamp={rc_cs38}/残留tmp={len(leftover_tmp38)}")
+
+        # G39 已掌握降级带回读＋canary ping 走 urllib 不走 curl＋consistency_scan 坏预算大声报错（2026-12-06 第 4 批 P3-3）
+        iso39 = tmp / "iso_g39"
+        iso39.mkdir()
+        l39 = iso39 / "learning.db"
+        env39 = {"LEARN_DB": str(l39), "LEARN_SNAP": str(iso39 / "snapshots/status.md")}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env39)
+        rc_k39, out_k39, _ = run(py, ["scripts/learn.py", "kp", "G39降级KP", "--subject", "math"], tmp, env_extra=env39)
+        kp39 = out_k39.strip().splitlines()[-1]
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env39,
+            inp=json.dumps({"event": "mastery", "kp_id": kp39, "status": "已掌握"}, ensure_ascii=False))
+        rc_rv39, out_rv39, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env39,
+                                   inp=json.dumps({"event": "review", "kp_id": kp39, "rating": 1}))
+        c39 = sqlite3.connect(l39)
+        st39 = c39.execute("SELECT status FROM knowledge_points WHERE kp_id=?", (kp39,)).fetchone()[0]
+        c39.close()
+        # canary ping 本地 HTTP 回环测试 + 确认源码无 curl/subprocess
+        canary_src39 = (tmp / "scripts/canary.py").read_text(encoding="utf-8")
+        no_curl39 = ("subprocess" not in canary_src39 and '"curl"' not in canary_src39)
+        ping_test_code = (
+            "import http.server, json, subprocess, sys, threading\n"
+            "from pathlib import Path\n"
+            "hits = []\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def do_GET(self):\n"
+            "        hits.append(self.path)\n"
+            "        self.send_response(200); self.end_headers(); self.wfile.write(b'OK')\n"
+            "    def log_message(self, *a): pass\n"
+            "srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n"
+            "port = srv.server_address[1]\n"
+            "t = threading.Thread(target=srv.handle_request, daemon=True); t.start()\n"
+            f"cfg = Path(r'{tmp / 'data/canary_config.json'}')\n"
+            "orig = cfg.read_bytes() if cfg.exists() else None\n"
+            "cfg.write_text(json.dumps({'healthchecks_ping_url': f'http://127.0.0.1:{port}/ping'}), encoding='utf-8')\n"
+            f"r = subprocess.run([sys.executable, 'scripts/canary.py', 'ping'], cwd=r'{tmp}', capture_output=True, text=True)\n"
+            "t.join(timeout=5); srv.server_close()\n"
+            "if orig is not None: cfg.write_bytes(orig)\n"
+            "elif cfg.exists(): cfg.unlink()\n"
+            "sys.exit(0 if (r.returncode == 0 and hits == ['/ping']) else 1)\n"
+        )
+        rc_pg39, _opg39, _epg39 = run(py, ["-c", ping_test_code], tmp)
+        # consistency_scan 坏 rule_budget.json 必须大声报错不覆写（用隔离 HOME/AGENTS.md 保证无宿主依赖）
+        rb39_p = tmp / "data/rule_budget.json"
+        rb39_orig = rb39_p.read_bytes() if rb39_p.exists() else None
+        bad_rb39 = '{"broken": '
+        rb39_p.write_text(bad_rb39, encoding="utf-8")
+        (iso39 / "AGENTS.md").write_text("- rule1\n- rule2\n", encoding="utf-8")
+        rc_rb39, _orb39, erb39 = run(
+            py, ["-c",
+                 f"import sys; from pathlib import Path; sys.path.insert(0, 'scripts'); "
+                 f"import consistency_scan as cs; cs.HOME = Path(r'{iso39}'); cs.check_rule_budget()"],
+            tmp,
+        )
+        rb39_preserved = rb39_p.read_text(encoding="utf-8") == bad_rb39
+        if rb39_orig is not None:
+            rb39_p.write_bytes(rb39_orig)
+        elif rb39_p.exists():
+            rb39_p.unlink()
+        gate("G39 降级带回读＋canary无curl发心跳＋坏预算大声报错",
+             rc_k39 == 0 and rc_rv39 == 0 and "[回读] 3 项" in out_rv39 and st39 == "需复习"
+             and no_curl39 and rc_pg39 == 0
+             and rc_rb39 != 0 and "损坏" in erb39 and rb39_preserved,
+             f"降级回读3项={'[回读] 3 项' in out_rv39}/st={st39}, 无curl={no_curl39}/ping={rc_pg39}, "
+             f"坏预算rc={rc_rb39}/保留原文件={rb39_preserved}")
+
+        # ================= 核心批回归用例 G40–G46 =================
+        # G40 无 verdict 被拒＋带 verdict 落库回读（核心批 1）
+        iso40 = tmp / "iso_g40"
+        iso40.mkdir()
+        l40, v40 = iso40 / "learning.db", iso40 / "vocab.db"
+        cl40 = iso40 / "block_checklists"
+        cl40.mkdir()
+        env40 = {"LEARN_DB": str(l40), "VOCAB_DB": str(v40),
+                 "LEARN_SNAP": str(iso40 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(cl40)}
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env40)
+        rc_k40, out_k40, _ = run(py, ["scripts/learn.py", "kp", "G40判定KP", "--subject", "math"], tmp, env_extra=env40)
+        kp40 = out_k40.strip().splitlines()[-1]
+        (cl40 / f"{shanghai_today()}-G40.md").write_text(
+            f"# 块清单 · G40\n日期：{shanghai_today()}\n科目：math\nKP：G40判定KP\n\n- [x] 子项1\n",
+            encoding="utf-8")
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+            inp=json.dumps({"event": "mastery", "kp_id": kp40, "status": "已讲解"}, ensure_ascii=False))
+        rc_a40_no, _o40n, e40n = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                     inp=json.dumps({"event": "attempt", "kp_id": kp40, "question": "Q1", "result": "right"}))
+        rc_a40_ok, o40k, _e40k = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                     inp=json.dumps({"event": "attempt", "kp_id": kp40, "question": "Q1",
+                                                     "result": "right", "verdict": "正确，步骤完整"}, ensure_ascii=False))
+        c40 = sqlite3.connect(l40)
+        vtxt40 = c40.execute("SELECT verdict FROM attempts WHERE kp_id=?", (kp40,)).fetchone()
+        c40.close()
+        gate("G40 无verdict被拒＋带verdict回读过关",
+             rc_k40 == 0 and rc_a40_no != 0 and "verdict" in e40n
+             and rc_a40_ok == 0 and "[回读]" in o40k
+             and vtxt40 is not None and vtxt40[0] == "正确，步骤完整",
+             f"无verdict rc={rc_a40_no}, 带verdict rc={rc_a40_ok}/db={vtxt40[0] if vtxt40 else None}")
+
+        # G41 无块清单跃迁被拒＋未学习KP禁止attempt＋补清单后放行（核心批 2）
+        rc_k41, out_k41, _ = run(py, ["scripts/learn.py", "kp", "G41无清单KP", "--subject", "computer"], tmp, env_extra=env40)
+        kp41 = out_k41.strip().splitlines()[-1]
+        rc_m41_deny, _om41d, em41d = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                         inp=json.dumps({"event": "mastery", "kp_id": kp41, "status": "已讲解"}, ensure_ascii=False))
+        rc_kp41_deny, _ok41d, ek41d = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                          inp=json.dumps({"event": "kp", "title": "G41无清单KP", "status": "已讲解"}, ensure_ascii=False))
+        rc_att41_deny, _oa41d, ea41d = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                           inp=json.dumps({"event": "attempt", "kp_id": kp41, "question": "Q",
+                                                           "result": "right", "verdict": "对"}, ensure_ascii=False))
+        (cl40 / f"{shanghai_today()}-G41.md").write_text(
+            f"# 块清单 · G41\n日期：{shanghai_today()}\n科目：computer\nKP：G41无清单KP\n\n- [x] 子项1\n",
+            encoding="utf-8")
+        rc_m41_ok, _om41k, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                   inp=json.dumps({"event": "mastery", "kp_id": kp41, "status": "已讲解"}, ensure_ascii=False))
+        rc_att41_ok, _oa41k, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                     inp=json.dumps({"event": "attempt", "kp_id": kp41, "question": "Q",
+                                                     "result": "right", "verdict": "对"}, ensure_ascii=False))
+        gate("G41 无清单跃迁被拒＋未学习禁attempt＋补单放行",
+             rc_k41 == 0 and rc_m41_deny != 0 and "块清单" in em41d
+             and rc_kp41_deny != 0 and "块清单" in ek41d
+             and rc_att41_deny != 0 and "未学习" in ea41d
+             and rc_m41_ok == 0 and rc_att41_ok == 0,
+             f"mastery拒={rc_m41_deny}/kp拒={rc_kp41_deny}/未学att拒={rc_att41_deny}, 补单后={rc_m41_ok}/{rc_att41_ok}")
+
+        # G42 留门放行全程留痕＋卡点关闭须review_events流水（核心批 2+5）
+        rc_k42, out_k42, _ = run(py, ["scripts/learn.py", "kp", "G42留痕KP", "--subject", "english"], tmp, env_extra=env40)
+        kp42 = out_k42.strip().splitlines()[-1]
+        rc_ovr42, out_ovr42, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                     inp=json.dumps({"event": "mastery", "kp_id": kp42, "status": "已讲解",
+                                                     "override_reason": "Ben亲自口头放行"}, ensure_ascii=False))
+        # 卡点无 review_events 直接 closed 被拒；补 review 通过后正常 closed
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+            inp=json.dumps({"event": "stuck", "id": "stk_g42", "kp_id": kp42, "subject": "english",
+                            "title": "G42卡点"}, ensure_ascii=False))
+        rc_st42_deny, _os42d, es42d = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                          inp=json.dumps({"event": "stuck-update", "id": "stk_g42", "status": "closed"}))
+        run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+            inp=json.dumps({"event": "review", "kp_id": kp42, "rating": 3}))
+        rc_st42_ok, _os42k, _ = run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env40,
+                                    inp=json.dumps({"event": "stuck-update", "id": "stk_g42", "status": "closed"}))
+        ovr_file42 = iso40 / "gate_overrides.jsonl"
+        ovr_recs42 = [json.loads(ln) for ln in ovr_file42.read_text(encoding="utf-8").splitlines() if ln.strip()] if ovr_file42.exists() else []
+        gate("G42 留门放行全程留痕＋卡点销账须复验流水",
+             rc_k42 == 0 and rc_ovr42 == 0 and "[留痕]" in out_ovr42
+             and len(ovr_recs42) == 1 and ovr_recs42[0].get("gate") == "checklist_activate"
+             and ovr_recs42[0].get("reason") == "Ben亲自口头放行"
+             and rc_st42_deny != 0 and "review_events" in es42d and rc_st42_ok == 0,
+             f"留门放行rc={rc_ovr42}/留痕条数={len(ovr_recs42)}, 卡点无复验拒={rc_st42_deny}/复验后闭={rc_st42_ok}")
+
+        # G43 活动日零落账判红＋rest标记绿灯＋疑似重复降级警告不阻塞（核心批 3）
+        iso43 = tmp / "iso_g43"
+        iso43.mkdir()
+        l43, v43 = iso43 / "learning.db", iso43 / "vocab.db"
+        cl43 = iso43 / "block_checklists"
+        cl43.mkdir()
+        env43 = {"LEARN_DB": str(l43), "VOCAB_DB": str(v43),
+                 "LEARN_SNAP": str(iso43 / "snapshots/status.md"),
+                 "BLOCK_CHECKLIST_DIR": str(cl43), **env20}
+        # 同步 G20 夹具到当前恢复后的 weekly_quota.json，保证无宿主路径依赖的纯绿对账
+        run(py, ["scripts/quota_sync.py"], tmp, env_extra=env20)
+        run(py, ["scripts/learn.py", "init"], tmp, env_extra=env43)
+        run(py, ["scripts/learn.py", "kp", "G43KP", "--subject", "math"], tmp, env_extra=env43)
+        shutil.copy2(v32, v43)
+        vc43 = sqlite3.connect(v43)
+        vc43.execute("DELETE FROM review_log")
+        vc43.commit(); vc43.close()
+        day43 = "2026-12-01"
+        owe43_p = tmp / "data/owe.json"
+        owe43_orig = owe43_p.read_bytes() if owe43_p.exists() else None
+        owe43_p.write_text("[]", encoding="utf-8")
+        rest43_p = tmp / "data/rest_days.json"
+        rest43_orig = rest43_p.read_bytes() if rest43_p.exists() else None
+        if rest43_p.exists():
+            rest43_p.unlink()
+        rc_z43_red, out_z43_red, _ = run(py, ["scripts/closing_check.py", day43], tmp, env_extra=env43)
+        rc_r43_mark, _or43, _ = run(py, ["scripts/closing_check.py", "rest", day43, "周日休整"], tmp, env_extra=env43)
+        rc_z43_grn, out_z43_grn, _ = run(py, ["scripts/closing_check.py", day43], tmp, env_extra=env43)
+        # 疑似重复降级警告：同日写两条完全相同的 metric，对账打印 [警告] suspected_duplicate 但 rc==0
+        t43_dup = shanghai_today()
+        for _ in range(2):
+            run(py, ["scripts/learn.py", "log", "-"], tmp, env_extra=env43,
+                inp=json.dumps({"event": "metric", "name": "cold_test_rate", "value": 0.9}))
+        rc_d43, out_d43, _ = run(py, ["scripts/closing_check.py", t43_dup], tmp, env_extra=env43)
+        if rest43_orig is not None:
+            rest43_p.write_bytes(rest43_orig)
+        elif rest43_p.exists():
+            rest43_p.unlink()
+        if owe43_orig is not None:
+            owe43_p.write_bytes(owe43_orig)
+        gate("G43 活动日零落账判红＋rest绿灯＋疑似重复只警告不阻塞",
+             rc_z43_red == 1 and "activity_zero_log" in out_z43_red
+             and rc_r43_mark == 0 and rc_z43_grn == 0 and "[休息日]" in out_z43_grn
+             and rc_d43 == 0 and "[警告] suspected_duplicate" in out_d43,
+             f"零落账红={rc_z43_red}/检出={'activity_zero_log' in out_z43_red}, "
+             f"rest后绿={rc_z43_grn}, 疑似重复不阻塞rc={rc_d43}")
+
+        # G44 B9 顺延逾期提醒＋连续顺延三次触发三选一（核心批新增 2）
+        cl44 = iso43 / "cl44"
+        cl44.mkdir()
+        f44 = cl44 / f"{shanghai_today()}-G44块.md"
+        f44.write_text(
+            f"# 块清单 · G44块\n日期：{shanghai_today()}\n科目：math\nKP：G43KP\n\n- [ ] 未勾子项\n",
+            encoding="utf-8")
+        past44 = (date.fromisoformat(shanghai_today()) - timedelta(days=1)).isoformat()
+        rc_df1, _od1, _ = run(py, ["scripts/block_checklist.py", "defer", str(f44), past44], tmp)
+        # 逾期顺延在 opening_brief 与 closing_check 均被检出
+        env44 = dict(env43, BLOCK_CHECKLIST_DIR=str(cl44))
+        rc_ob44, out_ob44, _ = run(py, ["scripts/opening_brief.py"], tmp, env_extra=env44)
+        rc_cc44a, out_cc44a, _ = run(py, ["scripts/closing_check.py", shanghai_today()], tmp, env_extra=env44)
+        rc_df2, _od2, _ = run(py, ["scripts/block_checklist.py", "defer", str(f44), shanghai_today()], tmp)
+        rc_df3_deny, _od3d, ed3d = run(py, ["scripts/block_checklist.py", "defer", str(f44), shanghai_today()], tmp)
+        rc_df3_ok, out_df3k, _ = run(py, ["scripts/block_checklist.py", "defer", str(f44), shanghai_today(), "--choice", "split"], tmp)
+        gate("G44 B9顺延逾期并入下场＋顺延三次触发三选一",
+             rc_df1 == 0 and rc_ob44 == 0 and "块清单顺延到期" in out_ob44
+             and "block_checklist_defer_overdue" in out_cc44a
+             and rc_df2 == 0 and rc_df3_deny != 0 and "三选一" in ed3d
+             and rc_df3_ok == 0 and "split" in out_df3k,
+             f"1次={rc_df1}/逾期ob={'块清单顺延到期' in out_ob44}/cc={'block_checklist_defer_overdue' in out_cc44a}, "
+             f"2次={rc_df2}, 3次无裁定拒={rc_df3_deny}, 3次带split={rc_df3_ok}")
+
+        # G45 owe --day + ben_deferred 豁免上限 + 子步指纹粒度 + 系统核验自动销账（核心批 4 + 裁定 1 + 新增 1）
+        owe45_orig = owe43_p.read_bytes() if owe43_p.exists() else None
+        owe43_p.write_text("[]", encoding="utf-8")
+        t45 = shanghai_today()
+        # 先占满 2 条常规 owe
+        rc_o45_1, _, _ = run(py, ["scripts/closing_check.py", "owe", "session_no_metric", "checker_bug", "o1", "--day", t45], tmp, env_extra=env43)
+        rc_o45_2, _, _ = run(py, ["scripts/closing_check.py", "owe", "recheck_overdue", "checker_bug", "o2", "--day", t45], tmp, env_extra=env43)
+        # 第 3 条常规 owe 被拒，但 ben_deferred 豁免上限放行
+        rc_o45_3deny, _, _ = run(py, ["scripts/closing_check.py", "owe", "verdict_gap", "checker_bug", "o3", "--day", t45, "--substep", "att_x1"], tmp, env_extra=env43)
+        rc_o45_ben, out_o45_ben, _ = run(py, ["scripts/closing_check.py", "owe", "verdict_gap", "ben_deferred", "今天先学账记着", "--day", t45, "--substep", "att_x1"], tmp, env_extra=env43)
+        # 在 iso43 造一条缺 verdict 的 attempt att_x1，验证子步指纹匹配放行；再追加 att_x2，旧子步不盖新子步
+        c45 = sqlite3.connect(l43)
+        c45.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, verdict, created_at) "
+                    "VALUES('att_x1', NULL, 'q1', 'a', 'right', 0, '', NULL, '', ?)", (t45 + " 12:00:00",))
+        c45.commit(); c45.close()
+        rc_cc45_1, out_cc45_1, _ = run(py, ["scripts/closing_check.py", t45], tmp, env_extra=env43)
+        # session_no_metric 与 recheck_overdue 在 iso43 本就不存在，跑完对账必须自动销账释放！
+        owes_after45 = json.loads(owe43_p.read_text(encoding="utf-8"))
+        auto_rel45 = ("[owe 自动销账]" in out_cc45_1 and len(owes_after45) == 1 and owes_after45[0]["check"] == "verdict_gap")
+        # 追加 att_x2 缺 verdict，旧 substep='att_x1' 不许静默盖过 att_x1|att_x2
+        c45 = sqlite3.connect(l43)
+        c45.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, verdict, created_at) "
+                    "VALUES('att_x2', NULL, 'q2', 'a', 'right', 0, '', NULL, '', ?)", (t45 + " 12:01:00",))
+        c45.commit(); c45.close()
+        rc_cc45_2, out_cc45_2, _ = run(py, ["scripts/closing_check.py", t45], tmp, env_extra=env43)
+        if owe45_orig is not None:
+            owe43_p.write_bytes(owe45_orig)
+        gate("G45 ben_deferred豁免上限＋owe子步粒度＋系统核验自动销账",
+             rc_o45_1 == 0 and rc_o45_2 == 0 and rc_o45_3deny != 0
+             and rc_o45_ben == 0 and "豁免上限" in out_o45_ben
+             and rc_cc45_1 == 0 and auto_rel45
+             and rc_cc45_2 == 1 and "[缺项] verdict_gap" in out_cc45_2,
+             f"常规第3拒={rc_o45_3deny}, ben_deferred放行={rc_o45_ben}, 自动销账={auto_rel45}, "
+             f"匹配放行={rc_cc45_1}, 新子步不被旧owe盖过={rc_cc45_2}")
+
+        # G46 verify_dashboard 扩展核对 vocab/stuck/weekly/target（核心批 5）
+        vd_local = iso32 / "dashboard.json"
+        vd_live = iso43 / "live_dash.json"
+        vd_data = json.loads(vd_local.read_text(encoding="utf-8"))
+        vd_live.write_text(json.dumps({"snapshot": vd_data}, ensure_ascii=False), encoding="utf-8")
+        env46 = {"DASHBOARD_LOCAL": str(vd_local)}
+        rc_vd_ok, _ovd, _ = run(py, ["scripts/verify_dashboard.py", str(vd_live)], tmp, env_extra=env46)
+        vd_bad = json.loads(json.dumps(vd_data))
+        vd_bad["vocab"]["total"] = -999
+        vd_live.write_text(json.dumps({"snapshot": vd_bad}, ensure_ascii=False), encoding="utf-8")
+        rc_vd_bad, _ovdb, evdb = run(py, ["scripts/verify_dashboard.py", str(vd_live)], tmp, env_extra=env46)
+        gate("G46 verify_dashboard扩展核对vocab/stuck/weekly/target",
+             rc_vd_ok == 0 and rc_vd_bad == 1 and "vocab" in evdb,
+             f"全齐rc={rc_vd_ok}, 篡改vocab拒rc={rc_vd_bad}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     failed = [n for n, ok, _ in RESULTS if not ok]

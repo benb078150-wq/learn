@@ -16,6 +16,7 @@
 任一项对不上 → 报错并退出码 1（不许报通过）；全对 → 打印 [核对] 通过并退出 0。
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -31,9 +32,9 @@ def main(argv) -> int:
     if len(argv) != 2:
         print("用法: verify_dashboard.py <getDashboard 输出 JSON 文件>", file=sys.stderr)
         return 2
-    local_path = BASE / "data" / "dashboard.json"
+    local_path = Path(os.environ.get("DASHBOARD_LOCAL") or (BASE / "data" / "dashboard.json"))
     if not local_path.exists():
-        return fail("本地 data/dashboard.json 不存在，先跑 dashboard_export.py")
+        return fail(f"本地 {local_path} 不存在，先跑 dashboard_export.py")
     try:
         local = json.loads(local_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
@@ -61,12 +62,17 @@ def main(argv) -> int:
     lm, vm = local.get("mock_exam"), live.get("mock_exam")
     if lm != vm:
         errors.append(f"mock_exam 对不上：空间 {vm} vs 本地 {lm}")
+    # 核心批扩展核对：vocab / stuck / weekly / target 全字段防静默漂移
+    for sec in ("vocab", "stuck", "weekly", "target"):
+        if live.get(sec) != local.get(sec):
+            errors.append(f"{sec} 段对不上：空间与本地导出不一致")
     if errors:
         for e in errors:
             print(f"[失败] {e}", file=sys.stderr)
         return 1
     print(f"[核对] getDashboard 与本地导出一致：generated_at {local.get('generated_at')}，"
-          f"KP {lkp.get('total')}，分科 {lsub}，状态 {lkp.get('status_counts')}")
+          f"KP {lkp.get('total')}，分科 {lsub}，状态 {lkp.get('status_counts')}，"
+          f"vocab/stuck/weekly/target 全齐")
     return 0
 
 

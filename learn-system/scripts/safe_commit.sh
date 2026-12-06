@@ -7,7 +7,16 @@
 set -e
 ROOT="$(git rev-parse --show-toplevel)"
 cd "$ROOT"
-if ! bash "$ROOT/git-hooks/pre-commit"; then
+# 兼容独立 learn-system 仓（$ROOT/git-hooks/pre-commit）与骨架仓嵌套目录（$ROOT/learn-system/git-hooks/pre-commit）（2026-12-06 P1-3）
+if [ -f "$ROOT/git-hooks/pre-commit" ]; then
+  HOOK="$ROOT/git-hooks/pre-commit"
+elif [ -f "$ROOT/learn-system/git-hooks/pre-commit" ]; then
+  HOOK="$ROOT/learn-system/git-hooks/pre-commit"
+else
+  echo "[safe_commit] 找不到 git-hooks/pre-commit，已中止提交" >&2
+  exit 1
+fi
+if ! bash "$HOOK"; then
   echo "[safe_commit] 大文件检查未通过，已中止提交" >&2
   exit 1
 fi

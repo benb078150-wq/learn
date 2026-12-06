@@ -56,8 +56,16 @@ from zoneinfo import ZoneInfo
 BASE = Path(__file__).resolve().parent.parent
 TZ = ZoneInfo("Asia/Shanghai")
 OUT_DIR = BASE / "data" / "block_checklists"
-LEDGER_DIR = Path(os.environ.get(
-    "BLOCK_CHECKLIST_LEDGER_DIR", BASE.parent / "goals" / "goal" / "files"))
+def _default_ledger_dir() -> Path:
+    if os.environ.get("BLOCK_CHECKLIST_LEDGER_DIR"):
+        return Path(os.environ["BLOCK_CHECKLIST_LEDGER_DIR"])
+    # 兼容活机（~/workspace/learn-system）与骨架仓克隆（learn/learn-system）两种布局（2026-12-06 P1-3）
+    cand1 = BASE.parent / "goals" / "goal" / "files"
+    cand2 = Path.home() / "workspace" / "goals" / "goal" / "files"
+    return cand1 if cand1.exists() else cand2
+
+
+LEDGER_DIR = _default_ledger_dir()
 DB_PATH = BASE / "data" / "learning.db"
 # 文言篇目零行兜底的通用格（2026-12-03 方案原文）
 WENYAN_GRID = ["实词", "虚词", "重点翻译句", "主旨", "通假与特殊句式"]
@@ -94,11 +102,17 @@ def ledger_rows(subject: str):
     return rows
 
 
+def learn_db_path() -> Path:
+    p = os.environ.get("LEARN_DB")
+    return Path(p) if p else DB_PATH
+
+
 def kp_description(title: str):
     """按标题从 learning.db 只读查 KP 描述；库不在或查无此标题返回 None。"""
-    if not DB_PATH.exists():
+    db = learn_db_path()
+    if not db.exists():
         return None
-    con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
         row = con.execute(
             "SELECT description FROM knowledge_points WHERE title = ?",
@@ -221,15 +235,21 @@ def cmd_pull(args: list) -> int:
     return 0
 
 
-def parse_checklist(path: Path):
-    """返回 (date, kp_titles, unchecked_count, has_defer, source)。
-    source: 'ledger'（台账拉取）/ 'kp'（台账零行、按知识点本身建单）/
-    None（旧清单无来源行）。closing_check 复用此解析，两种来源都算正式覆盖。"""
+DEFER_CHOICES = {
+    "clear": "当场清完",
+    "split": "拆小块重拉清单",
+    "drop": "明确放弃或降级移出本轮",
+}
+
+
+def parse_checklist_full(path: Path) -> dict:
+    """完整解析块清单，含 B9 顺延到期日、连续顺延次数与三选一裁定（核心批）。"""
     text = path.read_text(encoding="utf-8")
-    date, kps, unchecked, has_defer, source = None, [], 0, False, None
+    fdate, kps, unchecked, has_defer, source = None, [], 0, False, None
+    defer_until, defer_count, defer_choice = None, 0, None
     for line in text.splitlines():
         if line.startswith("日期："):
-            date = line[len("日期："):].strip()
+            fdate = line[len("日期："):].strip()
         elif line.startswith("KP："):
             kps = [t.strip() for t in line[len("KP："):].split("|") if t.strip()]
         elif line.startswith("来源："):
@@ -238,9 +258,111 @@ def parse_checklist(path: Path):
             m = re.search(r"(\d{4}-\d{2}-\d{2})", line)
             if m:
                 has_defer = True
+                defer_until = m.group(1)
+                cm = re.search(r"第\s*(\d+)\s*次", line)
+                defer_count = int(cm.group(1)) if cm else max(defer_count, 1)
+        elif line.startswith("顺延次数："):
+            try:
+                defer_count = max(defer_count, int(line[len("顺延次数："):].strip()))
+            except ValueError:
+                pass
+        elif line.startswith("三选一裁定："):
+            val = line[len("三选一裁定："):].strip()
+            if val:
+                defer_choice = val
         elif line.startswith("- [ ]"):
             unchecked += 1
-    return date, kps, unchecked, has_defer, source
+    return {
+        "date": fdate, "kps": kps, "unchecked": unchecked,
+        "has_defer": has_defer, "defer_until": defer_until,
+        "defer_count": defer_count, "defer_choice": defer_choice,
+        "source": source,
+    }
+
+
+def parse_checklist(path: Path):
+    """返回 (date, kp_titles, unchecked_count, has_defer, source)。
+    source: 'ledger'（台账拉取）/ 'kp'（台账零行、按知识点本身建单）/
+    None（旧清单无来源行）。closing_check 复用此解析，两种来源都算正式覆盖。"""
+    info = parse_checklist_full(path)
+    return info["date"], info["kps"], info["unchecked"], info["has_defer"], info["source"]
+
+
+def _atomic_write_text(path: Path, text: str):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def cmd_defer(args: list) -> int:
+    """B9 顺延语义：顺延记录到期日与次数，连续第 3 次触发三选一（不许无限顺延）。"""
+    choice = None
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--choice":
+            if i + 1 >= len(args) or args[i + 1] not in DEFER_CHOICES:
+                return fail(f"--choice 必须是 {'/'.join(DEFER_CHOICES)} 之一")
+            choice = args[i + 1]
+            i += 2
+        else:
+            rest.append(args[i])
+            i += 1
+    if len(rest) != 2 or not DATE_RE.match(rest[1]):
+        return fail("用法: block_checklist.py defer <清单文件> <YYYY-MM-DD> [--choice clear|split|drop]")
+    path, until_day = Path(rest[0]), rest[1]
+    if not path.exists():
+        return fail(f"清单文件不存在: {path}")
+    info = parse_checklist_full(path)
+    if info["unchecked"] == 0:
+        print(f"[跳过] 清单 {path.name} 已全部勾完，无需顺延")
+        return 0
+    next_count = info["defer_count"] + 1
+    if next_count >= 3 and not choice:
+        print(f"[顺延三次 · 三选一] 清单 {path.name} 已连续顺延第 {next_count} 次，禁止继续无上限顺延！", file=sys.stderr)
+        print("请 Ben 在以下三项中明确择一后重跑（加 --choice <clear|split|drop>）：", file=sys.stderr)
+        for k, v in DEFER_CHOICES.items():
+            print(f"  - {k}: {v}", file=sys.stderr)
+        return 1
+    lines = path.read_text(encoding="utf-8").splitlines()
+    new_defer_line = f"顺延：剩余项顺延至 {until_day}（第 {next_count} 次）"
+    out_lines = []
+    replaced_defer = False
+    replaced_choice = False
+    for ln in lines:
+        if ln.startswith("顺延："):
+            out_lines.append(new_defer_line)
+            replaced_defer = True
+        elif ln.startswith("顺延次数："):
+            continue
+        elif ln.startswith("三选一裁定："):
+            if choice:
+                out_lines.append(f"三选一裁定：{choice}（{DEFER_CHOICES[choice]}）")
+                replaced_choice = True
+            else:
+                out_lines.append(ln)
+        else:
+            out_lines.append(ln)
+    if not replaced_defer:
+        # 插在头部元信息后、空行前
+        idx = next((j for j, l in enumerate(out_lines) if l == ""), len(out_lines))
+        out_lines.insert(idx, new_defer_line)
+    if choice and not replaced_choice:
+        idx = next((j for j, l in enumerate(out_lines) if l == ""), len(out_lines))
+        out_lines.insert(idx, f"三选一裁定：{choice}（{DEFER_CHOICES[choice]}）")
+    _atomic_write_text(path, "\n".join(out_lines) + "\n")
+    back = parse_checklist_full(path)
+    if back["defer_until"] != until_day or back["defer_count"] != next_count:
+        return fail(f"顺延写入回读不一致: {path}")
+    if choice and not back["defer_choice"]:
+        return fail(f"三选一裁定写入回读不一致: {path}")
+    extra = f"，三选一裁定={choice}（{DEFER_CHOICES[choice]}）" if choice else ""
+    print(f"[ok] 清单 {path.name} 已顺延至 {until_day}（第 {next_count} 次{extra}）")
+    return 0
 
 
 def cmd_verify(args: list) -> int:
@@ -249,26 +371,33 @@ def cmd_verify(args: list) -> int:
     path = Path(args[0])
     if not path.exists():
         return fail(f"清单文件不存在: {path}")
-    date, kps, unchecked, has_defer, source = parse_checklist(path)
-    print(f"清单 {path.name}：日期 {date}，KP {len(kps)} 个，未勾 {unchecked} 项，顺延声明 {'有' if has_defer else '无'}，来源 {source or '未标'}")
-    if unchecked == 0:
+    info = parse_checklist_full(path)
+    print(f"清单 {path.name}：日期 {info['date']}，KP {len(info['kps'])} 个，未勾 {info['unchecked']} 项，"
+          f"顺延声明 {'有（至 ' + str(info['defer_until']) + '，第 ' + str(info['defer_count']) + ' 次）' if info['has_defer'] else '无'}，"
+          f"来源 {info['source'] or '未标'}")
+    if info["unchecked"] == 0:
         print("[通过] 全部勾完")
         return 0
-    if has_defer:
+    if info["has_defer"]:
+        if info["defer_count"] >= 3 and not info["defer_choice"]:
+            print(f"[未过] 已连续顺延 {info['defer_count']} 次且未落三选一裁定", file=sys.stderr)
+            return 1
         print("[通过] 未勾项有顺延声明")
         return 0
-    print(f"[未过] 还有 {unchecked} 项没勾且无顺延声明", file=sys.stderr)
+    print(f"[未过] 还有 {info['unchecked']} 项没勾且无顺延声明", file=sys.stderr)
     return 1
 
 
 def main() -> int:
     args = sys.argv[1:]
     if not args:
-        return fail("用法: block_checklist.py pull|verify ...")
+        return fail("用法: block_checklist.py pull|verify|defer ...")
     if args[0] == "pull":
         return cmd_pull(args[1:])
     if args[0] == "verify":
         return cmd_verify(args[1:])
+    if args[0] == "defer":
+        return cmd_defer(args[1:])
     return fail(f"未知子命令: {args[0]}")
 
 

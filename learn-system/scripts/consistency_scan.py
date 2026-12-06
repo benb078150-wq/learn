@@ -15,6 +15,7 @@
 退出码恒 0（命中不是脚本失败）；脚本自身出错才走 fail() 退出 1（失败必须出声）。
 """
 import json
+import os
 import re
 import sys
 from datetime import datetime
@@ -41,10 +42,18 @@ for d in [HOME / "workspace/custom-skills/learn",
           HOME / "workspace/custom-skills/system-change-check"]:
     SCAN_FILES += [p for p in d.rglob("*.md") if ".bak" not in p.name]
 SCAN_FILES += [HOME / "AGENTS.md"]
-# 仓库根 README 在活机上只存在于 GitHub 推送暂存区（learn-system 在仓库里是
-# 子目录、本机仓库根没有 README），2026-12-04 外部审阅 P3-1 指出它漏扫、
-# 旧数字（241 等）逃过规则——按同一 HOME 路径基准纳入扫描。
-SCAN_FILES += [HOME / "workspace/github-upload-staging/learn-/README.md"]
+# 仓库根 README 在活机上位于暂存区、在骨架仓克隆上位于 BASE.parent/README.md；
+# 支持 SCAN_README_PATH 覆盖，默认按存在性依次回落（2026-12-06 P1-3）
+def _readme_scan_path() -> Path:
+    if os.environ.get("SCAN_README_PATH"):
+        return Path(os.environ["SCAN_README_PATH"])
+    for cand in (BASE.parent / "README.md", HOME / "workspace/github-upload-staging/learn-/README.md"):
+        if cand.exists():
+            return cand
+    return HOME / "workspace/github-upload-staging/learn-/README.md"
+
+
+SCAN_FILES += [_readme_scan_path()]
 
 PROTOCOL = HOME / "workspace/custom-skills/two-legs-study-protocol/SKILL.md"
 COMPUTER_MD = HOME / "workspace/custom-skills/learn/subjects/computer.md"
@@ -186,8 +195,10 @@ def check_rule_budget() -> str:
     if BUDGET_PATH.exists():
         try:
             budget = json.loads(BUDGET_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            budget = None
+        except Exception as e:
+            fail(f"rule_budget.json 损坏，不许静默重置规则预算上限: {e}")
+        if not isinstance(budget, dict) or "cap" not in budget:
+            fail("rule_budget.json 格式损坏（缺 cap 字段），不许静默重置上限")
     if budget is None:
         BUDGET_PATH.write_text(json.dumps(
             {"cap": count, "set_at": datetime.now(TZ).date().isoformat()},

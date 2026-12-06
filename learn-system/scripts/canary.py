@@ -22,7 +22,10 @@
                                （12h+3h）没收到就发邮件到 Ben 的 Gmail。
 """
 import json
+import os
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -47,12 +50,28 @@ EXPECTED = {
 
 
 def load_stamps() -> dict:
-    if STAMPS.exists():
-        try:
-            return json.loads(STAMPS.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-    return {}
+    if not STAMPS.exists():
+        return {}
+    try:
+        data = json.loads(STAMPS.read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"[失败] canary_stamps.json 损坏，无法解析: {e}", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(data, dict):
+        print(f"[失败] canary_stamps.json 格式损坏：顶层应为对象，收到 {type(data).__name__}", file=sys.stderr)
+        sys.exit(2)
+    return data
+
+
+def _atomic_write_text(path: Path, text: str):
+    """原子写文件（同目录临时文件 + fsync + os.replace；2026-12-06 P2-4）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 def cmd_stamp(job: str) -> int:
@@ -61,7 +80,11 @@ def cmd_stamp(job: str) -> int:
         return 1
     stamps = load_stamps()
     stamps[job] = datetime.now(TZ).isoformat(timespec="seconds")
-    STAMPS.write_text(json.dumps(stamps, ensure_ascii=False, indent=1), encoding="utf-8")
+    _atomic_write_text(STAMPS, json.dumps(stamps, ensure_ascii=False, indent=1))
+    back = load_stamps()
+    if back.get(job) != stamps[job]:
+        print(f"[失败] canary_stamps.json 写入回读不一致（{job}）", file=sys.stderr)
+        return 2
     print(f"[金丝雀] {job} 已留戳 {stamps[job]}")
     return 0
 
@@ -93,7 +116,6 @@ def cmd_check() -> int:
 
 
 def cmd_ping() -> int:
-    import subprocess
     cfg_path = BASE / "data/canary_config.json"
     if not cfg_path.exists():
         print("[失败] canary_config.json 不存在，托管心跳未配置", file=sys.stderr)
@@ -102,10 +124,18 @@ def cmd_ping() -> int:
     if not url:
         print("[失败] canary_config.json 里没有 healthchecks_ping_url", file=sys.stderr)
         return 1
-    r = subprocess.run(["curl", "-fsS", "-m", "15", url],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        print(f"[失败] 心跳发送失败: {r.stderr.strip()}", file=sys.stderr)
+    # 用 urllib 进程内发心跳，不再起 curl 子进程把私钥 URL 暴露在进程命令行（2026-12-06 P3-3）
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "learn-canary/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            if resp.status >= 400:
+                print(f"[失败] 心跳发送失败: HTTP {resp.status}", file=sys.stderr)
+                return 1
+    except urllib.error.URLError as e:
+        print(f"[失败] 心跳发送失败: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"[失败] 心跳发送失败: {type(e).__name__}: {e}", file=sys.stderr)
         return 1
     print(f"[金丝雀] 心跳已发送（{datetime.now(TZ).isoformat(timespec='seconds')}）")
     return 0

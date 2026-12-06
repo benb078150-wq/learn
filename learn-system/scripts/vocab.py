@@ -221,12 +221,40 @@ def cmd_build(path):
     words = list(dict.fromkeys(lines))
     d = load_ecdict()
     con = sqlite3.connect(db_path(), timeout=10.0)
+    # 建库即带齐全部 12 列（含反向卡与例句/钩子列），避免新机 build 后未跑 migrate 即崩（2026-12-06 P1-3）
     con.execute(
         "CREATE TABLE IF NOT EXISTS words (word TEXT PRIMARY KEY, phonetic TEXT, "
         "meaning TEXT, fsrs_card TEXT, introduced INTEGER DEFAULT 0, due TEXT, "
-        "tier INTEGER DEFAULT 4)"
+        "example TEXT, hook TEXT, rev_card TEXT, rev_introduced INTEGER DEFAULT 0, "
+        "rev_due TEXT, tier INTEGER DEFAULT 4)"
     )
     tier_map = load_tier_map()
+    used_ids = set()
+    for fc_s, rc_s in con.execute("SELECT fsrs_card, rev_card FROM words").fetchall():
+        for raw in (fc_s, rc_s):
+            if raw:
+                try:
+                    cid = json.loads(raw).get("card_id")
+                    if isinstance(cid, int):
+                        used_ids.add(cid)
+                except Exception:
+                    pass
+    next_id = max(used_ids, default=0)
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    if now_ms > next_id:
+        next_id = now_ms
+
+    def _new_unique_card_json():
+        nonlocal next_id
+        c = Card()
+        if c.card_id in used_ids or c.card_id <= next_id:
+            next_id += 1
+            c.card_id = next_id
+        else:
+            next_id = c.card_id
+        used_ids.add(c.card_id)
+        return c.to_json()
+
     missing = []
     for w in words:
         hit = fallback_lookup(w, d)
@@ -236,9 +264,10 @@ def cmd_build(path):
             phon, mean, frq = "", "", 0
             missing.append(w)
         con.execute(
-            "INSERT OR IGNORE INTO words (word, phonetic, meaning, fsrs_card, introduced, due, tier) "
-            "VALUES (?,?,?,?,0,NULL,?)",
-            (w, phon, mean, Card().to_json(), tier_map.get(w, tier_of(frq))),
+            "INSERT OR IGNORE INTO words (word, phonetic, meaning, fsrs_card, introduced, due, "
+            "example, hook, rev_card, rev_introduced, rev_due, tier) "
+            "VALUES (?,?,?,?,0,NULL,NULL,NULL,?,0,NULL,?)",
+            (w, phon, mean, _new_unique_card_json(), _new_unique_card_json(), tier_map.get(w, tier_of(frq))),
         )
     con.commit()
     total = con.execute("SELECT COUNT(*) FROM words").fetchone()[0]
@@ -269,7 +298,36 @@ def cmd_migrate():
             frq = hit[2] if hit else 0
             con.execute("UPDATE words SET tier=? WHERE word=?",
                         (tier_map.get(w, tier_of(frq)), w))
-    con.execute("UPDATE words SET rev_card=? WHERE rev_card IS NULL", (Card().to_json(),))
+    # 逐词生成唯一反向卡且与正向/已有反向 card_id 零碰撞（2026-12-06 P0-2 病根修：
+    # 旧版单次 Card().to_json() 批量 UPDATE 会令全部新迁反向卡共用同一个 card_id；
+    # 已有非空 rev_card 的存量行一行不动）
+    null_rev_words = [r[0] for r in con.execute(
+        "SELECT word FROM words WHERE rev_card IS NULL ORDER BY word").fetchall()]
+    if null_rev_words:
+        used_ids = set()
+        for fc_s, rc_s in con.execute("SELECT fsrs_card, rev_card FROM words").fetchall():
+            for raw in (fc_s, rc_s):
+                if raw:
+                    try:
+                        cid = json.loads(raw).get("card_id")
+                        if isinstance(cid, int):
+                            used_ids.add(cid)
+                    except Exception:
+                        pass
+        next_id = max(used_ids, default=0)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        if now_ms > next_id:
+            next_id = now_ms
+        for w in null_rev_words:
+            c = Card()
+            if c.card_id in used_ids or c.card_id <= next_id:
+                next_id += 1
+                c.card_id = next_id
+            else:
+                next_id = c.card_id
+            used_ids.add(c.card_id)
+            con.execute("UPDATE words SET rev_card=? WHERE word=? AND rev_card IS NULL",
+                        (c.to_json(), w))
     con.commit()
     print("迁移完成")
 
@@ -367,10 +425,30 @@ def cmd_today(new_count=None, peek=False):
     else:
         con = sqlite3.connect(db_path(), timeout=10.0)
     today = today_local().isoformat()
+    # 先查当日已锁定名单（2026-12-06 P0-4 修）：同日二次调用 today 时，
+    # 当日抽出的 new / rev_new 在 words 里已置 introduced=1, due=today，
+    # 必须从 due_reviews / rev_due 及 load_total 中排除，防同词双现与负载虚增；
+    # 且已评分的新词（due > today）从返回列表中过滤，不许在二调里复活成新词。
+    # today_picks 表可能不存在（新库）：peek 下不建表，视作无已存名单。
+    has_picks = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='today_picks'"
+    ).fetchone() is not None
+    if not peek:
+        con.execute("CREATE TABLE IF NOT EXISTS today_picks "
+                    "(date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))")
+    saved_new = [r[0] for r in con.execute(
+        "SELECT word FROM today_picks WHERE date=? AND kind='new'", (today,))] if has_picks else []
+    saved_rev = [r[0] for r in con.execute(
+        "SELECT word FROM today_picks WHERE date=? AND kind='rev_new'", (today,))] if has_picks else []
+    saved_new_set = set(saved_new)
+    saved_rev_set = set(saved_rev)
+
     due = [r[0] for r in con.execute(
-        "SELECT word FROM words WHERE introduced=1 AND due<=? ORDER BY due", (today,))]
+        "SELECT word FROM words WHERE introduced=1 AND due<=? ORDER BY due", (today,))
+        if r[0] not in saved_new_set]
     rev_due = [r[0] for r in con.execute(
-        "SELECT word FROM words WHERE rev_introduced=1 AND rev_due<=?", (today,))]
+        "SELECT word FROM words WHERE rev_introduced=1 AND rev_due<=?", (today,))
+        if r[0] not in saved_rev_set]
     # 新词刹车（两条腿协议第四节，第五轮审计修订）：负载按正向到期+反向到期合计，
     # 旧版只数正向、低估真实负载约四成。刹车只防真爆仓（如病后积压）：
     # 总负载 ≤140 正常给 14，141–180 降到 8，>180 停新词先清账。
@@ -384,18 +462,13 @@ def cmd_today(new_count=None, peek=False):
     # 当日名单落盘（2026-12-01 修复）：旧版 today 只抽不存，名单每次调用重抽，
     # 且 grade 的引入门控（审计 K10）要求 introduced=1、只有 grade 自己会置 1，
     # 新词永远评不上分。改为：抽到的名单存 today_picks 并当场置 introduced，
-    # 同一天重复调用 today 返回同一份名单。
-    # today_picks 表可能不存在（新库）：peek 下不建表，视作无已存名单。
-    has_picks = con.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='today_picks'"
-    ).fetchone() is not None
-    if not peek:
-        con.execute("CREATE TABLE IF NOT EXISTS today_picks "
-                    "(date TEXT, word TEXT, kind TEXT, PRIMARY KEY(date, word, kind))")
-    saved_new = [r[0] for r in con.execute(
-        "SELECT word FROM today_picks WHERE date=? AND kind='new'", (today,))] if has_picks else []
+    # 同一天重复调用 today 返回同一份名单中尚未评分的剩余词。
     if saved_new:
-        new = saved_new
+        marks = ",".join("?" * len(saved_new))
+        ungraded_new = {r[0] for r in con.execute(
+            f"SELECT word FROM words WHERE word IN ({marks}) AND due<=?",
+            (*saved_new, today))}
+        new = [w for w in saved_new if w in ungraded_new]
     else:
         pool = [r[0] for r in con.execute(
             "SELECT word FROM words WHERE introduced=0 ORDER BY tier")]
@@ -410,10 +483,12 @@ def cmd_today(new_count=None, peek=False):
                 con.execute("UPDATE words SET introduced=1, due=? "
                             "WHERE word=? AND introduced=0", (today, w))
     # 反向卡限流：只给真题层1（真题出现 ≥3 年）词开，每天新开 ≤10 张（第五轮审计由 6 放宽）
-    saved_rev = [r[0] for r in con.execute(
-        "SELECT word FROM today_picks WHERE date=? AND kind='rev_new'", (today,))] if has_picks else []
     if saved_rev:
-        rev_new = saved_rev
+        marks = ",".join("?" * len(saved_rev))
+        ungraded_rev = {r[0] for r in con.execute(
+            f"SELECT word FROM words WHERE word IN ({marks}) AND rev_due<=?",
+            (*saved_rev, today))}
+        rev_new = [w for w in saved_rev if w in ungraded_rev]
     else:
         rev_pool = [r[0] for r in con.execute(
             "SELECT word FROM words WHERE introduced=1 AND rev_introduced=0 AND tier=1")]
@@ -480,6 +555,25 @@ def _log_review(con, rlog, word, direction, prev_state):
          getattr(rlog, "review_duration", None)))
 
 
+def _is_recent_dup_grade(con, word, direction, rating, window_ms=10000) -> bool:
+    """短窗同内容双写防重（2026-12-06 P1-6 ③）：10 秒内同词、同方向、同评分
+    的重复调用视作幂等重试跳过，避免 FSRS 稳定性二次跳变与 review_log 重复落行。"""
+    has_log = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_log'"
+    ).fetchone()
+    if not has_log:
+        return False
+    row = con.execute(
+        "SELECT review_rating, review_time FROM review_log "
+        "WHERE word=? AND direction=? ORDER BY id DESC LIMIT 1",
+        (word, direction),
+    ).fetchone()
+    if not row or row[0] != rating:
+        return False
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    return 0 <= (now_ms - int(row[1])) <= window_ms
+
+
 def cmd_grade_rev(word, rating):
     rating = _parse_rating(rating)
     if rating is None:
@@ -495,6 +589,10 @@ def cmd_grade_rev(word, rating):
         # 反向卡对每个词都预建了，只判卡非空会绕过 today 的引入门控
         #（只给真题层1、每天 ≤10 张），未引入直接报错（审计 K10）
         fail(f"{word} 的反向卡还没引入，先走 today 引入再评分")
+    if _is_recent_dup_grade(con, word.lower(), "rev", rating):
+        con.close()
+        print(f"[跳过] {word}（反向）10 秒内已有相同评分 {rating}，防重复提交（不重复改排期、不重复写流水）")
+        return
     card = Card.from_json(row[0])
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
@@ -524,6 +622,10 @@ def cmd_grade(word, rating):
     if not row[1]:
         # 正向卡对每个词都预建了，只判卡非空会绕过 today 的分层顺序与刹车阀（审计 K10）
         fail(f"{word} 还没引入，先走 today 引入再评分")
+    if _is_recent_dup_grade(con, word.lower(), "fwd", rating):
+        con.close()
+        print(f"[跳过] {word} 10 秒内已有相同评分 {rating}，防重复提交（不重复改排期、不重复写流水）")
+        return
     card = Card.from_json(row[0])
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))

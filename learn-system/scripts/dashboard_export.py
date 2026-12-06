@@ -11,6 +11,7 @@ metrics 表（只读连接，不写账本）。导出前会先跑 learn.py snap
 输出：data/dashboard.json（同时打印到 stdout）。
 """
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -23,14 +24,14 @@ BASE = Path(__file__).resolve().parent.parent
 TZ = ZoneInfo("Asia/Shanghai")
 TODAY = datetime.now(TZ).date()
 
+# 247 估算基线已作废删除（2026-12-06 P2-3），现行成绩基线以 mock_exam（metrics 实测）为准
 TARGET = {
     "total": 320,
-    "baseline_total": 247,
     "subjects": [
-        {"name": "高等数学", "baseline": 65, "target": 80},
-        {"name": "英语", "baseline": 59, "target": 76, "target_note": "保75冲78"},
-        {"name": "计算机", "baseline": 60, "target": 86},
-        {"name": "语文", "baseline": 63, "target": 78},
+        {"name": "高等数学", "target": 80},
+        {"name": "英语", "target": 76, "target_note": "保75冲78"},
+        {"name": "计算机", "target": 86},
+        {"name": "语文", "target": 78},
     ],
 }
 
@@ -95,6 +96,27 @@ MOCK_EXAM_METRICS = {
 }
 
 
+def learn_db_path() -> Path:
+    p = os.environ.get("LEARN_DB")
+    return Path(p) if p else BASE / "data" / "learning.db"
+
+
+def snap_path() -> Path:
+    p = os.environ.get("LEARN_SNAP")
+    if p:
+        return Path(p)
+    return learn_db_path().parent / "snapshots" / "status.md"
+
+
+def dashboard_out_path() -> Path:
+    p = os.environ.get("DASHBOARD_OUT")
+    if p:
+        return Path(p)
+    if os.environ.get("LEARN_DB"):
+        return learn_db_path().parent / "dashboard.json"
+    return BASE / "data" / "dashboard.json"
+
+
 def read_mock_exam():
     """从 learning.db metrics 读一模成绩，拼成目标账旁边的成绩段。
 
@@ -102,16 +124,19 @@ def read_mock_exam():
     段按科目名对齐现算（与总览 hero 的差距算法同路），不在这里重复
     携带——core 段有 6000 字节上限（dashboard_parts），成绩段必须
     精简，否则整段切不开、每小时同步会断。"""
-    db = BASE / "data" / "learning.db"
+    db = learn_db_path()
     try:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10.0)
         try:
             rows = {name: value for name, value in con.execute(
-                "SELECT name, value FROM metrics WHERE name LIKE '一模成绩-%'")}
+                "SELECT name, value FROM metrics WHERE name LIKE '一模成绩-%' ORDER BY id ASC")}
         finally:
             con.close()
     except sqlite3.Error as e:
         fail(f"learning.db metrics 读不到一模成绩：{e}")
+    if not rows:
+        # 空库/尚未录入一模成绩时走显式空值分支，不崩（P1-5）；缺项半截仍报错
+        return None
     wanted = [MOCK_EXAM_METRICS["total"], *MOCK_EXAM_METRICS["subjects"].values()]
     missing = [n for n in wanted if n not in rows]
     if missing:
@@ -145,7 +170,11 @@ def next_review_date() -> str:
 
 
 def parse_kps():
-    snap = (BASE / "data/snapshots/status.md").read_text(encoding="utf-8")
+    snap = snap_path().read_text(encoding="utf-8")
+    m_tot = re.search(r"^知识点总数:\s*(\d+)\s*$", snap, re.M)
+    if not m_tot:
+        fail("status.md 里找不到「知识点总数: N」头行，快照格式可能变了，先人工核对")
+    expected_total = int(m_tot.group(1))
     kps = []
     subject = None
     for line in snap.splitlines():
@@ -153,7 +182,8 @@ def parse_kps():
         if m:
             subject = m.group(1).strip()
             continue
-        m = re.match(r"-\s+\[(.+?)\]\s+(.+?)（kp_[0-9a-f]+）(?:，下次复习\s+(\S+))?", line)
+        # 兼容 learn.py MD5 碰撞随机后缀 kp_<hex>_<hex>（2026-12-06 P1-5 修）
+        m = re.match(r"-\s+\[(.+?)\]\s+(.+?)（kp_[0-9a-f]+(?:_[0-9a-f]+)?）(?:，下次复习\s+(\S+))?", line)
         if m and subject and m.group(1) != "已归档":
             kps.append({
                 "subject": subject,
@@ -163,10 +193,9 @@ def parse_kps():
                 # 导出时不给到期日，免得仪表盘一片假红（Ben 2026-11-23 定）
                 "next_review": (m.group(3) or "") if m.group(1) != "未学习" else "",
             })
-    if not kps:
-        # N/A 口径（2026-12-01 定稿第一批）：账本里有两百多个 KP，快照解析出 0 个
-        # 只可能是 status.md 格式变了或快照损坏——这是「没取到」不是「真零」，
-        # 必须报错，不许把 0 推给仪表盘装正常（R3 空值判别）
+    if len(kps) != expected_total:
+        fail(f"status.md 解析出 {len(kps)} 个 KP，与头部「知识点总数: {expected_total}」不一致，导出中止（不许静默漏导）")
+    if not kps and expected_total > 0:
         fail("status.md 里解析不到任何 KP，快照格式可能变了，先人工核对")
     return kps
 
@@ -198,9 +227,18 @@ def parse_brief(text):
             elif line.strip():
                 in_mistakes = False
     if not seen_mistakes_header:
-        # 错题区标题抓不到 = brief 文案变了；空列表会让仪表盘显示「没错题」，
-        # 那是没取到、不是真零，报错（R3 空值判别，2026-12-01）
-        fail("brief 里找不到「错题分类统计」区，brief 文案可能变了，先人工核对")
+        # 区分「库里真 0 条错题」与「有错题但 brief 格式变了」（2026-12-06 P1-5 修）
+        db = learn_db_path()
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10.0)
+            try:
+                n_mis = con.execute("SELECT COUNT(*) FROM mistakes").fetchone()[0]
+            finally:
+                con.close()
+        except sqlite3.Error as e:
+            fail(f"校验 mistakes 空表时读库失败: {e}")
+        if n_mis > 0:
+            fail("brief 里找不到「错题分类统计」区，brief 文案可能变了，先人工核对")
     return info
 
 
@@ -228,6 +266,22 @@ def parse_vocab_stats(text):
     return total, tiers
 
 
+def load_weekly_items():
+    """从唯一真源 data/weekly_quota.json 动态读取周定额（2026-12-06 P2-3），不再在脚本里硬编码副本。"""
+    p = BASE / "data" / "weekly_quota.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        quotas = data.get("quotas")
+        if not isinstance(quotas, list) or not quotas:
+            raise ValueError("缺 quotas 列表")
+    except Exception as e:
+        fail(f"weekly_quota.json 读取失败，无法生成 weekly 段：{e}")
+    out = [{"name": item["label"], "detail": item["items"]} for item in quotas]
+    out.append({"name": "每周验腿", "detail": "当周最后一场收尾：冷测通过率、延迟回测、卡点余量、基础盘进度、定额完成情况"})
+    out.append({"name": "每月两件", "detail": "单词冷测 1 次 + 大作文整篇限时 1 次；半月复盘查日期，超四周没做排进下一周"})
+    return out
+
+
 def main():
     # 先用活账本重刷 status.md：KP 明细（状态 + 下次复习日）读的是这份快照，
     # 它只在 learn.py snapshot 时才更新；不先重刷，导出会把旧状态当新数据推给空间
@@ -248,11 +302,12 @@ def main():
         fail("vocab today 的输出不是合法 JSON，导出中止（不许回落默认额度假装正常）")
     if "valve_cap" not in vtoday:
         fail("vocab today 的输出缺 valve_cap 字段，导出中止")
-    for key in ("load_count", "rev_due", "rev_new"):
+    for key in ("load_count", "rev_due", "rev_new", "quota_base"):
         if key not in vtoday:
             # 旧写法 .get(key, 0/[]) 把「字段没了」吞成 0，仪表盘看着正常其实没数；
-            # today 的输出契约里这三个字段必有，缺了就是没取到，报错（R3，2026-12-01）
+            # today 的输出契约里这些字段必有，缺了就是没取到，报错（R3，2026-12-01）
             fail(f"vocab today 的输出缺 {key} 字段，导出中止（不许拿 0 顶替没取到）")
+    eff_new_quota = max(0, min(vtoday["quota_base"], vtoday["valve_cap"]))
     due_raw = run(["scripts/learn.py", "due", "--n", "500"])
     if "到期复习" not in due_raw:
         fail("learn due 的输出里找不到「到期复习」标题，due 文案可能变了，先人工核对")
@@ -293,7 +348,7 @@ def main():
         "vocab": {
             **vtotal,
             "tiers": vtiers,
-            "new_quota_today": vtoday["valve_cap"],
+            "new_quota_today": eff_new_quota,
             "load_count": vtoday["load_count"],
             "rev_due": len(vtoday["rev_due"]),
             "rev_new": len(vtoday["rev_new"]),
@@ -302,20 +357,12 @@ def main():
         "mistakes": binfo["mistakes"],
         "today_tasks": [
             {"name": "单词到期复习", "detail": f"{vtotal['due_today']} 个到期（含反向卡），先清这个"},
-            {"name": "单词新词", "detail": f"今日额度 {vtoday['valve_cap']} 个，按真题层顺序抽（层1优先）"},
+            {"name": "单词新词", "detail": f"今日额度 {eff_new_quota} 个，按真题层顺序抽（层1优先）"},
             {"name": "知识点到期回炉", "detail": f"{kp_due_count} 个知识点到期" if kp_due_count else "今天没有到期知识点"},
             {"name": "晚间场", "detail": "顺序：开场报时长 + 目录抽问 → 卡点拆解 → 轮换槽（到期回炉 + 当晚的周定额） → 混题 → 计算机 → 补单词账"},
             {"name": "午睡", "detail": "13:00 眯 15 分钟，趴下前先定闹钟"},
         ],
-        "weekly": [
-            {"name": "英语定额", "detail": "翻译 2 小段 + 选词填空 2 组 + 限时阅读 1 篇 + 七选五 1 篇 + 语法线至少过 1 条（词性判断优先）"},
-            {"name": "计算机定额", "detail": "2 套题量，其中 1 套专练操作题+多选"},
-            {"name": "语文", "detail": "作文一段 + 应用文 1 个文种 + 基础盘滚动"},
-            {"name": "高数证明骨架", "detail": "每周 1 次（拉格朗日 + 单调性证不等式 + 泰勒两点展开，三条轮换；泰勒低权重，隔轮一次）"},
-            {"name": "延迟回测 + 盲测", "detail": "回测上周做对的 3–5 题；盲测名额 1 个（练习中满 7 天的最老 KP）"},
-            {"name": "每周验腿", "detail": "当周最后一场收尾：冷测通过率、延迟回测、卡点余量、基础盘进度、定额完成情况"},
-            {"name": "每月两件", "detail": "单词冷测 1 次 + 大作文整篇限时 1 次；半月复盘查日期，超四周没做排进下一周"},
-        ],
+        "weekly": load_weekly_items(),
         "governance": [
             {"name": "半月复盘", "detail": f"下一次 {next_review_date()} 晚，Muse 拉数据出调整单，Ben 拍板才改"},
             {"name": "大纲盯守", "detail": "2027 大纲已发布并对账完（2026-11-30）；现在每天盯准考证打印时间与招生后续通知，公布了就报"},
@@ -323,7 +370,8 @@ def main():
             {"name": "断档盯守", "detail": "48 小时无学习动静询问一次；满 3 天自动省电模式"},
         ],
     }
-    out = BASE / "data/dashboard.json"
+    out = dashboard_out_path()
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(snapshot, ensure_ascii=False, indent=1), encoding="utf-8")
     print(json.dumps({"ok": True, "kp_total": len(kps), "path": str(out)}))
 

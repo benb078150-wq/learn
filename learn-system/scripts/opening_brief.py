@@ -77,6 +77,8 @@ closing_check.py 代码对账，开场此前没有代码管，这个脚本补开
 用法:
   opening_brief.py [YYYY-MM-DD]    生成开场清单（默认今天，Asia/Shanghai）
 """
+import json
+import os
 import sqlite3
 import statistics
 import sys
@@ -131,6 +133,29 @@ def days_between(a: str, b: str) -> int:
     return (db - da).days
 
 
+def learn_db_path() -> Path:
+    p = os.environ.get("LEARN_DB")
+    return Path(p) if p else LEARN_DB
+
+
+def vocab_db_path() -> Path:
+    p = os.environ.get("VOCAB_DB")
+    return Path(p) if p else VOCAB_DB
+
+
+def load_new_word_quota() -> int:
+    """新词日定额唯一真源（2026-12-06 P1-1 对齐 vocab.py）：读 data/new_word_quota.json，
+    读不到或损坏直接抛错，不许回落写死 14。"""
+    p = BASE / "data" / "new_word_quota.json"
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not data.get("effective_date"):
+        raise ValueError("new_word_quota.json 缺 effective_date 字段")
+    n = data.get("new_words_per_day")
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        raise ValueError("new_word_quota.json 的 new_words_per_day 必须是非负整数")
+    return n
+
+
 def main() -> int:
     today = datetime.now(TZ).date()
     if len(sys.argv) > 1:
@@ -142,13 +167,15 @@ def main() -> int:
     week_start = (today - timedelta(days=today.weekday())).isoformat()
     month_start = today.replace(day=1).isoformat()
 
-    for p in (LEARN_DB, VOCAB_DB):
+    ldb = learn_db_path()
+    vdb = vocab_db_path()
+    for p in (ldb, vdb):
         if not p.exists():
             return fail(f"账本不存在: {p}")
 
     try:
-        lc = open_ro(LEARN_DB)
-        vc = open_ro(VOCAB_DB)
+        lc = open_ro(ldb)
+        vc = open_ro(vdb)
 
         # ---------- 卡点池（stuck_points） ----------
         stuck_all = lc.execute("SELECT * FROM stuck_points").fetchall()
@@ -236,28 +263,34 @@ def main() -> int:
             "SELECT name, value, day FROM metrics WHERE day >= ? ORDER BY day",
             (month_start,)).fetchall()
 
-        def find_metric(rows, keys):
-            hits = [r for r in rows if any(k in (r["name"] or "") for k in keys)]
+        def find_metric(rows, name):
+            hits = [r for r in rows if (r["name"] or "") == name]
             return hits[-1] if hits else None
 
+        # 周定额 / 本月两件 metric 名以 cli.md 英文名为唯一准（2026-12-06 第 3 批 P1-2）
         quota_items = [
-            ("英语题量定额（翻译/选词/阅读/七选五）", week_metrics, "本周",
-             ("英语定额", "翻译", "选词", "阅读", "七选五")),
-            ("英语语法线（每周至少 1 条语法 KP）", week_metrics, "本周", ("语法",)),
-            ("计算机题量定额（每周 2 套/60 题）", week_metrics, "本周", ("计算机定额", "套题")),
-            ("语文作文一段 + 应用文 1 文种", week_metrics, "本周", ("语文作文", "应用文", "作文定额")),
-            ("高数证明骨架（每周 1 次）", week_metrics, "本周", ("证明骨架",)),
-            ("本月两件·单词冷测", month_metrics, "本月", ("冷测",)),
-            ("本月两件·大作文整篇限时", month_metrics, "本月", ("大作文", "整篇")),
+            ("英语题量定额（翻译/选词/阅读/七选五）", week_metrics, "本周", "weekly_en_quota"),
+            ("英语语法线（每周至少 1 条语法 KP）", week_metrics, "本周", "weekly_en_grammar"),
+            ("计算机题量定额（每周 2 套/60 题）", week_metrics, "本周", "weekly_cs_quota"),
+            ("语文作文一段 + 应用文 1 文种", week_metrics, "本周", "weekly_cn_writing"),
+            ("高数证明骨架（每周 1 次）", week_metrics, "本周", "weekly_math_proof"),
+            ("本月两件·单词冷测", month_metrics, "本月", "cold_test_rate"),
+            ("本月两件·大作文整篇限时", month_metrics, "本月", "monthly_essay_timed"),
         ]
 
         # ---------- 单词账（vocab.db，口径同 vocab.py） ----------
+        try:
+            quota_base = load_new_word_quota()
+        except Exception as e:
+            lc.close(); vc.close()
+            return fail(f"新词定额配置 new_word_quota.json 读取失败: {e}")
         fwd_due = vc.execute(
             "SELECT COUNT(*) FROM words WHERE introduced=1 AND due<=?", (t,)).fetchone()[0]
         rev_due = vc.execute(
             "SELECT COUNT(*) FROM words WHERE rev_introduced=1 AND rev_due<=?", (t,)).fetchone()[0]
         load_total = fwd_due + rev_due
         valve = 14 if load_total <= 140 else (8 if load_total <= 180 else 0)
+        eff_quota = max(0, min(quota_base, valve))
         picks_new = [r[0] for r in vc.execute(
             "SELECT word FROM today_picks WHERE date=? AND kind='new'", (t,))]
         picks_rev_new = vc.execute(
@@ -379,6 +412,24 @@ def main() -> int:
     if mindmap_owe:
         out.append(f"5. 默图欠账：昨日未做，今晚排在五格之前先补（昨日 {yday} 有学习活动、"
                    "账上无默图记录——attempts 默图题与 grid_timings mindmap 均无；欠账不许悄悄蒸发）。")
+    # B9 块清单顺延到期 / 连续顺延三次三选一提示（核心批）
+    cl_dir = Path(os.environ.get("BLOCK_CHECKLIST_DIR") or (BASE / "data" / "block_checklists"))
+    if cl_dir.exists():
+        import importlib.util
+        _spec = importlib.util.spec_from_file_location("block_checklist", BASE / "scripts" / "block_checklist.py")
+        _cl_mod = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_cl_mod)
+        defer_due = []
+        for _cf in sorted(cl_dir.glob("*.md")):
+            _ci = _cl_mod.parse_checklist_full(_cf)
+            if _ci["unchecked"] <= 0 or not _ci["has_defer"]:
+                continue
+            if _ci["defer_count"] >= 3 and not _ci["defer_choice"]:
+                defer_due.append(f"{_cf.name}（已连续顺延 {_ci['defer_count']} 次，须三选一：当场清完/拆小块重拉/放弃降级）")
+            elif _ci["defer_until"] and _ci["defer_until"] <= t:
+                defer_due.append(f"{_cf.name}（顺延到期 {_ci['defer_until']}，余 {_ci['unchecked']} 项未勾，并入今晚清账）")
+        if defer_due:
+            out.append("6. 块清单顺延到期/三选一（实测｜block_checklists）：" + "；".join(defer_due[:5]) + "。")
     out.append("")
     out.append("【五格】")
     # 格 1 卡点拆解
@@ -440,17 +491,17 @@ def main() -> int:
     if picks_new:
         out.append(f"  今日新词已锁定 {len(picks_new)} 个，其中还没清 {new_uncleared} 个；反向新卡已开 {picks_rev_new} 张。")
     else:
-        out.append(f"  今日名单未锁定：按刹车阀今晚新词定额 {valve} 个（负载 {load_total}＝正向 {fwd_due}＋反向 {rev_due}，"
+        out.append(f"  今日名单未锁定：按配置定额与刹车阀今晚新词定额 {eff_quota} 个（真源定额 {quota_base}、刹车阀 {valve}，负载 {load_total}＝正向 {fwd_due}＋反向 {rev_due}，"
                    "公式同 vocab.py today）；反向新卡上限 10 张、只给层 1。")
     out.append(f"  层 1 进度（账面）：已学 {tier1[1] or 0}/{tier1[0]}。")
     out.append("")
     out.append(f"【周定额与本月两件】（本周自 {week_start} 起，本月自 {month_start} 起；来源：metrics 账面）")
-    for label, rows, scope, keys in quota_items:
-        hit = find_metric(rows, keys)
+    for label, rows, scope, metric_name in quota_items:
+        hit = find_metric(rows, metric_name)
         if hit:
             out.append(f"- {label}：账面有落账——{hit['name']} = {hit['value']}（{hit['day']}）。")
         else:
-            out.append(f"- {label}：{scope} metrics 无落账 → 完成进度 UNKNOWN（账上查不到，不等于没做；落账了才能报数）。")
+            out.append(f"- {label}：{scope} metrics 无落账（name={metric_name}）→ 完成进度 UNKNOWN（账上查不到，不等于没做；落账了才能报数）。")
     out.append("")
     # ---------- 排课闸：未启用·只报不拦（第十二节试行①，2026-12-04 四步处理） ----------
     # 脱钩后本节不许使用 MIN_* 假设常数做任何计算：候选清单按格序全摆、
@@ -508,7 +559,7 @@ def main() -> int:
         out.append("近 7 天正向裸答率：UNKNOWN（review_log 近 7 天无正向评分记录）。不调。")
     else:
         out.append(f"近 7 天正向裸答率 {th_rate * 100:.1f}%（实测｜vocab.db review_log："
-                   f"裸答对 {th_bare}/{th_total}，样本 {th_total}）；刹车阀今晚定额 {valve}。{adj_info}。")
+                   f"裸答对 {th_bare}/{th_total}，样本 {th_total}）；真源定额 {quota_base}、刹车阀上限 {valve}。{adj_info}。")
         delta, why = 0, ""
         if th_total < THERMO_MIN_SAMPLE:
             why = f"样本 {th_total} < {THERMO_MIN_SAMPLE}，不调"
@@ -531,9 +582,9 @@ def main() -> int:
         elif valve == 0:
             out.append(f"结论：不调。{why}，但刹车阀为 0（负载爆仓停新词），温度计不破刹车总闸。")
         else:
-            new_valve = max(0, min(THERMO_MAX, valve + delta))
-            out.append(f"结论：建议定额 {valve} → {new_valve}（{why}，调幅封顶 ±{THERMO_STEP}）；"
-                       "当晚场按此经 vocab.py today 落，落完记 metric「温度计调额」"
+            new_quota = max(0, min(THERMO_MAX, quota_base + delta))
+            out.append(f"结论：建议定额 {quota_base} → {new_quota}（{why}，调幅封顶 ±{THERMO_STEP}）；"
+                       "当晚场按此更新 data/new_word_quota.json（并同步 .bak），落完记 metric「温度计调额」"
                        "（value=新定额、note 记状态）才算调过。")
     out.append("")
     # 预计时长（估算，明示假设）

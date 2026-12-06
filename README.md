@@ -24,7 +24,7 @@
 
 - Python 3.12（其他 3.10+ 大概率可跑，未逐一验过）
 - Linux 或 macOS
-- 依赖只有一个：py-fsrs（装进虚拟环境即可）
+- 依赖：py-fsrs（fsrs==6.3.3）与 tzdata（均列在 learn-system/requirements.txt，装进虚拟环境即可）
 
 ## 安装步骤
 
@@ -43,6 +43,7 @@
    python3 -m venv .venv
    .venv/bin/pip install -r requirements.txt
    .venv/bin/python scripts/learn.py init
+   .venv/bin/python scripts/learn.py snap
 
 3. 放词典（只有重建词库或给新词配释义时才需要，日常复习不用）
 

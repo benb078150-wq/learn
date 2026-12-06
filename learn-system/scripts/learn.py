@@ -19,8 +19,9 @@ from datetime import datetime, date, timedelta
 try:
     from zoneinfo import ZoneInfo
     TZ = ZoneInfo("Asia/Shanghai")
-except Exception:
-    TZ = None
+except Exception as e:
+    print(f"[失败] 无法加载 Asia/Shanghai 时区（请确认安装 tzdata）: {e}", file=sys.stderr)
+    sys.exit(1)
 
 BASE = Path(__file__).resolve().parent.parent
 
@@ -100,6 +101,17 @@ def hint(msg: str):
     print(f"[提示] {msg}", file=sys.stderr)
 
 
+def connect_ro() -> sqlite3.Connection:
+    """只读连接（不跑 DDL 迁移、不持写锁；2026-12-06 P2-4）。"""
+    p = db_path()
+    if not p.exists():
+        fail("数据库不存在，先跑 learn.py init")
+    uri = p.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def connect(must_exist: bool = True) -> sqlite3.Connection:
     p = db_path()
     if must_exist and not p.exists():
@@ -114,13 +126,15 @@ def connect(must_exist: bool = True) -> sqlite3.Connection:
         if "fsrs_card" not in cols:
             conn.execute("ALTER TABLE reviews ADD COLUMN fsrs_card TEXT DEFAULT ''")
             conn.commit()
-    # 轻量迁移: attempts 补 method/method_ok（混题方法选择记录，第五轮审计新增）
+    # 轻量迁移: attempts 补 method/method_ok/verdict（混题方法选择 + 当场判定合并，核心批）
     if "attempts" in tables:
         acols = {r["name"] for r in conn.execute("PRAGMA table_info(attempts)")}
         if "method" not in acols:
             conn.execute("ALTER TABLE attempts ADD COLUMN method TEXT DEFAULT ''")
         if "method_ok" not in acols:
             conn.execute("ALTER TABLE attempts ADD COLUMN method_ok INTEGER")
+        if "verdict" not in acols:
+            conn.execute("ALTER TABLE attempts ADD COLUMN verdict TEXT DEFAULT ''")
         conn.commit()
     # 卡点池与指标表（第五轮审计新增：卡点与验腿指标要有数据实体）
     conn.executescript("""
@@ -192,6 +206,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     answer TEXT,
     result TEXT,
     hint_level INTEGER DEFAULT 0,
+    method TEXT DEFAULT '',
+    method_ok INTEGER,
+    verdict TEXT DEFAULT '',
     created_at TEXT
 );
 CREATE TABLE IF NOT EXISTS mistakes (
@@ -262,7 +279,7 @@ def verify_writes(checks):
     checks: [(描述, SQL, 参数, {列名: 期望值})]；期望字典为空只验行存在。"""
     if not checks:
         return
-    conn = connect()
+    conn = connect_ro()
     try:
         for desc, sql, params, expect in checks:
             row = conn.execute(sql, params).fetchone()
@@ -331,7 +348,82 @@ def get_subjects(conn):
     return {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM subjects")}
 
 
-def upsert_kp(conn, title, subject=None, description=None, status=None, evidence=None):
+def reset_review_due_on_activate(conn, kp_id, old_status, new_status):
+    """预建「未学习」KP 首次转入已学状态时，把从未复习过的排期到期日重置为
+    状态变更次日（2026-12-06 P1-6 ②：防预建树 KP 出生即陈年假逾期）。"""
+    if old_status != "未学习" or new_status not in ("已讲解", "理解待验证", "练习中", "需复习", "已掌握"):
+        return None
+    row = conn.execute("SELECT last_reviewed_at FROM reviews WHERE kp_id = ?", (kp_id,)).fetchone()
+    if not row or (row["last_reviewed_at"] and str(row["last_reviewed_at"]).strip()):
+        return None
+    due = (today() + timedelta(days=1)).isoformat()
+    conn.execute("UPDATE reviews SET next_due_at = ? WHERE kp_id = ?", (due, kp_id))
+    return (f"review_activate {kp_id}", "SELECT * FROM reviews WHERE kp_id = ?", (kp_id,), {"next_due_at": due})
+
+
+def gate_override_path() -> Path:
+    """留门放行审计日志路径：随 LEARN_DB 同目录隔离，每条记录 JSONL 留痕（核心批）。"""
+    return db_path().parent / "gate_overrides.jsonl"
+
+
+def log_gate_override(gate_name: str, kp_id: str, title: str, reason: str):
+    """留门放行全程留痕：追加 JSONL 并立即回读核对，失败大声退出。"""
+    p = gate_override_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    entry = {
+        "ts": now_str(),
+        "gate": gate_name,
+        "kp_id": kp_id or "",
+        "title": title or "",
+        "reason": reason.strip(),
+    }
+    line = json.dumps(entry, ensure_ascii=False)
+    with open(p, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not lines or json.loads(lines[-1]) != entry:
+        fail(f"留门放行留痕回读失败: {p}")
+    print(f"[留痕] {gate_name} 已放行并留痕（{kp_id or title}：{reason.strip()}）")
+
+
+def has_block_checklist_for_kp(kp_title: str) -> bool:
+    """检查是否存在覆盖该 KP 的块清单（焊死 未学习 -> 已讲解 跃迁门，核心批）。"""
+    cl_dir = Path(os.environ.get("BLOCK_CHECKLIST_DIR") or (BASE / "data" / "block_checklists"))
+    if not cl_dir.exists():
+        return False
+    for f in sorted(cl_dir.glob("*.md")):
+        try:
+            text = f.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        has_date = False
+        fkps = []
+        for ln in text.splitlines():
+            if ln.startswith("日期：") and len(ln[len("日期："):].strip()) == 10:
+                has_date = True
+            elif ln.startswith("KP："):
+                fkps = [t.strip() for t in ln[len("KP："):].split("|") if t.strip()]
+        if has_date and kp_title in fkps:
+            return True
+    return False
+
+
+def enforce_checklist_on_activate(kp_id: str, title: str, old_status: str, new_status: str, override_reason=None):
+    """未学习 -> 已讲解 必须先有块清单覆盖；无清单默认拒绝，传 override_reason 留痕后放行。"""
+    if old_status != "未学习" or new_status != "已讲解":
+        return
+    if has_block_checklist_for_kp(title):
+        return
+    if isinstance(override_reason, str) and override_reason.strip():
+        log_gate_override("checklist_activate", kp_id, title, override_reason)
+        return
+    fail(f"KP「{title}」尚无块清单覆盖，禁止从「未学习」转为「已讲解」"
+         f"（先跑 block_checklist.py pull 拉清单；若 Ben 亲自放行请传 override_reason 留痕）")
+
+
+def upsert_kp(conn, title, subject=None, description=None, status=None, evidence=None, checks_out=None, override_reason=None):
     row = conn.execute("SELECT * FROM knowledge_points WHERE title = ?", (title,)).fetchone()
     ts = now_str()
     subjects = get_subjects(conn)
@@ -339,11 +431,14 @@ def upsert_kp(conn, title, subject=None, description=None, status=None, evidence
         check_event_status(status)
     if row:
         kp_id = row["kp_id"]
+        old_status = row["status"]
         if subject is not None:
             if subject not in subjects:
                 fail(f"未注册的学科: {subject}（已注册: {', '.join(subjects)}）")
             if subject != row["subject"]:
                 fail(f"标题已存在且学科不一致: 「{title}」记在 {row['subject']} 名下，不能改记到 {subject}")
+        if status is not None:
+            enforce_checklist_on_activate(kp_id, title, old_status, status, override_reason=override_reason)
         fields, vals = [], []
         if description is not None:
             fields.append("description = ?"); vals.append(description)
@@ -354,6 +449,10 @@ def upsert_kp(conn, title, subject=None, description=None, status=None, evidence
         if fields:
             fields.append("updated_at = ?"); vals.append(ts)
             conn.execute(f"UPDATE knowledge_points SET {', '.join(fields)} WHERE kp_id = ?", vals + [kp_id])
+        if status is not None:
+            act_chk = reset_review_due_on_activate(conn, kp_id, old_status, status)
+            if act_chk and checks_out is not None:
+                checks_out.append(act_chk)
         return kp_id
     if not subject:
         fail("新建 KP 必须显式给 subject（不许默认记进高数；已注册: " + ", ".join(subjects) + "）")
@@ -363,6 +462,8 @@ def upsert_kp(conn, title, subject=None, description=None, status=None, evidence
     if conn.execute("SELECT 1 FROM knowledge_points WHERE kp_id = ?", (kp_id,)).fetchone():
         # 标题 MD5 前 10 位撞上别的标题：加随机后缀，不许主键冲突裸崩（审计 K12）
         kp_id = kp_id + "_" + uuid.uuid4().hex[:6]
+    if status == "已讲解":
+        enforce_checklist_on_activate(kp_id, title, "未学习", status, override_reason=override_reason)
     conn.execute(
         "INSERT INTO knowledge_points(kp_id, title, subject, description, status, evidence, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?)",
         (kp_id, title, subject, description or "", status or "未学习", evidence or "", ts, ts),
@@ -407,7 +508,7 @@ def gen_auto_id(conn, table, id_col, prefix):
     _auto_id_seq[0] += 1
     seq = _auto_id_seq[0]
     while True:
-        cand = f"{prefix}{datetime.now().strftime('%Y%m%d%H%M%S%f')}_{seq:04d}"
+        cand = f"{prefix}{datetime.now(TZ).strftime('%Y%m%d%H%M%S%f')}_{seq:04d}"
         if conn.execute(f"SELECT 1 FROM {table} WHERE {id_col} = ?", (cand,)).fetchone() is None:
             return cand
         seq += 1
@@ -432,7 +533,8 @@ def handle_event(conn, ev):
         if status is not None:
             check_event_status(status)
         kp_id = upsert_kp(conn, title, subject=ev.get("subject"),
-                          description=ev.get("description"), status=status, evidence=ev.get("evidence"))
+                          description=ev.get("description"), status=status, evidence=ev.get("evidence"),
+                          checks_out=checks, override_reason=ev.get("override_reason"))
         expect = {"title": title}
         if ev.get("description") is not None:
             expect["description"] = ev["description"]
@@ -464,10 +566,21 @@ def handle_event(conn, ev):
             return
         kp_id = ev.get("kp_id")
         if kp_id:
-            require_kp(conn, kp_id)
+            kp = require_kp(conn, kp_id)
+            if kp["status"] == "未学习":
+                ovr = ev.get("override_reason")
+                if isinstance(ovr, str) and ovr.strip():
+                    log_gate_override("attempt_unlearned_kp", kp_id, kp["title"], ovr)
+                else:
+                    fail(f"KP「{kp['title']}」当前仍为「未学习」，禁止直接记 attempt"
+                         f"（先拉块清单并转为已讲解；若 Ben 亲自放行请传 override_reason 留痕）")
             init_review(conn, kp_id)
         if ev.get("result") not in ("right", "wrong"):
             fail("attempt 的 result 必须为 right / wrong")
+        verdict = ev.get("verdict")
+        if not isinstance(verdict, str) or not verdict.strip():
+            fail("attempt 必须带非空当场判定 verdict（核心批：判定门合并进 attempt，不许抢跑无判定落账）")
+        verdict_clean = verdict.strip()
         try:
             hl = int(ev.get("hint_level", 0))
         except (TypeError, ValueError):
@@ -483,13 +596,13 @@ def handle_event(conn, ev):
             # 字符串 "false" 是真值、旧写法会记成 1（选对了），方法选择记录直接失真（审计 K8）
             fail("attempt 的 method_ok 只认 true/false 或 0/1")
         eid_final = eid or gen_auto_id(conn, "attempts", "event_id", "att_")
-        conn.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+        conn.execute("INSERT INTO attempts(event_id, kp_id, question, answer, result, hint_level, method, method_ok, verdict, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
                      (eid_final,
                       kp_id, ev.get("question", ""), ev.get("answer", ""), ev.get("result"),
-                      hl, ev.get("method", ""), mo, ts))
+                      hl, ev.get("method", ""), mo, verdict_clean, ts))
         checks.append((f"attempt {eid_final}", "SELECT * FROM attempts WHERE event_id = ?", (eid_final,),
-                       {"result": ev.get("result")}))
-        print(f"[ok] attempt 已记录（{eid_final}{'，自动编号' if not eid else ''}）")
+                       {"result": ev.get("result"), "verdict": verdict_clean}))
+        print(f"[ok] attempt 已记录（{eid_final}{'，自动编号' if not eid else ''}，判定：{verdict_clean}）")
     elif etype == "mistake":
         eid = ev.get("event_id")
         if eid and event_exists(conn, "mistakes", eid):
@@ -552,6 +665,27 @@ def handle_event(conn, ev):
                 fail("review 需提供 rating，或 result(pass/fail)+hint_level")
             rating = 1 if result0 == "fail" else (2 if hl > 0 else 3)
         result = "fail" if rating == 1 else "pass"
+        # 短窗同内容双写防重（2026-12-06 P1-6 ③）：10 秒内同 KP、同 rating、同 hint_level
+        # 的重复提交视作幂等重试跳过（不重复改 FSRS 排期、不重复记流水、不虚加 streak）；
+        # 不同 rating（如 G24 同秒先评 3 再评 1）或传 force=true 照常放行。
+        if not ev.get("force"):
+            has_re = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_events'"
+            ).fetchone()
+            if has_re:
+                prev_re = conn.execute(
+                    "SELECT rating, hint_level, created_at FROM review_events "
+                    "WHERE kp_id = ? ORDER BY id DESC LIMIT 1", (kp_id,)
+                ).fetchone()
+                if prev_re and prev_re["rating"] == rating and prev_re["hint_level"] == hl:
+                    try:
+                        prev_dt = datetime.strptime(prev_re["created_at"], "%Y-%m-%d %H:%M:%S")
+                        cur_dt = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+                        if 0 <= (cur_dt - prev_dt).total_seconds() <= 10:
+                            print(f"[跳过] review {kp_id} 10 秒内已有相同评分 {rating}，防重复提交（不重复改排期、不重复写流水）")
+                            return []
+                    except ValueError:
+                        pass
         # FSRS 排期
         try:
             fsrs = load_fsrs()
@@ -596,6 +730,8 @@ def handle_event(conn, ev):
                        (ins_cur.lastrowid,), {"rating": rating, "result": result}))
         if kp["status"] == "已掌握" and result == "fail":
             conn.execute("UPDATE knowledge_points SET status='需复习', updated_at=? WHERE kp_id=?", (ts, kp_id))
+            checks.append((f"review_downgrade {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?",
+                           (kp_id,), {"status": "需复习"}))
             print(f"[ok] review 已记录（{RATING_LABELS[rating]}，FSRS）；{kp['title']} 由已掌握自动降级为需复习；下次到期 {due}")
         else:
             print(f"[ok] review 已记录（{RATING_LABELS[rating]}，FSRS）；下次到期 {due}")
@@ -603,13 +739,17 @@ def handle_event(conn, ev):
         kp_id = ev.get("kp_id")
         if not kp_id:
             fail("mastery 事件缺 kp_id")
-        require_kp(conn, kp_id)
+        kp = require_kp(conn, kp_id)
         status = ev.get("status")
         check_event_status(status)
+        enforce_checklist_on_activate(kp_id, kp["title"], kp["status"], status, override_reason=ev.get("override_reason"))
         conn.execute("UPDATE knowledge_points SET status=?, evidence=?, updated_at=? WHERE kp_id=?",
                      (status, ev.get("evidence", ""), ts, kp_id))
         checks.append((f"mastery {kp_id}", "SELECT * FROM knowledge_points WHERE kp_id = ?", (kp_id,),
                        {"status": status, "evidence": ev.get("evidence", "")}))
+        act_chk = reset_review_due_on_activate(conn, kp_id, kp["status"], status)
+        if act_chk:
+            checks.append(act_chk)
         print(f"[ok] mastery {kp_id} -> {status}")
     elif etype == "stuck":
         title = ev.get("title")
@@ -653,6 +793,24 @@ def handle_event(conn, ev):
             fail("stuck-update 的 status 必须为 open/rechecking/closed/downgraded")
         # 流转时清掉对侧残留字段，不许出现「已关闭还挂着复验日」这类自相矛盾的行（审计 K6）
         if status == "closed":
+            if row["kp_id"]:
+                has_re = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_events'"
+                ).fetchone()
+                passed_re = None
+                if has_re:
+                    passed_re = conn.execute(
+                        "SELECT id FROM review_events WHERE kp_id = ? AND result = 'pass' "
+                        "AND created_at >= ? LIMIT 1",
+                        (row["kp_id"], row["created_at"] or "")
+                    ).fetchone()
+                if not passed_re:
+                    ovr = ev.get("override_reason")
+                    if isinstance(ovr, str) and ovr.strip():
+                        log_gate_override("stuck_close_no_review", row["kp_id"], row["title"], ovr)
+                    else:
+                        fail(f"卡点 {sid}（{row['kp_id']}）尚无入池后通过的 review_events 复验流水，禁止直接 closed"
+                             f"（先跑 review 复验；若 Ben 亲自放行请传 override_reason 留痕）")
             closed_at, recheck_at = ts, None
         elif status == "open":
             closed_at, recheck_at = None, ev.get("recheck_at")
@@ -778,7 +936,7 @@ def due_rows(conn, limit=None):
 
 def cmd_due(args):
     n = parse_n(args, default=5)
-    conn = connect()
+    conn = connect_ro()
     rows = due_rows(conn, limit=n)
     if not rows:
         print("今天没有到期复习。")
@@ -791,7 +949,7 @@ def cmd_due(args):
 
 def cmd_brief(args):
     n = parse_n(args, default=5)
-    conn = connect()
+    conn = connect_ro()
     kp_count = conn.execute("SELECT COUNT(*) c FROM knowledge_points WHERE status != ?", (ARCHIVED,)).fetchone()["c"]
     archived_count = conn.execute("SELECT COUNT(*) c FROM knowledge_points WHERE status = ?", (ARCHIVED,)).fetchone()["c"]
     sess_count = conn.execute("SELECT COUNT(*) c FROM sessions").fetchone()["c"]
@@ -892,7 +1050,7 @@ def build_snapshot(conn) -> str:
 
 
 def cmd_snap():
-    conn = connect()
+    conn = connect_ro()
     text = build_snapshot(conn)
     sp = snap_path()
     sp.parent.mkdir(parents=True, exist_ok=True)
@@ -906,7 +1064,7 @@ def cmd_selfcheck():
     p = db_path()
     if not p.exists():
         fail("数据库不存在，先跑 learn.py init")
-    conn = connect()
+    conn = connect_ro()
     tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     need = {"subjects", "knowledge_points", "sessions", "attempts", "mistakes", "reviews", "stuck_points", "metrics"}
     missing = need - tables
