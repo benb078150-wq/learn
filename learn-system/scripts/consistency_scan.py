@@ -26,7 +26,11 @@ BASE = Path(__file__).resolve().parent.parent  # learn-system/
 HOME = Path.home()
 TZ = ZoneInfo("Asia/Shanghai")
 DRIFT_LOG = BASE / "data" / "drift_log.json"
-MEMORY_MD = HOME / "MEMORY.md"
+def _pick(dsh_path, home_path):
+    """本机 DSH 布局（BASE.parent/memory）优先，缺则回落到 ~。
+    回归夹具会把 cs.HOME 指向隔离目录，那里只放 AGENTS.md，故缺文件时必须回落。"""
+    return dsh_path if dsh_path.exists() else home_path
+MEMORY_MD = _pick(BASE.parent / "memory" / "MEMORY.md", HOME / "MEMORY.md")
 
 # 扫描范围：规则类活文件。排除 .bak、审计/存档类历史文件（那里出现旧口径是记录，不是口径）。
 # 2026-12-01 第 0 步 A/B 复测补漏：原范围只有 learn＋两条腿协议，vocab-session 等
@@ -43,16 +47,16 @@ for d in [HOME / "workspace/custom-skills/learn",
     if not d.exists():
         fail(f"技能目录不存在: {d}")
     SCAN_FILES += [p for p in d.rglob("*.md") if ".bak" not in p.name]
-SCAN_FILES += [HOME / "AGENTS.md"]
+SCAN_FILES += [BASE.parent / "memory" / "AGENTS.md"]
 # 仓库根 README 在活机上位于暂存区、在骨架仓克隆上位于 BASE.parent/README.md；
 # 支持 SCAN_README_PATH 覆盖，默认按存在性依次回落（2026-12-06 P1-3）
 def _readme_scan_path() -> Path:
     if os.environ.get("SCAN_README_PATH"):
         return Path(os.environ["SCAN_README_PATH"])
-    for cand in (BASE.parent / "README.md", HOME / "workspace/github-upload-staging/learn-/README.md"):
+    for cand in (BASE.parent / "README.md", BASE.parent / "learn-README.md"):
         if cand.exists():
             return cand
-    return HOME / "workspace/github-upload-staging/learn-/README.md"
+    return BASE.parent / "README.md"
 
 
 SCAN_FILES += [_readme_scan_path()]
@@ -187,7 +191,7 @@ def check_rule_budget() -> str:
     基线 19 条 = 2026-12-01 设预算当天的实测数（含当天第二批补的三条）。
     「被违反 ≥2 次自动进晋升待办」「90 天没引用进复核」靠周三人工漂移计数承接，
     本函数只管条数这一件可数的事。"""
-    agents = HOME / "AGENTS.md"
+    agents = _pick(BASE.parent / "memory" / "AGENTS.md", HOME / "AGENTS.md")
     try:
         count = sum(1 for ln in agents.read_text(encoding="utf-8").splitlines()
                     if ln.startswith("- "))
