@@ -8,8 +8,14 @@ learn.py — 个人学习系统唯一写入口（按 learn 插件契约在本机
 历史保留不删；归档前的状态记入 archive_log 表，unarchive 按记录恢复（无记录则恢复为需复习）。
 环境变量: LEARN_DB（数据库路径）, LEARN_SNAP（快照路径）— 演练时必须指向临时目录。
 排期引擎: FSRS-6（open-spaced-repetition/py-fsrs，装在本目录 .venv），目标记忆率 0.9，
-已关闭分钟级 learning steps（知识点复习按天计）。review 事件可用 rating(1-4) 或旧的
-result+hint_level（自动映射: fail→Again, pass+提示→Hard, pass 无提示→Good）。
+已关闭分钟级 learning steps（知识点复习按天计），间隔封顶 14 天（与章节轮巡上限一致）。
+KP 侧 FSRS 定位（Ben 2026-12-08 批准）：只记账＋出分诊信号，不单独排期——attempt 的
+对错与 review 的过/不过都映射成评分喂卡（attempt: wrong→Again、right+提示→Hard、
+right 无提示→Good；review: rating 直用，或 result+hint_level 映射: fail→Again、
+pass+提示→Hard、pass 无提示→Good），卡的 stability/difficulty 随真实作答长；
+到期队列成员仍由 next_due_at 与 KP 状态口径决定（due_rows），队列内按 FSRS 预测
+保持率 R 升序分诊、无真实评分数据的排尾。review 事件可用 rating(1-4) 或旧的
+result+hint_level（映射同上）。
 退出码: 0 成功（含 [跳过] 幂等）; 1 失败，原因在 stderr 的 [失败] 行; [提示] 走 stderr 不影响退出码。
 """
 import sys, os, json, sqlite3, hashlib, uuid, math, re
@@ -71,12 +77,55 @@ def load_fsrs():
 
 def make_scheduler():
     fsrs = load_fsrs()
-    # 关闭分钟级 learning/relearning steps：知识点复习以天为粒度
-    return fsrs.Scheduler(desired_retention=0.9, learning_steps=(), relearning_steps=())
+    # 关闭分钟级 learning/relearning steps：知识点复习以天为粒度；
+    # 间隔封顶 14 天与协议第十二节章节轮巡上限一致——KP 侧 FSRS 只记账＋出分诊
+    # 信号（Ben 2026-12-08 批准），封顶保证它算出的间隔不出协议的圈。
+    return fsrs.Scheduler(desired_retention=0.9, learning_steps=(), relearning_steps=(),
+                          maximum_interval=14)
 
 
 RATING_LABELS = {1: "Again（忘了）", 2: "Hard（费劲/带提示）", 3: "Good（无提示答对）", 4: "Easy（轻松）"}
 RATING_WORDS = {"again": 1, "hard": 2, "good": 3, "easy": 4}
+
+
+def apply_fsrs_review(conn, kp_id, rating, ts):
+    """把一次评分喂给 KP 的 FSRS 卡并落库（review 与 attempt 共用的一条记账路，
+    Ben 2026-12-08 批准 KP 侧 FSRS 只记账＋出分诊）：读 reviews 行的卡 →
+    review_card → 写回 next_due_at/streak/last_result/last_reviewed_at/fsrs_card。
+    返回 (due, result)。卡 JSON 损坏直接 fail，不许静默重置排期。"""
+    result = "fail" if rating == 1 else "pass"
+    try:
+        fsrs = load_fsrs()
+        scheduler = make_scheduler()
+    except Exception as e:
+        fail(f"FSRS 引擎不可用: {e}（检查 learn-system/.venv 里的 fsrs 包）")
+    row = conn.execute("SELECT * FROM reviews WHERE kp_id = ?", (kp_id,)).fetchone()
+    card = None
+    if row and row["fsrs_card"]:
+        try:
+            card = fsrs.Card.from_json(row["fsrs_card"])
+        except Exception:
+            fail(f"KP {kp_id} 的 FSRS 卡数据损坏，解析失败——先人工检查 reviews.fsrs_card 再继续（不许静默重置排期）")
+    if card is None:
+        if row:
+            hint(f"KP {kp_id} 的 reviews 行存在但 FSRS 卡为空，已按新卡重置排期——请人工核对该 KP 的复习史")
+        card = fsrs.Card()
+    card, _log = scheduler.review_card(card, fsrs.Rating(rating))
+    due_dt = card.due
+    if due_dt.tzinfo is not None:
+        due = due_dt.astimezone(TZ).date().isoformat()
+    else:
+        due = due_dt.date().isoformat()
+    card_json = card.to_json()
+    if row:
+        s_ok = row["streak_ok"] + 1 if result == "pass" else 0
+        s_fail = row["streak_fail"] + 1 if result == "fail" else 0
+        conn.execute("UPDATE reviews SET next_due_at=?, streak_ok=?, streak_fail=?, last_result=?, last_reviewed_at=?, fsrs_card=? WHERE kp_id=?",
+                     (due, s_ok, s_fail, result, ts, card_json, kp_id))
+    else:
+        conn.execute("INSERT INTO reviews(kp_id, next_due_at, streak_ok, streak_fail, last_result, last_reviewed_at, fsrs_card) VALUES(?,?,?,?,?,?,?)",
+                     (kp_id, due, 1 if result == "pass" else 0, 1 if result == "fail" else 0, result, ts, card_json))
+    return due, result
 
 
 def db_path() -> Path:
@@ -727,6 +776,17 @@ def handle_event(conn, ev, pending_overrides=None):
         checks.append((f"attempt {eid_final}", "SELECT * FROM attempts WHERE event_id = ?", (eid_final,),
                        {"result": ev.get("result"), "verdict": verdict_clean}))
         print(f"[ok] attempt 已记录（{eid_final}{'，自动编号' if not eid else ''}，判定：{verdict_clean}）")
+        if kp_id:
+            # KP 侧 FSRS 记账（Ben 2026-12-08 批准）：attempt 的对错就是真实回忆
+            # 事件，映射成评分喂卡——wrong→Again(1)、right 且带提示→Hard(2)、
+            # right 无提示→Good(3)，与 review 的 result+hint_level 映射同口径。
+            # 只记账：不写 review_events（那是卡点复验的正式通道，见 stuck 关闭门）、
+            # 不改 KP 状态（状态迁移仍归 review/mastery/stuck 流程）。
+            fsrs_rating = 1 if ev.get("result") == "wrong" else (2 if hl > 0 else 3)
+            due_a, _res_a = apply_fsrs_review(conn, kp_id, fsrs_rating, ts)
+            checks.append((f"attempt_fsrs {kp_id}", "SELECT * FROM reviews WHERE kp_id = ?", (kp_id,),
+                           {"last_reviewed_at": ts, "next_due_at": due_a}))
+            print(f"[ok] FSRS 记账（{RATING_LABELS[fsrs_rating]}）；下次到期 {due_a}")
     elif etype == "mistake":
         eid = ev.get("event_id")
         if eid and event_exists(conn, "mistakes", eid):
@@ -828,38 +888,8 @@ def handle_event(conn, ev, pending_overrides=None):
                             return []
                     except ValueError:
                         pass
-        # FSRS 排期
-        try:
-            fsrs = load_fsrs()
-            scheduler = make_scheduler()
-        except Exception as e:
-            fail(f"FSRS 引擎不可用: {e}（检查 learn-system/.venv 里的 fsrs 包）")
-        row = conn.execute("SELECT * FROM reviews WHERE kp_id = ?", (kp_id,)).fetchone()
-        card = None
-        if row and row["fsrs_card"]:
-            try:
-                card = fsrs.Card.from_json(row["fsrs_card"])
-            except Exception:
-                fail(f"KP {kp_id} 的 FSRS 卡数据损坏，解析失败——先人工检查 reviews.fsrs_card 再继续（不许静默重置排期）")
-        if card is None:
-            if row:
-                hint(f"KP {kp_id} 的 reviews 行存在但 FSRS 卡为空，已按新卡重置排期——请人工核对该 KP 的复习史")
-            card = fsrs.Card()
-        card, _log = scheduler.review_card(card, fsrs.Rating(rating))
-        due_dt = card.due
-        if TZ and due_dt.tzinfo is not None:
-            due = due_dt.astimezone(TZ).date().isoformat()
-        else:
-            due = due_dt.date().isoformat()
-        card_json = card.to_json()
-        if row:
-            s_ok = row["streak_ok"] + 1 if result == "pass" else 0
-            s_fail = row["streak_fail"] + 1 if result == "fail" else 0
-            conn.execute("UPDATE reviews SET next_due_at=?, streak_ok=?, streak_fail=?, last_result=?, last_reviewed_at=?, fsrs_card=? WHERE kp_id=?",
-                         (due, s_ok, s_fail, result, ts, card_json, kp_id))
-        else:
-            conn.execute("INSERT INTO reviews(kp_id, next_due_at, streak_ok, streak_fail, last_result, last_reviewed_at, fsrs_card) VALUES(?,?,?,?,?,?,?)",
-                         (kp_id, due, 1 if result == "pass" else 0, 1 if result == "fail" else 0, result, ts, card_json))
+        # FSRS 排期（记账路与 attempt 共用 apply_fsrs_review，口径见该函数）
+        due, result = apply_fsrs_review(conn, kp_id, rating, ts)
         conn.execute("CREATE TABLE IF NOT EXISTS review_events (id INTEGER PRIMARY KEY AUTOINCREMENT, kp_id TEXT, rating INTEGER, result TEXT, hint_level INTEGER, created_at TEXT)")
         ins_cur = conn.execute("INSERT INTO review_events(kp_id, rating, result, hint_level, created_at) VALUES(?,?,?,?,?)",
                                (kp_id, rating, result, hl, ts))
@@ -1147,6 +1177,20 @@ def parse_n(args, default=5):
     return n
 
 
+def _card_retrievability(scheduler, fsrs, card_json):
+    """卡有真实评分数据（stability/last_review 已落）时返回当前预测保持率 R；
+    新卡或卡数据不可读返回 None（分诊排序里视为「无数据」排尾）。"""
+    if not card_json:
+        return None
+    try:
+        card = fsrs.Card.from_json(card_json)
+    except Exception:
+        return None
+    if card.stability is None or card.last_review is None:
+        return None
+    return scheduler.get_card_retrievability(card)
+
+
 def due_rows(conn, limit=None):
     t = today().isoformat()
     q = ("SELECT r.*, k.title, k.subject, k.status FROM reviews r "
@@ -1154,6 +1198,24 @@ def due_rows(conn, limit=None):
          "WHERE r.next_due_at <= ? AND k.status IN ('已讲解','理解待验证','练习中','需复习','已掌握') "
          "ORDER BY r.next_due_at ASC")
     rows = conn.execute(q, (t,)).fetchall()
+    # 分诊排序（Ben 2026-12-08 批准）：队列成员口径不变（到期日＋状态，仍由上面
+    # 的查询决定），队列内先按 FSRS 预测保持率 R 升序——快忘透的排前；还没有
+    # 真实评分数据的 KP 排尾、组内仍按到期日升序（与旧序一致）。R 只是排序
+    # 信号，不决定谁进队列。fsrs 不可用时退回纯到期日序并出声，不许静默降级。
+    try:
+        fsrs = load_fsrs()
+        scheduler = make_scheduler()
+    except Exception as e:
+        hint(f"due 分诊排序退回到期日序：FSRS 不可用（{e}）")
+        return rows[:limit] if limit else rows
+
+    def _triage_key(r):
+        R = _card_retrievability(scheduler, fsrs, r["fsrs_card"])
+        if R is None:
+            return (1, 0.0, r["next_due_at"])
+        return (0, R, r["next_due_at"])
+
+    rows = sorted(rows, key=_triage_key)
     return rows[:limit] if limit else rows
 
 

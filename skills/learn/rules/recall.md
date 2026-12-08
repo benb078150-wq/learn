@@ -6,12 +6,17 @@
 
 **回忆失败后不直接给答案**：先给适量提示，再根据表现决定是否重新讲解。
 
-## 间隔复习（FSRS 排期，2026-11-17 升级）
-排期引擎已升级为真正的 **FSRS-6**（open-spaced-repetition/py-fsrs，Anki 同源算法），
-目标记忆率 0.9；知识点复习以天为粒度，已关闭 FSRS 默认的分钟级 learning steps。
-（升级前是简化规则 fail→+1天 / pass→+3天，那已作废；现在可以如实说用的是 FSRS。）
+## 间隔复习（FSRS 记账，2026-11-17 升级、2026-12-08 调整定位）
+排期引擎是 **FSRS-6**（open-spaced-repetition/py-fsrs，Anki 同源算法），
+目标记忆率 0.9；知识点复习以天为粒度，已关闭 FSRS 默认的分钟级 learning steps，间隔封顶 14 天。
+**定位以两条腿协议第五节为准：KP 侧 FSRS 只记账＋出分诊信号、不排期**（本文件不复述口径）。
+（升级前是简化规则 fail→+1天 / pass→+3天，那已作废。）
 
-调用 `learn.py log {"event":"review", ...}` 记录，每次复习给一个四级评分 `rating`：
+落账两条路都会喂卡：`review` 事件（正式复验，下方评分口径），以及 `attempt` 事件——
+做题对错自动映射评分（wrong→Again、right 有提示→Hard、right 无提示→Good），
+落 attempt 时该 KP 的 FSRS 卡与 next_due_at 同步更新，不必另补 review 才记账。
+
+调用 `learn.py log {"event":"review", ...}` 记录复验，每次给一个四级评分 `rating`：
 - 1 Again — 没想起来 / 答错
 - 2 Hard — 想起来了但费劲，或借助了提示
 - 3 Good — 无提示独立答对

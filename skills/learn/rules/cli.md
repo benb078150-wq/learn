@@ -85,7 +85,7 @@ bash 单引号内可安全包含双引号、中文与空格。长 JSON 可先写
 ```
 - `rating`（推荐）: 1 Again / 2 Hard / 3 Good / 4 Easy，也可写英文词 again/hard/good/easy
 - 旧写法仍兼容：`{"result":"fail","hint_level":1}`，映射 fail→Again、pass 有提示→Hard、pass 无提示→Good
-- 排期由 **FSRS-6**（py-fsrs）按该知识点历史计算 next_due_at（目标记忆率 0.9，按天粒度）；FSRS 卡片状态存 reviews.fsrs_card
+- **FSRS-6**（py-fsrs）按该知识点历史计算 next_due_at（目标记忆率 0.9，按天粒度，间隔封顶 14 天）；FSRS 卡片状态存 reviews.fsrs_card。KP 侧定位（只记账＋出分诊信号、不排期）以两条腿协议第五节为准，本文件不复述；attempt 落账同样会喂卡（映射见 rules/recall.md）
 - 已存在的 `kp_id` 走 UPSERT，`streak_ok` / `streak_fail` 自动累加
 - **副作用**：`已掌握` 的知识点复习评 Again → 自动降级为 `需复习`
 

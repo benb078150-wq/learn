@@ -208,13 +208,14 @@ def main() -> int:
             (grad_stuck if ok else closed_no_evidence).append(r)
         graduated = mastered + len(grad_stuck)
 
-        # ---------- KP 到期回炉（口径同 learn.py due_rows） ----------
-        kp_due = lc.execute(
-            "SELECT r.next_due_at, k.title, k.subject FROM reviews r "
-            "JOIN knowledge_points k ON k.kp_id = r.kp_id "
-            "WHERE r.next_due_at <= ? AND k.status IN "
-            "('已讲解','理解待验证','练习中','需复习','已掌握') "
-            "ORDER BY r.next_due_at ASC", (t,)).fetchall()
+        # ---------- KP 到期回炉（直调 learn.py due_rows，成员口径与分诊排序的单一出处） ----------
+        # 2026-12-08 起 due_rows 内含 FSRS 保持率分诊排序（Ben 批准 KP 侧 FSRS
+        # 只记账＋出信号）；本文件不再自维护一份 SQL，防两处口径漂移。
+        import importlib.util
+        _lspec = importlib.util.spec_from_file_location("learn", BASE / "scripts" / "learn.py")
+        _learn = importlib.util.module_from_spec(_lspec)
+        _lspec.loader.exec_module(_learn)
+        kp_due = _learn.due_rows(lc)
 
         # ---------- 默图旧章候选（账面 last_reviewed_at 最早） ----------
         old_chapters = lc.execute(
@@ -472,12 +473,13 @@ def main() -> int:
         out.append(f"  - 待复验项先在开场验收（见开场动作 2），{stagger1}没过的回本格第一个深做。")
     out.append("  深做 1–2 个，分值优先、同权重先旧后新；退出四条验收，没过标半拆。")
     # 格 2 轮换槽
-    out.append(f"格 2 轮换槽：KP 到期回炉 {len(kp_due)} 条（实测｜reviews，口径同 learn.py due；"
+    out.append(f"格 2 轮换槽：KP 到期回炉 {len(kp_due)} 条（实测｜reviews，口径同 learn.py due，"
+               "已按 FSRS 预测保持率分诊排序——快忘透的在前、无真实评分数据的在后；"
                "候选只取学校已讲范围内——有复习流水的都是已学过的，未学习的 KP 不进本格）")
     for r in kp_due[:5]:
         out.append(f"  - [{r['subject']}] {r['title']}（到期 {d(r['next_due_at'])}）")
     if len(kp_due) > 5:
-        out.append(f"  - ……余 {len(kp_due) - 5} 条，开场只列最早 5 条。")
+        out.append(f"  - ……余 {len(kp_due) - 5} 条，开场只列分诊最前 5 条。")
     out.append("  周定额落到今晚的走这一格（见下方周定额节）；卡点为空也不跳过本格。")
     # 章节轮巡（第十二节试行②）：到期项进本格，单晚封顶 3 个
     out.append(f"  章节轮巡：已学 KP {len(rotation_all)} 个（账面；只取学校已讲范围内——状态已讲解/练习中，"

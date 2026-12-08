@@ -13,7 +13,14 @@
                                  只读调用；直接调 today 会写库，见 2026-12-03 盲检 B1）
   vocab.py reveal <word>          查某词释义（回忆后揭晓用）
   vocab.py grade <word> <1-4>     评分：1忘了 2模糊 3想起 4秒答，FSRS 排下次
+                                 评 1 例外：到期日落回当天（Ben 2026-12-08 裁定
+                                 当天回炉），FSRS 参数计算本身不改
   vocab.py grade-rev <word> <1-4> 反向卡（中→英）评分，命令是连字符 grade-rev
+  vocab.py relearn [--date 日期]  只读：列某日「最后一次评分=1」的词（正/反分开），
+                                 散场前回炉复抽用，默认今天
+  vocab.py nails                  只读：钉子户名单——按 (词,方向) 看跨天累计，
+                                 最近毕业点（连续两次评 3）之后评 1 ≥3 次的卡，
+                                 开场置顶处置用（与 relearn 的当日名单别混）
   vocab.py enrich                 从 stdin 读 JSON（单对象或数组）给词配例句与记忆钩子；
                                   不在背词现场跑，收尾时批量跑一次、带超时（2026-12-01 定）
   vocab.py export-week [path]     导出本周数据
@@ -702,6 +709,13 @@ def cmd_grade_rev(word, rating):
         fail(f"{word} 的 FSRS 卡数据损坏，解析失败——请人工检查 vocab.db 再继续（不许静默重置排期）")
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
+    if rating == 1:
+        # 当天回炉（Ben 2026-12-08 裁定）：本调度器 relearning_steps 为空，
+        # 评 1 的 FSRS 到期会落到次日或更晚，散场前抽不回来。只把到期时刻
+        # 拉回评分当下（due 列与卡 JSON 同步落回当天），stability/difficulty
+        # 已由 review_card 按原样算完、一个不动；排期计算用 last_review、
+        # 不用 due 推间隔，故此覆盖不扰动后续 FSRS 数学。
+        card.due = rlog.review_datetime
     due = card.due.astimezone(TZ).date().isoformat()
     card_json = card.to_json()
     con.execute("UPDATE words SET rev_card=?, rev_introduced=1, rev_due=? WHERE word=?",
@@ -739,6 +753,10 @@ def cmd_grade(word, rating):
         fail(f"{word} 的 FSRS 卡数据损坏，解析失败——请人工检查 vocab.db 再继续（不许静默重置排期）")
     prev_state = card.state
     card, rlog = SCHED.review_card(card, Rating(rating))
+    if rating == 1:
+        # 当天回炉（Ben 2026-12-08 裁定）：同 cmd_grade_rev 的处理——
+        # 只把到期时刻拉回评分当下，FSRS 参数计算不动。
+        card.due = rlog.review_datetime
     due = card.due.astimezone(TZ).date().isoformat()
     card_json = card.to_json()
     con.execute("UPDATE words SET fsrs_card=?, introduced=1, due=? WHERE word=?",
@@ -749,6 +767,82 @@ def cmd_grade(word, rating):
     _verify_grade(word.lower(), "fsrs_card", "due", card_json, due, "fwd",
                   rating, int(rlog.review_datetime.timestamp() * 1000))
     print(f"{word} 评分{rating}，下次复习 {due}")
+
+
+def cmd_relearn(date_arg=None):
+    """只读：列出某日回炉名单——该日每个词每个方向「最后一次评分=1」的词，
+    正向/反向分开（散场前回炉复抽用，口径原文见两条腿协议第四节）。
+    以最后一次为准的理由：回炉后改评 3 的词不该再留在名单里，
+    先评 3 后又评 1 的词则必须留在名单里。日期按 Asia/Shanghai 切日，
+    与 review_log 的 review_time（epoch 毫秒）换算对齐。"""
+    if date_arg is None:
+        target = today_local()
+    else:
+        try:
+            target = datetime.strptime(date_arg, "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            fail(f"relearn 的日期要写成 YYYY-MM-DD 真实日期: {date_arg}")
+    con = connect_existing(readonly=True)
+    has_log = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_log'"
+    ).fetchone()
+    if not has_log:
+        con.close()
+        fail("review_log 表不存在：这个词库还没有评分流水，先跑过 grade 再查 relearn")
+    start = datetime.combine(target, datetime.min.time(), TZ)
+    end = start + timedelta(days=1)
+    rows = con.execute(
+        "SELECT word, direction, review_rating FROM review_log "
+        "WHERE review_time>=? AND review_time<? ORDER BY review_time, id",
+        (int(start.timestamp() * 1000), int(end.timestamp() * 1000))).fetchall()
+    con.close()
+    last = {}
+    for w, d, r in rows:
+        last[(w, d)] = r
+    fwd = sorted(w for (w, d), r in last.items() if d == "fwd" and r == 1)
+    rev = sorted(w for (w, d), r in last.items() if d == "rev" and r == 1)
+    print(f"{target.isoformat()} 回炉名单（当日最后一次评分=1，共 {len(fwd) + len(rev)} 个）")
+    print(f"正向（{len(fwd)}）：{'、'.join(fwd) if fwd else '（无）'}")
+    print(f"反向（{len(rev)}）：{'、'.join(rev) if rev else '（无）'}")
+
+
+def cmd_nails():
+    """只读：钉子户名单——跨天累计反复评 1 的卡（口径原文见两条腿协议第四节）。
+    按 (词, 方向) 逐卡看评分历史：以最近一次「连续两次评 3」为毕业点，
+    只统计毕业点之后那一段的评 1 次数（从未毕业的统计全部历史），≥3 次上名单。
+    评 2 是带线索答对、不算裸答，凑不成连续两次评 3，中途评 2 或评 1 都断连胜。
+    与 relearn 划界：relearn 只看某一天的最后一次评分（当日回炉），
+    nails 看的是跨天累计的当前段（反复失败的处置名单）。"""
+    con = connect_existing(readonly=True)
+    has_log = con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_log'"
+    ).fetchone()
+    if not has_log:
+        con.close()
+        fail("review_log 表不存在：这个词库还没有评分流水，先跑过 grade 再查 nails")
+    rows = con.execute(
+        "SELECT word, direction, review_rating, review_time FROM review_log "
+        "ORDER BY review_time, id").fetchall()
+    con.close()
+    cards = {}
+    for w, d, r, t in rows:
+        cards.setdefault((w, d), []).append((r, t))
+    nails = []
+    for (w, d), hist in cards.items():
+        grad = -1
+        for i in range(1, len(hist)):
+            if hist[i][0] == 3 and hist[i - 1][0] == 3:
+                grad = i
+        ones = [t for r, t in hist[grad + 1:] if r == 1]
+        if len(ones) >= 3:
+            last1 = datetime.fromtimestamp(max(ones) / 1000, TZ).date().isoformat()
+            nails.append((w, d, len(ones), last1))
+    nails.sort(key=lambda x: (-x[2], x[0], x[1]))
+    print(f"钉子户名单（最近毕业点后评 1 ≥3 次，共 {len(nails)} 张）")
+    if not nails:
+        print("（无）")
+    for w, d, c, last1 in nails:
+        print(f"- {w}（{'正向' if d == 'fwd' else '反向'}）评 1 ×{c}，最近一次 {last1}")
 
 
 def cmd_export_week(path=None):
@@ -779,7 +873,8 @@ def cmd_export_week(path=None):
 
 
 USAGE = ("用法: vocab.py init | build <wordlist.txt> | stats | today [新词数] | reveal <word> | "
-         "grade <word> <1-4> | grade-rev <word> <1-4> | enrich | export-week [路径] | migrate")
+         "grade <word> <1-4> | grade-rev <word> <1-4> | relearn [--date YYYY-MM-DD] | "
+         "nails | enrich | export-week [路径] | migrate")
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
@@ -810,6 +905,23 @@ if __name__ == "__main__":
             cmd_grade(sys.argv[2], sys.argv[3])
         elif cmd == "grade-rev":
             cmd_grade_rev(sys.argv[2], sys.argv[3])
+        elif cmd == "relearn":
+            d = None
+            args = sys.argv[2:]
+            i = 0
+            while i < len(args):
+                if args[i] == "--date":
+                    if i + 1 >= len(args):
+                        fail("relearn --date 后要跟 YYYY-MM-DD")
+                    d = args[i + 1]
+                    i += 2
+                else:
+                    fail(f"relearn 不认识的参数: {args[i]}（用法: relearn [--date YYYY-MM-DD]）")
+            cmd_relearn(d)
+        elif cmd == "nails":
+            if len(sys.argv) > 2:
+                fail(f"nails 不带参数（用法: vocab.py nails），多了: {' '.join(sys.argv[2:])}")
+            cmd_nails()
         elif cmd == "migrate":
             cmd_migrate()
         elif cmd == "enrich":
