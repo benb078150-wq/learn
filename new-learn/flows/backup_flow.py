@@ -261,7 +261,7 @@ class BackupFlow:
         with tempfile.TemporaryDirectory(prefix="b5_restore_drill_") as tmp:
             tpath = Path(tmp)
             clone_dir = tpath / "restored_repo"
-            subprocess.run(["git", "clone", str(bare), str(clone_dir)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", "-b", "main", str(bare), str(clone_dir)], check=True, capture_output=True)
             restored_events = clone_dir / "events.db"
             if not restored_events.exists():
                 raise BackupFlowError("B5 恢复失败：远端备份中缺少 events.db")

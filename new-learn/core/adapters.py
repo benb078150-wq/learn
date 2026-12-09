@@ -87,9 +87,15 @@ class GitRemoteAdapter:
         bare = self._dir / f"{name}.git"
         if not bare.exists():
             bare.mkdir(parents=True, exist_ok=True)
-            res = subprocess.run(["git", "init", "--bare", str(bare)], capture_output=True, text=True)
+            res = subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], capture_output=True, text=True)
             if res.returncode != 0:
                 raise AdapterFaultError(f"初始化沙箱裸仓失败: {res.stderr}")
+            subprocess.run(
+                ["git", "-C", str(bare), "symbolic-ref", "HEAD", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
         return bare
 
     def ls_remote_head(self, remote_url: str, branch: str = "main") -> str | None:
