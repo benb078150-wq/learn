@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.3",
+  "priority_order": ["提分", "约束", "运维"],
+  "policy": "归属仅在出事时排优先级；使用只计数、只提示，任何冻结或下架必须由 Ben 确认",
+  "components": [
+    {"id": "core.events", "path": "new-learn/core/events.py", "category": "约束", "owner_flow": "system", "description": "单写方只追加事件流水账与合成探针隔离底座"},
+    {"id": "core.projections", "path": "new-learn/core/projections.py", "category": "约束", "owner_flow": "system", "description": "确定性物化投影重建与逐表探针零污染检验"},
+    {"id": "core.gate", "path": "new-learn/core/gate.py", "category": "约束", "owner_flow": "system", "description": "唯一过站盖章机、自报计数与自愈物理禁令"},
+    {"id": "core.handoff", "path": "new-learn/core/handoff.py", "category": "约束", "owner_flow": "system", "description": "跨流/跨对话交接单四态原语"},
+    {"id": "core.upcasters", "path": "new-learn/core/upcasters.py", "category": "运维", "owner_flow": "syschange", "description": "事件版本只升不改与链式向上转换器"},
+    {"id": "core.runtime", "path": "new-learn/core/runtime.py", "category": "运维", "owner_flow": "syschange", "description": "STUDY_ENV=sandbox|prod 物理隔离开关与外部桩"},
+    {"id": "core.clock", "path": "new-learn/core/clock.py", "category": "运维", "owner_flow": "watch", "description": "Asia/Shanghai 时钟与沙箱虚拟时钟"},
+    {"id": "core.flows", "path": "new-learn/core/flows.py", "category": "约束", "owner_flow": "rules", "description": "11条流+新件窗口站点表加载与自愈红线校验"},
+    {"id": "script.check_flow_graph", "path": "new-learn/scripts/check_flow_graph.py", "category": "约束", "owner_flow": "syschange", "description": "站图5项静态检查与69站只减不增红线门"},
+    {"id": "script.migrate_from_legacy", "path": "new-learn/scripts/migrate_from_legacy.py", "category": "运维", "owner_flow": "syschange", "description": "两库+词频+OCR幂等全量/增量搬运脚本"},
+    {"id": "script.reconcile_migration", "path": "new-learn/scripts/reconcile_migration.py", "category": "约束", "owner_flow": "syschange", "description": "搬运四层数据对账与投影自洽核验"},
+    {"id": "flow.rules", "path": "new-learn/config/flows/rules.json", "category": "约束", "owner_flow": "rules", "description": "流1 规矩流（5站）"},
+    {"id": "flow.vocab", "path": "new-learn/config/flows/vocab.json", "category": "提分", "owner_flow": "vocab", "description": "流2 词流（7站）"},
+    {"id": "flow.kp", "path": "new-learn/config/flows/kp.json", "category": "提分", "owner_flow": "kp", "description": "流3 知识点流（7站）"},
+    {"id": "flow.stuck", "path": "new-learn/config/flows/stuck.json", "category": "提分", "owner_flow": "stuck", "description": "流4 卡点流（6站）"},
+    {"id": "flow.session", "path": "new-learn/config/flows/session.json", "category": "提分", "owner_flow": "session", "description": "流5 学习场次流（6站）"},
+    {"id": "flow.weekly", "path": "new-learn/config/flows/weekly.json", "category": "提分", "owner_flow": "weekly", "description": "流6 周计划流（6站）"},
+    {"id": "flow.materials", "path": "new-learn/config/flows/materials.json", "category": "提分", "owner_flow": "materials", "description": "流7 材料流（6站）"},
+    {"id": "flow.sync", "path": "new-learn/config/flows/sync.json", "category": "运维", "owner_flow": "sync", "description": "流8 同步流（5站）"},
+    {"id": "flow.backup", "path": "new-learn/config/flows/backup.json", "category": "运维", "owner_flow": "backup", "description": "流9 备份流（5站）"},
+    {"id": "flow.watch", "path": "new-learn/config/flows/watch.json", "category": "约束", "owner_flow": "watch", "description": "流10 盯守流（6站）"},
+    {"id": "flow.syschange", "path": "new-learn/config/flows/syschange.json", "category": "运维", "owner_flow": "syschange", "description": "流11 修系统流（6站）"},
+    {"id": "flow.intake", "path": "new-learn/config/flows/intake.json", "category": "约束", "owner_flow": "intake", "description": "附加入口 新件窗口（4站）"}
+  ]
+}

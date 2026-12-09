@@ -1,0 +1,201 @@
+{
+  "flow_id": "rules",
+  "name": "规矩流",
+  "block": "constitution",
+  "version": 1,
+  "entry_stations": ["R1"],
+  "stations": [
+    {
+      "station_id": "R1",
+      "name": "提案立项",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "主聊天提出改规矩/改定额/立新试行；或流6复盘/流10盯守发来交接单",
+      "actions": [
+        "登记变更目标与影响流/站点",
+        "登记拟砍掉的旧规矩（满足规则总量只降不升）",
+        "判断是否为纯会话话术偏好变更（session_style_only）"
+      ],
+      "produces_events": ["rule.proposed"],
+      "consumes_events": ["ben.input", "handoff.created", "weekly.review_recorded", "watch.duty_report"],
+      "exit_evidence": [
+        {
+          "key": "rule_proposal_recorded",
+          "kind": "verified",
+          "required_event_type": "rule.proposed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "立项事件含 target_flow、cut_old_rule（或减量说明）、reason"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 72,
+        "action": "向主聊天主动提问「此条规矩提案还改不改？」",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "session_style_only == true", "to": "R4", "kind": "branch"},
+        {"when": "else", "to": "R2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "R2",
+      "name": "内容质量与大纲审查",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "R1放行凭证齐备",
+      "actions": [
+        "核对是否越出山东专升本大纲边界（超纲不展开）",
+        "核对与现行站点表/协议有无冲突、是否违反单一出处"
+      ],
+      "produces_events": ["rule.quality_reviewed"],
+      "consumes_events": ["rule.proposed"],
+      "exit_evidence": [
+        {
+          "key": "syllabus_and_single_source_pass",
+          "kind": "verified",
+          "required_event_type": "rule.quality_reviewed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "校验 syllabus_in_scope==true、conflict_check==pass、single_source_ok==true"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 48,
+        "action": "推送审查卡点摘要到主聊天",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "out_of_syllabus_or_conflict", "to": "R1", "kind": "loop"},
+        {"when": "review_passed", "to": "R3", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "R3",
+      "name": "站点表编译与一致核验",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "R2放行",
+      "actions": [
+        "更新唯一真源（站点表JSON/参数真源，含流10固定阈值+宽限期数值与预留SLO字段）",
+        "由编译器生成人读协议指针版与Notion定额段",
+        "跑全仓一致性严格扫描与站图5项静态检查",
+        "硬校验规则预算<=cap且站数只减不增（任何新增站必须先走新件窗口）"
+      ],
+      "produces_events": ["rule.compiled_and_verified"],
+      "consumes_events": ["rule.quality_reviewed"],
+      "exit_evidence": [
+        {
+          "key": "compile_and_graph_check_pass",
+          "kind": "verified",
+          "required_event_type": "rule.compiled_and_verified",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "站点表Schema合法、一致性扫描exit 0、规则预算<=cap、总站数<=69且未绕过新件窗口"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 24,
+        "action": "报警提示编译或一致性失败点",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "consistency_or_budget_or_station_cap_failed", "to": "R1", "kind": "loop"},
+        {"when": "needs_new_station_via_intake", "to": "handoff:intake:N1", "kind": "branch"},
+        {"when": "compiled_ok", "to": "R4", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "R4",
+      "name": "Ben拍板生效",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "R3放行（或R1纯话术变更直入）",
+      "actions": [
+        "向Ben展示diff（加了什么/砍了什么/改了哪站）",
+        "等待Ben一键确认并递增rule_version、计算逐节SHA256发布",
+        "自动向目标流发送签收交接单"
+      ],
+      "produces_events": ["rule.published", "rule.rejected", "handoff.created"],
+      "consumes_events": ["rule.compiled_and_verified", "rule.proposed", "ben.approved"],
+      "exit_evidence": [
+        {
+          "key": "ben_confirm_approval",
+          "kind": "self_report",
+          "required_event_type": "ben.approved",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "[自报·Ben确认] 本项天生无第二客观来源，交叉核对不覆盖"
+        },
+        {
+          "key": "rule_published_event",
+          "kind": "verified",
+          "required_event_type": "rule.published",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "递增rule_version与逐节SHA256发布事件落盘"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 72,
+        "action": "主聊天温和轻问一次，不催不自动生效",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "ben_rejected", "to": "END", "kind": "branch"},
+        {"when": "ben_approved", "to": "R5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "R5",
+      "name": "专场签收与首例激活",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "R4生效事件落盘并已向目标流发交接单",
+      "actions": [
+        "目标流下次进站自动拉取新rule_version校验哈希并签收",
+        "挂设首例账面探针（或纯签收探针）核验激活",
+        "已激活后若连续2次对账探针破功则标regressed发回流6/主聊天"
+      ],
+      "produces_events": ["rule.activated", "rule.regressed"],
+      "consumes_events": ["rule.published", "handoff.acked", "handoff.fulfilled", "session.closed_audit"],
+      "exit_evidence": [
+        {
+          "key": "target_handoff_acked",
+          "kind": "verified",
+          "required_event_type": "handoff.acked",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "目标流完成哈希校验与交接单签收"
+        },
+        {
+          "key": "first_live_evidence_activated",
+          "kind": "verified",
+          "required_event_type": "rule.activated",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "探针查到真实账面首例激活证据"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 168,
+        "action": "生效后>7天（周任务14天）无首例证据 -> 流10发「死规矩未激活」红灯警报",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "regressed_twice", "to": "handoff:weekly:W5", "kind": "loop"},
+        {"when": "activated", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    }
+  ]
+}

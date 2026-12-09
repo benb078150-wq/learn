@@ -1,0 +1,275 @@
+{
+  "flow_id": "vocab",
+  "name": "词流",
+  "block": "learning",
+  "version": 1,
+  "entry_stations": ["V1", "V2"],
+  "stations": [
+    {
+      "station_id": "V1",
+      "name": "词表入库与分层",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "新词导入或2021-2026英语真题原卷词频重算触发",
+      "actions": [
+        "按exam_freq_original.csv真题原卷覆盖年数定层（层1>=3年/层2=2年/层3=1年/层4未现）",
+        "配ECDICT释义并初始化正反FSRS-6卡（保留率0.9）",
+        "层4未现层标rev_eligible=false（永不进V7反向拼写）"
+      ],
+      "produces_events": ["vocab.word_upserted"],
+      "consumes_events": ["legacy.migrated", "material.quality_verified"],
+      "exit_evidence": [
+        {
+          "key": "word_initialized",
+          "kind": "verified",
+          "required_event_type": "vocab.word_upserted",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "校验tier∈{1,2,3,4}、释义非空、正反FSRS卡JSON合法、真源层数对账一致"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 1,
+        "action": "建档失败即刻报警（无超时静置）",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "tier_1_to_4_ready", "to": "V2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "V2",
+      "name": "每日队列装配",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "每日背词场开场，或流6 W1配额倒推更新",
+      "actions": [
+        "读最新有效日定额（来自流6配额倒推+温度计裁定，不写死）",
+        "读刹车阀（正向+反向到期负载<=140满额/141-180降8/>180归0）",
+        "锁定当日due/new/rev_due/rev_new（反向新卡<=10且仅层1，排除当日刚抽新词）",
+        "钉子户强制置顶直推V6"
+      ],
+      "produces_events": ["vocab.today_pick_recorded", "vocab.queue_locked"],
+      "consumes_events": ["vocab.word_upserted", "weekly.quota_recomputed", "session.opened"],
+      "exit_evidence": [
+        {
+          "key": "daily_queue_locked",
+          "kind": "verified",
+          "required_event_type": "vocab.queue_locked",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "锁定事件落盘、互斥无双计、新词数<=min(quota,valve)"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 14,
+        "action": "当日21:00仍未锁定且非休息日/省电日 -> 系统来问（遵守课表避让+日上限+if-then）",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "is_nail == true", "to": "V6", "kind": "branch"},
+        {"when": "direction == 'rev'", "to": "V7", "kind": "branch"},
+        {"when": "direction == 'fwd'", "to": "V3", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "V3",
+      "name": "正向裸答与评分",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "词在当日正向队列内（每次仅出1词，禁提前批量reveal）",
+      "actions": [
+        "出英文词限时裸答（工具分离例句与中文防抢先给译文）",
+        "按1-4评分落FSRS事件（弱词带句线索答对封顶2分）",
+        "评分与客观痕迹（答题间隔/线索记录）做交叉核对，有分歧才追问",
+        "评1到期日强制拉回当天"
+      ],
+      "produces_events": ["vocab.graded"],
+      "consumes_events": ["vocab.queue_locked"],
+      "exit_evidence": [
+        {
+          "key": "fwd_grade_logged",
+          "kind": "verified",
+          "required_event_type": "vocab.graded",
+          "cross_checkable": true,
+          "optional": false,
+          "description": "vocab.graded含rating∈{1..4}、direction='fwd'、FSRS新卡回读一致、与客观痕迹无冲突"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 16,
+        "action": "单日锁定词至23:20未评完 -> 未评词顺延次日并入当晚收尾摘要（不破睡眠闸）",
+        "terminal_target": "handoff:session:L4"
+      },
+      "branches": [
+        {"when": "nails_triggered(rating1_since_last_double3 >= 3)", "to": "V6", "kind": "branch"},
+        {"when": "rating == 1", "to": "V4", "kind": "branch"},
+        {"when": "rating == 2 and missing_hook_or_example", "to": "V5", "kind": "branch"},
+        {"when": "tier == 1 and rating >= 3 and rev_not_started", "to": "V7", "kind": "branch"},
+        {"when": "rating >= 3", "to": "V2", "kind": "loop"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "V4",
+      "name": "当天回炉(relearn)",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "V3或V7评1分词自动入站",
+      "actions": [
+        "同场散场前按当日末评=1清单复抽一轮（只回炉一轮，不无限循环）",
+        "同步检查该词是否缺hook/example，缺则分流V5"
+      ],
+      "produces_events": ["vocab.relearn_completed"],
+      "consumes_events": ["vocab.graded"],
+      "exit_evidence": [
+        {
+          "key": "same_day_relearn_done",
+          "kind": "verified",
+          "required_event_type": "vocab.relearn_completed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "当日存在评1之后的复抽事件或场次登记本轮回炉完结"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 6,
+        "action": "背词场尝试收尾时仍有未回炉词 -> L5拦截收尾并列出待抽词单",
+        "terminal_target": "handoff:session:L5"
+      },
+      "branches": [
+        {"when": "missing_hook_or_example", "to": "V5", "kind": "branch"},
+        {"when": "nails_triggered", "to": "V6", "kind": "branch"},
+        {"when": "relearn_passed_or_round_done", "to": "V2", "kind": "loop"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "V5",
+      "name": "弱词例句钩子质检(enrich)",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "V3/V4评1-2分且hook或example为空",
+      "actions": [
+        "现场编例句与记忆钩子暂存事件队列，散场批量落盘",
+        "硬质检：hook非空、example>=5词含目标词、不含中文、不命中空壳模板(This X is good)"
+      ],
+      "produces_events": ["vocab.enriched"],
+      "consumes_events": ["vocab.graded", "vocab.relearn_completed"],
+      "exit_evidence": [
+        {
+          "key": "hook_and_example_quality_pass",
+          "kind": "verified",
+          "required_event_type": "vocab.enriched",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "质检通过且回读一致（空壳/含中文拒收）"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 12,
+        "action": "当日收尾前未补齐 -> L5收尾对账阻断并列缺词清单",
+        "terminal_target": "handoff:session:L5"
+      },
+      "branches": [
+        {"when": "quality_rejected", "to": "V5", "kind": "loop"},
+        {"when": "nails_triggered", "to": "V6", "kind": "branch"},
+        {"when": "enriched_ok", "to": "V2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "V6",
+      "name": "钉子户专项拆解",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "同词同方向自最近一次连续两次评3后累计评1>=3次",
+      "actions": [
+        "每场开场置顶专项拆解：词根拆解+记忆钩子+放进句子+易混词对照辨析",
+        "追踪无提示裸答连胜：仅连续两次评3出站，中途评1或评2断连胜清零"
+      ],
+      "produces_events": ["vocab.nail_session_logged", "vocab.nail_graduated"],
+      "consumes_events": ["vocab.graded", "vocab.enriched", "vocab.queue_locked"],
+      "exit_evidence": [
+        {
+          "key": "nail_breakdown_done",
+          "kind": "verified",
+          "required_event_type": "vocab.nail_session_logged",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "当场专项拆解事件+非空hook/example"
+        },
+        {
+          "key": "double_bare_pass",
+          "kind": "verified",
+          "required_event_type": "vocab.nail_graduated",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "连续两次无提示裸答评3（中途评1/2清零连胜）"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 336,
+        "action": "进V6超过14天未连对两次 -> 流10发高优先级预警并推至流6验腿",
+        "terminal_target": "handoff:weekly:W4"
+      },
+      "branches": [
+        {"when": "double_bare_pass_achieved", "to": "V2", "kind": "main"},
+        {"when": "else", "to": "V6", "kind": "loop"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "V7",
+      "name": "反向拼写闭环(中->英)",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "层1正向已学词(rev_new<=10/天)或到期反向卡（层4永不进V7）",
+      "actions": [
+        "给中文不给首字母，拼英文",
+        "拼错强制「看着写一次+闭卷默写一次」两遍封顶，评分按第一次",
+        "自报与拼写交互客观痕迹交叉核对，有分歧才追问（不做10%随机抽检，预留字段）"
+      ],
+      "produces_events": ["vocab.graded", "vocab.rev_twice_confirmed"],
+      "consumes_events": ["vocab.queue_locked"],
+      "exit_evidence": [
+        {
+          "key": "rev_grade_logged",
+          "kind": "verified",
+          "required_event_type": "vocab.graded",
+          "cross_checkable": true,
+          "optional": false,
+          "description": "vocab.graded（direction='rev'）落盘回读一致"
+        },
+        {
+          "key": "rev_miss_twice_confirm",
+          "kind": "self_report",
+          "required_event_type": "vocab.rev_twice_confirmed",
+          "cross_checkable": true,
+          "optional": true,
+          "description": "[自报·两次收齐] 拼错时必收齐两次拼写确认；有拼写交互客观痕迹，支持分歧追问"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 16,
+        "action": "未清完反向卡顺延晚间场格5，23:20未完顺延次日",
+        "terminal_target": "handoff:session:L3"
+      },
+      "branches": [
+        {"when": "nails_triggered_rev", "to": "V6", "kind": "branch"},
+        {"when": "rating == 1", "to": "V4", "kind": "branch"},
+        {"when": "rating >= 3", "to": "V2", "kind": "loop"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    }
+  ]
+}

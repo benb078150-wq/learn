@@ -1,0 +1,229 @@
+{
+  "flow_id": "session",
+  "name": "学习场次流",
+  "block": "learning",
+  "version": 1,
+  "entry_stations": ["L1"],
+  "stations": [
+    {
+      "station_id": "L1",
+      "name": "开场签收与门控",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "Ben在学习专场发起任一场(evening/vocab/exercise/english)",
+      "actions": [
+        "从盘算规矩与本场清单SHA256对齐当前rule_version",
+        "拉取并置顶全部指向本场的未签收交接单(DEC/TASK/警报)并签收handoff.acked",
+        "晚间场生成只读开场简报并留戳；背词场锁队列拉钉子户；做题场验台账；英语课双门拦截(语法线<6/12禁正式阅读、审题未过禁整篇写作)",
+        "自动加载流7路由到本场的教学材料",
+        "延迟自评校准（设计决定，只录不喂）：先由Ben做前日所学点的延迟把握预测，再复测揭晓写calibration.delta_recorded（攒够>=200对再启用喂入W1）"
+      ],
+      "produces_events": ["session.opened", "handoff.acked", "calibration.delta_recorded"],
+      "consumes_events": ["ben.input", "rule.published", "handoff.created", "material.routed", "material.calendar_updated", "weekly.tasks_dispatched"],
+      "exit_evidence": [
+        {
+          "key": "session_opened_with_hash_and_brief",
+          "kind": "verified",
+          "required_event_type": "session.opened",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "含盘哈希凭证(已重读@ver/sha8)、开场简报留戳、交接单签收回执、延迟校准事件"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 14,
+        "action": "21:30固定时刻先读当周课表/手机日历避开上课与睡眠，未超日上限则发if-then成约问句（实施意图元分析）",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "rest_or_power_save_mode", "to": "L5", "kind": "branch"},
+        {"when": "session_type == 'evening'", "to": "L2", "kind": "main"},
+        {"when": "session_type in ('vocab','exercise','english')", "to": "L3", "kind": "branch"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "L2",
+      "name": "前置默图与目录抽问",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "晚间场L1放行（背词/做题/英语场直跳L3）",
+      "actions": [
+        "合上书默今日新章+最久未碰旧章（拍照即入，对照知识库板书索引只指漏不填答案+三问）",
+        "Ben报今天学校讲了啥（英语除外），按课本目录抽问1点",
+        "默图漏项第2类自动发交接单入流4 S1卡点流"
+      ],
+      "produces_events": ["session.mindmap_checked", "grid_timing.logged", "handoff.created"],
+      "consumes_events": ["session.opened", "material.routed"],
+      "exit_evidence": [
+        {
+          "key": "mindmap_checked_record",
+          "kind": "verified",
+          "required_event_type": "session.mindmap_checked",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "默图计时与查漏记录落盘"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 24,
+        "action": "昨日有学习活动但无默图记录 -> 开场置顶「默图欠账，五格前先补」；状态差走降级版",
+        "terminal_target": "L3"
+      },
+      "branches": [
+        {"when": "mindmap_done_or_degraded", "to": "L3", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "L3",
+      "name": "单元执行与场内门控",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "L1/L2放行",
+      "actions": [
+        "晚间五格(格1卡点->格2轮换->格3混题->格4计算机->格5补词账)换格自动结算grid_timing",
+        "严守判定门（非空verdict一步落账）与判题门（先走题+对台账+过judge_gate留痕）",
+        "状态差/时间紧按砍序砍尾（先砍语文->数学量->英语顺延->计算机减量不减深度->卡点深度永不砍），记skipped:cut",
+        "23:20停笔硬闸自动切L4"
+      ],
+      "produces_events": ["session.unit_executed", "grid_timing.logged", "session.cut_tail_declared"],
+      "consumes_events": ["session.opened", "session.mindmap_checked", "attempt.logged", "vocab.graded"],
+      "exit_evidence": [
+        {
+          "key": "unit_gate_and_grid_timings",
+          "kind": "verified",
+          "required_event_type": "session.unit_executed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "attempt带非空verdict、grid_timing连续落账(含合法skipped)、判题门留痕回执"
+        },
+        {
+          "key": "cut_tail_declaration",
+          "kind": "self_report",
+          "required_event_type": "session.cut_tail_declared",
+          "cross_checkable": true,
+          "optional": true,
+          "description": "[自报·状态砍尾] 状态差砍尾登记；有格计时与场次客观痕迹可交叉核对，分歧才追问"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 1,
+        "action": "单格停滞>45分钟无事件 -> 系统来问是否已换格；23:20到点强制停笔切入L4",
+        "terminal_target": "L4"
+      },
+      "branches": [
+        {"when": "completed_or_sleep_gate_2320", "to": "L4", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "L4",
+      "name": "收尾落账汇总",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "L3完成或触发23:20停笔闸",
+      "actions": [
+        "自动结算当前活跃格，冲刷背词待enrich队列并核对relearn",
+        "仅从当日有数字痕迹的活动(attempts/vocab.graded/grid_timings/material.used)自动生成预填场次草稿，纯线下无痕迹活动不预填",
+        "落盘session与metrics；收尾严禁记录当场主观掌握自评（延迟至次日L1校准）",
+        "触发流1/流2交接单激活探针"
+      ],
+      "produces_events": ["session.logged", "metric.logged", "session.draft_prefilled"],
+      "consumes_events": ["session.unit_executed", "vocab.relearn_completed", "vocab.enriched", "material.used"],
+      "exit_evidence": [
+        {
+          "key": "prefilled_draft_and_session_logged",
+          "kind": "verified",
+          "required_event_type": "session.draft_prefilled",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "预填草稿生成、session与活跃日metrics>=1落盘（不含当场自评）、pending_enrich==0、relearn已清"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 2,
+        "action": "23:30前未进L4但当日已有attempts -> 闹钟扫账触发L5兜底对账并发if-then确认问句",
+        "terminal_target": "L5"
+      },
+      "branches": [
+        {"when": "weak_vocab_unenriched", "to": "handoff:vocab:V5", "kind": "loop"},
+        {"when": "draft_and_logs_ready", "to": "L5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "L5",
+      "name": "收尾对账放行",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "L4放行，或L1休息/省电直入，或每晚23:30闹钟扫账兜底触发",
+      "actions": [
+        "向Ben呈现L4预填草稿（仅覆盖有数字痕迹活动）一键签字确认",
+        "交叉核对仅覆盖有客观痕迹的自报项（明确不覆盖口头复述、Ben确认、越门三类），分歧才按提问规格追问；收尾拒采当场自评",
+        "纯投影断言核对全部硬项：activity_no_session_or_metric/opening_brief_missing/review_events_gap/recheck_overdue/block_checklist/verdict_gap/grid_timing_gap/vocab_weak_unenriched/vocab_relearn_pending/thermo_quota_drift/weekly_quota_mismatch/activity_zero_log",
+        "合法owe逃生口(48h TTL、非豁免活owe上限2条、ben_deferred豁免上限)并自动销账已清零owe"
+      ],
+      "produces_events": ["session.closed_audit", "owe.recorded"],
+      "consumes_events": ["session.draft_prefilled", "session.logged", "metric.logged", "ben.session_draft_signed", "clock.tick"],
+      "exit_evidence": [
+        {
+          "key": "closing_audit_passed",
+          "kind": "verified",
+          "required_event_type": "session.closed_audit",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "Ben预填签字+可核对自报项无未解分歧+全部投影硬项全绿(或合法未过期owe覆盖)"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 1,
+        "action": "存在未覆盖缺项 -> 拦截收尾、列精确修复动作，并在日打扰上限内向主聊天发if-then处置单",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "audit_blocked_with_missing_items", "to": "L4", "kind": "loop"},
+        {"when": "audit_passed_or_valid_owe", "to": "L6", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "L6",
+      "name": "真数摘要归档",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "L5放行",
+      "actions": [
+        "由投影自动填出真实数字（销账数/新词数/连续清账天数/层1进度/顺延项）产出五行摘要",
+        "向流8同步流Y1发同步触发信号"
+      ],
+      "produces_events": ["session.summary_archived", "handoff.created"],
+      "consumes_events": ["session.closed_audit"],
+      "exit_evidence": [
+        {
+          "key": "five_line_real_summary_archived",
+          "kind": "verified",
+          "required_event_type": "session.summary_archived",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "摘要落盘且数字与投影100%一致（禁编数）"
+        }
+      ],
+      "timeout": {
+        "sla_hours": null,
+        "action": "无超时（终态）",
+        "terminal_target": "none"
+      },
+      "branches": [
+        {"when": "archived_and_sync_signaled", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 1.0, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    }
+  ]
+}

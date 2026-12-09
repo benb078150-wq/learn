@@ -1,0 +1,241 @@
+{
+  "flow_id": "watch",
+  "name": "盯守流",
+  "block": "service",
+  "version": 1,
+  "entry_stations": ["D1", "D3", "D4", "D6"],
+  "stations": [
+    {
+      "station_id": "D1",
+      "name": "闹钟扫账、预期事件与合成探针",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "外部时钟周期拉起（每小时/每晚/每12h/每周）",
+      "actions": [
+        "核对16个活机定时任务100%入册（含weekly-muse-backup、seed-source标paused、dagang 2027-02-21自动切26h）",
+        "读预期事件登记簿（带trigger_condition列区分无条件周期与条件触发产出，按真实节奏设周期防稀疏事件误报；条件未满足时不判缺席；切换后头7天收紧宽限）",
+        "无条件或条件已满足而缺席时立即生成expected_event.missing当天报警",
+        "每日注入1条synthetic:true假学习事件走完评分->事件账->投影->核对终点（业务投影物理排除）"
+      ],
+      "produces_events": ["watch.registry_audited", "expected_event.missing", "watch.synthetic_probe_passed"],
+      "consumes_events": [
+        "clock.tick",
+        "sync.stamped",
+        "backup.remote_pushed",
+        "backup.restore_verified",
+        "session.closed_audit",
+        "weekly.quota_recomputed",
+        "weekly.leg_checked",
+        "weekly.review_recorded",
+        "vocab.graded",
+        "kp.review_logged",
+        "metric.logged",
+        "watch.duty_report",
+        "watch.silence_state_updated",
+        "drill.experiment_recorded"
+      ],
+      "exit_evidence": [
+        {
+          "key": "registry_and_expected_events_checked",
+          "kind": "verified",
+          "required_event_type": "watch.registry_audited",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "audit-registry零漏登记、满足条件的预期事件无当天缺席、合法静默窗记skipped_window"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 12,
+        "action": "发现未登记新cron、应产出预期事件缺席或合成探针失败 -> exit 1入D5当天报警",
+        "terminal_target": "D5"
+      },
+      "branches": [
+        {"when": "missing_expected_event_or_probe_fail", "to": "D5", "kind": "branch"},
+        {"when": "audit_ok", "to": "D2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "D2",
+      "name": "站流量与超时扫账",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "D1放行",
+      "actions": [
+        "扫描全部11条流+新件窗口proj_cards的在制堆积(WIP)与停留时长",
+        "执行各站timeout.action：学习链超时严格遵守提问规格（固定+事件时刻不做作息学习；先读当周课表/日历避开上课与睡眠；受每日打扰上限约束；if-then一键成约［实施意图元分析］）",
+        "命中上课/睡眠或超日上限的提问自动并入下次开场清单"
+      ],
+      "produces_events": ["watch.swept", "watch.prompt_queued"],
+      "consumes_events": ["watch.registry_audited", "material.calendar_updated", "handoff.created"],
+      "exit_evidence": [
+        {
+          "key": "wip_and_timeout_swept",
+          "kind": "verified",
+          "required_event_type": "watch.swept",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "watch.swept含各站WIP快照、当周课表避让校验与当日打扰计数"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 12,
+        "action": "扫账自身异常立即入D5报警",
+        "terminal_target": "D5"
+      },
+      "branches": [
+        {"when": "alert_triggered", "to": "D5", "kind": "branch"},
+        {"when": "sweep_clean", "to": "D5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "D3",
+      "name": "履职体检(固定阈值+宽限期)",
+      "auto_heal": false,
+      "poka_yoke_level": "alert",
+      "is_terminal": false,
+      "entry_condition": "每周三+半月复盘触发",
+      "actions": [
+        "按固定阈值+宽限期核对机制履职清单（预留SLO/burn_rate_meta字段暂不启用防低频误报）",
+        "核查9项：单词FSRS回炉与拟合400/1000、KP FSRS喂卡、sessions/metrics/review_events产出、KP已掌握破冰、月度两件、弱词hook/example完整率、知识库14天取用率、自报占比与连报异常(预留抽检字段)、报警可行动率",
+        "偶发缺产出宽限内先入watchlist，越宽限overdue发硬交接单推流6与D5"
+      ],
+      "produces_events": ["watch.duty_report", "handoff.created"],
+      "consumes_events": ["clock.tick", "watch.swept", "session.closed_audit", "material.used"],
+      "exit_evidence": [
+        {
+          "key": "duty_report_persisted",
+          "kind": "verified",
+          "required_event_type": "watch.duty_report",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "产出各机制实测值、healthy/watchlist/overdue判定及预留burn_rate_meta字段"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 192,
+        "action": "履职体检超期未跑 -> 入D5报警",
+        "terminal_target": "D5"
+      },
+      "branches": [
+        {"when": "overdue_detected", "to": "D5", "kind": "branch"},
+        {"when": "all_healthy_or_watchlist", "to": "handoff:weekly:W5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "D4",
+      "name": "断档与省电状态机",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "每晚21:42闹钟触发",
+      "actions": [
+        "只查真实学习事件(attempt/review/vocab.graded，严禁含synthetic与闲聊)+读calendar豁免+rest_days",
+        "严格状态机跃迁：normal -> silent_48h_asked(同轮仅问1次) -> power_save(72h自动切换) -> recovery_d1 -> recovery_d2 -> normal"
+      ],
+      "produces_events": ["watch.silence_state_updated"],
+      "consumes_events": ["clock.tick", "attempt.logged", "vocab.graded", "weekly.stage_switched"],
+      "exit_evidence": [
+        {
+          "key": "silence_state_transition_valid",
+          "kind": "verified",
+          "required_event_type": "watch.silence_state_updated",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "silence_state事件落盘且状态跃迁合法"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 26,
+        "action": "闹钟超26h未跑 -> 入D5 Tier-0报警",
+        "terminal_target": "D5"
+      },
+      "branches": [
+        {"when": "state_checked", "to": "D5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "D5",
+      "name": "报警治理与本地聚合外部死人开关",
+      "auto_heal": true,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "D1-D4或任意流产生警报/心跳聚合信号",
+      "actions": [
+        "报警模板强制写死处置动作（缺处置动作物理拒发）",
+        "每通道每日报警预算（L1<=5条，超限自动合并摘要）",
+        "连续3天无Ben输入自动切降级态，只留最高优先级(提分/Tier-0)报警",
+        "本地聚合全部机制心跳算出缺席清单留本地读，外部只发1个Healthchecks聚合心跳（全绿GET / 缺席或Tier-0连败>=2发POST /fail）"
+      ],
+      "produces_events": ["watch.alert_dispatched", "watch.heartbeat_aggregated"],
+      "consumes_events": [
+        "watch.registry_audited",
+        "expected_event.missing",
+        "watch.swept",
+        "watch.duty_report",
+        "watch.silence_state_updated",
+        "sync.stamped",
+        "backup.remote_pushed",
+        "handoff.created"
+      ],
+      "exit_evidence": [
+        {
+          "key": "aggregated_heartbeat_and_governed_alert",
+          "kind": "verified",
+          "required_event_type": "watch.heartbeat_aggregated",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "处置动作/日预算/降级态校验通过、本地缺席清单落盘、单一聚合外部心跳(或桩)成功"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 15,
+        "action": "整机/网络挂断连不上外部死人开关 -> 外部宽限期（切换头7天收紧，稳态12h+3h）后外部自动发邮件给Ben",
+        "terminal_target": "END"
+      },
+      "branches": [
+        {"when": "dispatched_and_pinged", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.995, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "D6",
+      "name": "演习站(沙箱混沌/生产月度预告)",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "沙箱：持续小剂量定时触发；生产：每月一次预告演习（严禁生产随机注故障）",
+      "actions": [
+        "沙箱混沌演习：立稳态假设清单，从真实故障清单选题小剂量注入，严格只注synthetic:true合成数据，落盘drill.experiment_recorded",
+        "生产预告演习：每月1次提前告知Ben(announced:true)，受控窗口验证L1主聊天+单一聚合Healthchecks /fail真响并清理演习标"
+      ],
+      "produces_events": ["drill.experiment_recorded", "drill.alert_received"],
+      "consumes_events": ["clock.tick", "watch.alert_dispatched"],
+      "exit_evidence": [
+        {
+          "key": "drill_recorded_and_alert_confirmed",
+          "kind": "verified",
+          "required_event_type": "drill.experiment_recorded",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "实验记录与真响回执齐全（生产演习须announced==true）"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 1,
+        "action": "注入后15分钟未收到真响回执 -> 判报警通道失效，切备用通知并开场置顶红灯",
+        "terminal_target": "D5"
+      },
+      "branches": [
+        {"when": "drill_failed_alert_channel", "to": "D5", "kind": "branch"},
+        {"when": "drill_passed", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 720, "burn_rate_threshold": 2.0}
+    }
+  ]
+}

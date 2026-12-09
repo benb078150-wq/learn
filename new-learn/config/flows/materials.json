@@ -1,0 +1,213 @@
+{
+  "flow_id": "materials",
+  "name": "材料流",
+  "block": "service",
+  "version": 1,
+  "entry_stations": ["M1"],
+  "stations": [
+    {
+      "station_id": "M1",
+      "name": "源头入库",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "Ben发照片/PDF/课件/板书/当周课表图，或扫描新资料/真题词频/OCR原卷",
+      "actions": [
+        "存入规范目录，计算文件SHA256，生成材料卡（含科目/来源/入库日）",
+        "当周课表图直接走M1正常入库转为当周日历事件(material.calendar_updated)供提问避让读取，不单列机制"
+      ],
+      "produces_events": ["material.registered", "material.calendar_updated"],
+      "consumes_events": ["ben.input", "legacy.migrated"],
+      "exit_evidence": [
+        {
+          "key": "material_hashed_and_registered",
+          "kind": "verified",
+          "required_event_type": "material.registered",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "文件存在、SHA256落盘、无重复哈希入库"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 1,
+        "action": "拍照模糊/文件损坏 -> 立即提示Ben重拍，不强猜",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "ingested_ok", "to": "M2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "M2",
+      "name": "内容质量与完整度关",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "M1放行",
+      "actions": [
+        "核查山东专升本大纲归属（超纲标出不展开）",
+        "核查页数/图片100%提取可读（缺页未提取锁incomplete）",
+        "提炼要点/逐页索引并定性角色：active_binding/stage_gated/archive_source(含exam_freq_original.csv与data/ocr/2021-2026.txt真源存档)/deprecated"
+      ],
+      "produces_events": ["material.quality_verified"],
+      "consumes_events": ["material.registered"],
+      "exit_evidence": [
+        {
+          "key": "syllabus_complete_and_role_assigned",
+          "kind": "verified",
+          "required_event_type": "material.quality_verified",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "syllabus_checked==true、complete==true(或显式锁incomplete)、role合法、索引指针有效"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 48,
+        "action": "停留incomplete超48h -> 系统来问是否补提取缺页图片",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "role in ('archive_source','deprecated')", "to": "END", "kind": "branch"},
+        {"when": "role in ('active_binding','stage_gated')", "to": "M3", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "M3",
+      "name": "触发器绑定",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "M2放行且role∈{active_binding, stage_gated}",
+      "actions": [
+        "强制绑定至少一个取用钩子：kp_ids / slot / session_type / stage_from",
+        "active_binding缺触发器直接拒收（根治建了不用源头）",
+        "由事件投影自动生成最新知识库索引视图"
+      ],
+      "produces_events": ["material.triggers_bound"],
+      "consumes_events": ["material.quality_verified"],
+      "exit_evidence": [
+        {
+          "key": "nonempty_usage_triggers",
+          "kind": "verified",
+          "required_event_type": "material.triggers_bound",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "至少绑定1个有效触发器且索引投影刷新"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 24,
+        "action": "停在M3未绑触发器>24h -> 向主聊天发提问单补绑",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "triggers_bound", "to": "M4", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "M4",
+      "name": "按需自动路由推送",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "流5开场、流3拉块清单、流6章节轮巡或月度大作文触发时",
+      "actions": [
+        "按当日KP/格位/场次自动反查已绑定材料",
+        "将材料路径与索引页码直接附在对应任务行下方（含已用过20份在轮巡/复测时二次唤出）"
+      ],
+      "produces_events": ["material.routed"],
+      "consumes_events": ["material.triggers_bound", "session.opened", "kp.checklist_pulled", "weekly.tasks_dispatched"],
+      "exit_evidence": [
+        {
+          "key": "material_routed_to_session",
+          "kind": "verified",
+          "required_event_type": "material.routed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "路由交接事件带目标场次与KP落盘"
+        }
+      ],
+      "timeout": {
+        "sla_hours": null,
+        "action": "事件驱动即时推送，无超时",
+        "terminal_target": "none"
+      },
+      "branches": [
+        {"when": "routed_to_target", "to": "M5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "M5",
+      "name": "取用留证与复用记账",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "场内实际读取/引用/按材料出题或查漏",
+      "actions": [
+        "自动写material.used事件（含material_id/session_id/kp_id/section/sha256_8）",
+        "每日积累.md抽完自动记已抽期号防重抽",
+        "路由出去但当场未取用记routed_unused供复盘"
+      ],
+      "produces_events": ["material.used", "material.routed_unused"],
+      "consumes_events": ["material.routed", "session.unit_executed"],
+      "exit_evidence": [
+        {
+          "key": "material_usage_evidenced",
+          "kind": "verified",
+          "required_event_type": "material.used",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "material.used落盘并刷新last_used_at与use_count"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 336,
+        "action": "active_binding连续>=14天零material.used -> 进M6沉睡审计",
+        "terminal_target": "M6"
+      },
+      "branches": [
+        {"when": "reused_in_next_cycle", "to": "M4", "kind": "loop"},
+        {"when": "dormant_14d_audit", "to": "M6", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 336, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "M6",
+      "name": "沉睡审计与出清",
+      "auto_heal": false,
+      "poka_yoke_level": "alert",
+      "is_terminal": true,
+      "entry_condition": "每周巡检/半月复盘扫账发现active_binding且complete==true连续>=14天零取用",
+      "actions": [
+        "发上行单到流6/主聊天，要求Ben三选一：改绑触发器回M3 / 改标stage_gated或archive_source / 标deprecated移入过期存档",
+        "连续2轮复盘未处置保持红标置顶绝不静默消失"
+      ],
+      "produces_events": ["material.dormant_flagged", "material.disposition_done"],
+      "consumes_events": ["material.used", "material.routed_unused", "clock.tick"],
+      "exit_evidence": [
+        {
+          "key": "dormant_disposition_recorded",
+          "kind": "verified",
+          "required_event_type": "material.disposition_done",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "三选一处置结果落盘"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 672,
+        "action": "连续2轮复盘未处置 -> 保持红标置顶提醒流10 D5",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "rebind_triggers", "to": "M3", "kind": "loop"},
+        {"when": "archived_or_deprecated", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 336, "burn_rate_threshold": 2.0}
+    }
+  ]
+}

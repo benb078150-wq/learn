@@ -1,0 +1,51 @@
+{
+  "schema_version": "1.3",
+  "default_env": "sandbox",
+  "timezone": "Asia/Shanghai",
+  "station_count_budget": 69,
+  "rule_cap": 19,
+  "first_7_days_grace_multiplier": 0.5,
+  "switch_blackout_window": {
+    "reason": "二模周避让（v1.3 硬约束：切换点必须赶在二模前完成或推迟到二模后）",
+    "start": "2027-01-11",
+    "end": "2027-01-15",
+    "mock2_dates": ["2027-01-13", "2027-01-14"]
+  },
+  "prompt_policy": {
+    "timing_mode": "fixed_and_event_only",
+    "routine_learning_enabled": false,
+    "calendar_avoidance": {
+      "enabled": true,
+      "source": "weekly_schedule_calendar_events_via_M1",
+      "hardcoded_schedule_forbidden": true,
+      "avoid_windows": ["class", "sleep"]
+    },
+    "daily_interrupt_cap": 3,
+    "phrase_style": "if_then_implementation_intention"
+  },
+  "external_deadman_switch": {
+    "mode": "local_aggregate_single_check",
+    "external_check_count": 1,
+    "sandbox_stub": "stubs/healthchecks.jsonl"
+  },
+  "threshold_granularity_cap": {
+    "max_granularity": "subject_or_question_type",
+    "kp_level_thresholds_forbidden": true,
+    "empirical_basis": "现行 attempts 237 条仅覆盖 34/259 个 KP，KP 层连展示性阈值都不许挂"
+  },
+  "downgraded_reserved_fields": {
+    "burn_rate_meta": {"enabled": false, "note": "履职改用固定阈值+宽限期；字段预留"},
+    "audit_sampled": {"enabled": false, "note": "砍 10% 随机抽检；仅保留有客观痕迹分歧追问"},
+    "audit_passed": {"enabled": false, "note": "砍 10% 随机抽检；字段预留"},
+    "calibration_delta": {"enabled": false, "min_pairs_to_enable": 200, "note": "攒够>=200对再启用喂入W1"},
+    "score_adjustment_ref": {"enabled": false, "note": "成绩事件只记录展示，调整靠半月复盘人工拍"}
+  },
+  "stubs": {
+    "notion_dir": "stubs/notion",
+    "git_remotes_dir": "stubs/remotes",
+    "healthchecks_log": "stubs/healthchecks.jsonl",
+    "exam_site_dir": "stubs/exam_site",
+    "chat_outbox_dir": "stubs/chat_outbox",
+    "mock_clock_file": "clock.json"
+  }
+}

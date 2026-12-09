@@ -1,0 +1,230 @@
+{
+  "flow_id": "stuck",
+  "name": "卡点流",
+  "block": "learning",
+  "version": 1,
+  "entry_stations": ["S1"],
+  "stations": [
+    {
+      "station_id": "S1",
+      "name": "源头入池",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "Ben白天发语音/拍照/关键词；或默图查漏第2类/流3盲判不过发交接单",
+      "actions": [
+        "立即落stuck.upserted(status='open')，关联kp_id与科目并记入池时间戳",
+        "课后主动提问严守提问规格（固定+事件时刻、发问前先读当周课表/日历避开上课与睡眠、日上限、if-then一键成约）",
+        "池子未销数>12软上限时按同章同类合并成专题卡点"
+      ],
+      "produces_events": ["stuck.upserted"],
+      "consumes_events": ["ben.input", "handoff.created", "session.mindmap_checked", "blind_judge.failed", "material.calendar_updated"],
+      "exit_evidence": [
+        {
+          "key": "stuck_persisted",
+          "kind": "verified",
+          "required_event_type": "stuck.upserted",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "title与subject非空落盘回读一致"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 168,
+        "action": "连续7天新增卡点<3条标异常信号写入流6验腿；命中上课/睡眠或超日上限并入晚间开场清单",
+        "terminal_target": "handoff:weekly:W4"
+      },
+      "branches": [
+        {"when": "pooled_open", "to": "S2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "S2",
+      "name": "排期与老化分诊",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "S1入池",
+      "actions": [
+        "按真题分值权重+同权先旧后新排进晚间格1（每晚深做1-2个，深度永不砍）",
+        "入池>7天强制打标「今晚格1必排」；躺满>=10天强制走老化重诊岔路"
+      ],
+      "produces_events": ["stuck.triaged", "stuck.downgraded"],
+      "consumes_events": ["stuck.upserted", "session.opened"],
+      "exit_evidence": [
+        {
+          "key": "stuck_triaged_in_brief",
+          "kind": "verified",
+          "required_event_type": "stuck.triaged",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "开场清单已拉出未销池与超期标牌"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 240,
+        "action": "入池>7天强排格1；满10天禁粗过，强制老化重诊拆分回S1或降级结案",
+        "terminal_target": "S6"
+      },
+      "branches": [
+        {"when": "aged_10d_split", "to": "S1", "kind": "loop"},
+        {"when": "aged_10d_downgraded", "to": "S6", "kind": "branch"},
+        {"when": "scheduled_grid1", "to": "S3", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "S3",
+      "name": "深拆与当晚四关验收",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "S2排入今晚格1",
+      "actions": [
+        "按深度档深拆并过退出四条：合书复述/辨易混/深层变式题(至少改两项)/定2-3天后复测题",
+        "23:20未拆透标「半拆」，锁死明晚格1第一个深做名额"
+      ],
+      "produces_events": ["stuck.deep_done", "stuck.oral_exit_verified", "stuck.half_done"],
+      "consumes_events": ["stuck.triaged", "attempt.logged"],
+      "exit_evidence": [
+        {
+          "key": "variant_attempt_passed",
+          "kind": "verified",
+          "required_event_type": "stuck.deep_done",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "当晚变式attempt(非空verdict/right/hint_level==0)+必填recheck_at(YYYY-MM-DD)"
+        },
+        {
+          "key": "oral_retell_and_contrast",
+          "kind": "self_report",
+          "required_event_type": "stuck.oral_exit_verified",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "[自报·口头复述/辨易混] 天生无第二客观来源，交叉核对不覆盖"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 12,
+        "action": "23:20停笔未拆透 -> 标半拆并锁死明晚格1首席名额",
+        "terminal_target": "S2"
+      },
+      "branches": [
+        {"when": "half_done_sleep_gate", "to": "S3", "kind": "loop"},
+        {"when": "four_exits_passed", "to": "S4", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "S4",
+      "name": "待复验静置(rechecking)",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "S3四关全过且带合法recheck_at",
+      "actions": [
+        "静置等待2-3天延迟窗口（只测延迟保持）",
+        "到达recheck_at当天由闹钟扫账自动推入S5",
+        "同日到期>=2个自动触发错开提示（一场验一个，余者顺延明晚首验）"
+      ],
+      "produces_events": ["stuck.recheck_due"],
+      "consumes_events": ["stuck.deep_done", "clock.tick"],
+      "exit_evidence": [
+        {
+          "key": "recheck_window_reached",
+          "kind": "verified",
+          "required_event_type": "stuck.recheck_due",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "到达recheck_at当天由闹钟扫账签发到期推进事件"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 72,
+        "action": "同日到期>=2触发错开提示；到期自动推进S5",
+        "terminal_target": "S5"
+      },
+      "branches": [
+        {"when": "due_reached", "to": "S5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "S5",
+      "name": "延迟变式复验",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "today >= recheck_at",
+      "actions": [
+        "晚间开场格1之前用新变式题无提示复测",
+        "验证review_events存在入池后>=2天的rating>=3通过流水",
+        "无kp_id时须显式override_reason越门"
+      ],
+      "produces_events": ["stuck.recheck_passed", "stuck.recheck_failed", "stuck.no_kp_overridden"],
+      "consumes_events": ["stuck.recheck_due", "kp.review_logged"],
+      "exit_evidence": [
+        {
+          "key": "delayed_recheck_pass_evidence",
+          "kind": "verified",
+          "required_event_type": "stuck.recheck_passed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "入池后>=2天且rating>=3的review_events通过流水"
+        },
+        {
+          "key": "no_kp_override_reason",
+          "kind": "self_report",
+          "required_event_type": "stuck.no_kp_overridden",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "[自报·越门] 无kp_id卡点关停越门说明；天生无第二来源，交叉核对不覆盖"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 24,
+        "action": "today>recheck_at仍未验 -> L5收尾报recheck_overdue拦截并每天开场置顶",
+        "terminal_target": "handoff:session:L5"
+      },
+      "branches": [
+        {"when": "rating < 3", "to": "S3", "kind": "loop"},
+        {"when": "rating >= 3", "to": "S6", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "S6",
+      "name": "结案毕业/重诊降级",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "S5延迟复验通过(closed)或S2老化重诊降级(downgraded)",
+      "actions": [
+        "置终态；closed且有延迟证据者计入毕业点数（进格3混题池）",
+        "历史只读留档"
+      ],
+      "produces_events": ["stuck.closed"],
+      "consumes_events": ["stuck.recheck_passed", "stuck.downgraded"],
+      "exit_evidence": [
+        {
+          "key": "terminal_closure_verified",
+          "kind": "verified",
+          "required_event_type": "stuck.closed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "终态事件与延迟证据链完整落盘"
+        }
+      ],
+      "timeout": {
+        "sla_hours": null,
+        "action": "无超时（终态留档）",
+        "terminal_target": "none"
+      },
+      "branches": [
+        {"when": "closed_or_downgraded", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 1.0, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    }
+  ]
+}

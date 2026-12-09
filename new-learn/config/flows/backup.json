@@ -1,0 +1,179 @@
+{
+  "flow_id": "backup",
+  "name": "备份流",
+  "block": "service",
+  "version": 1,
+  "entry_stations": ["B1"],
+  "stations": [
+    {
+      "station_id": "B1",
+      "name": "在线一致热备",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "每周三定时触发，或流11 X5大改系统前手动触发",
+      "actions": [
+        "使用SQLite Online Backup API对events.db做热备（严禁直接cp）",
+        "打包站点表、配置真源与知识库索引，保留最近4份滚动归档"
+      ],
+      "produces_events": ["backup.hot_created"],
+      "consumes_events": ["clock.tick", "syschange.release_ready"],
+      "exit_evidence": [
+        {
+          "key": "hot_backup_hashed",
+          "kind": "verified",
+          "required_event_type": "backup.hot_created",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "热备文件非空、SHA256生成、保留4份滚动归档"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 1,
+        "action": "超过10分钟未完成 -> 中止并报警至流10 D5",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "hot_backup_ready", "to": "B2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "B2",
+      "name": "完整性与数额核验",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "B1放行",
+      "actions": [
+        "对热备副本跑PRAGMA integrity_check",
+        "核对events总行数、最新seq与原库完全一致",
+        "任一失败立即中止，绝不拿坏库覆盖远端"
+      ],
+      "produces_events": ["backup.integrity_verified"],
+      "consumes_events": ["backup.hot_created"],
+      "exit_evidence": [
+        {
+          "key": "pragma_ok_and_seq_match",
+          "kind": "verified",
+          "required_event_type": "backup.integrity_verified",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "PRAGMA integrity_check=='ok'且总行数与末条seq零偏差"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 1,
+        "action": "校验失败立即中止入流10 D5 Tier-0报警",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "build_offline_pack", "to": "B3", "kind": "branch"},
+        {"when": "push_remote_repos", "to": "B4", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 1.0, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "B3",
+      "name": "离线降级包生成",
+      "auto_heal": true,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "B2放行",
+      "actions": [
+        "导出未来7天到期词离线包（正反向）并更新降级清单状态",
+        "机械站允许重试1次导出，失败报警但不阻断B4主库推送"
+      ],
+      "produces_events": ["backup.offline_pack_built"],
+      "consumes_events": ["backup.integrity_verified"],
+      "exit_evidence": [
+        {
+          "key": "offline_pack_nonempty",
+          "kind": "verified",
+          "required_event_type": "backup.offline_pack_built",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "离线包非空且词数与投影一致"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 1,
+        "action": "失败报警流10 D5，不阻断B4主库备份",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "offline_pack_ready", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "B4",
+      "name": "异地双仓推送",
+      "auto_heal": true,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "B2放行",
+      "actions": [
+        "推送数据至私有仓learn-data、全量工作区至私有仓muse-backup（沙箱指本地裸仓桩）",
+        "推完用git ls-remote核对远端HEAD SHA==本地HEAD SHA",
+        "网络失败指数退避重试2次；仍失败进Tier-0报警（连败2次打聚合Healthchecks /fail）"
+      ],
+      "produces_events": ["backup.remote_pushed"],
+      "consumes_events": ["backup.integrity_verified"],
+      "exit_evidence": [
+        {
+          "key": "dual_remote_sha_matched",
+          "kind": "verified",
+          "required_event_type": "backup.remote_pushed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "两仓推送exit 0且远端HEAD SHA==本地HEAD SHA"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 2,
+        "action": "重试2次仍失败 -> 流10 D5 Tier-0报警",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "biweekly_restore_drill_due", "to": "B5", "kind": "main"},
+        {"when": "regular_weekly_backup_done", "to": "END", "kind": "branch"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "B5",
+      "name": "周期真恢复演练",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "每2周随半月复盘自动触发，或切前验收触发",
+      "actions": [
+        "在隔离临时目录拉回远端events.db备份完整重建全部proj_*投影表并跑selfcheck",
+        "硬断言「重放后投影全表哈希 == 线上投影哈希」",
+        "先注入跑通1条synthetic:true合成探针（评分->事件账->投影->核对）且逐业务投影零污染后才宣布恢复成功"
+      ],
+      "produces_events": ["backup.restore_verified"],
+      "consumes_events": ["backup.remote_pushed", "clock.tick", "watch.synthetic_probe_passed"],
+      "exit_evidence": [
+        {
+          "key": "restore_hash_and_probe_verified",
+          "kind": "verified",
+          "required_event_type": "backup.restore_verified",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "隔离恢复0错、重放投影哈希==线上投影哈希、合成探针端到端通过"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 360,
+        "action": "超15天无真恢复凭证 -> 流10 D5报警（防天天备份从未恢复）",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "restore_verified", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 360, "burn_rate_threshold": 2.0}
+    }
+  ]
+}

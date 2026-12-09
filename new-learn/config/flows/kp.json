@@ -1,0 +1,262 @@
+{
+  "flow_id": "kp",
+  "name": "知识点流",
+  "block": "learning",
+  "version": 1,
+  "entry_stations": ["K1"],
+  "stations": [
+    {
+      "station_id": "K1",
+      "name": "大纲建档与挂材",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "对照山东专升本大纲新建/修订KP（严禁超纲建档）",
+      "actions": [
+        "登记学科(math/english/computer/chinese)、过字符门标题、初始状态未学习",
+        "初始化KP FSRS记账卡（间隔封顶14天）",
+        "向流7材料流请求挂载关联教学材料"
+      ],
+      "produces_events": ["kp.upserted", "kp.review_state_upserted", "kp.renamed"],
+      "consumes_events": ["legacy.migrated", "rule.published", "material.triggers_bound"],
+      "exit_evidence": [
+        {
+          "key": "kp_created_with_fsrs",
+          "kind": "verified",
+          "required_event_type": "kp.upserted",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "学科合法、标题过字符门、无重复标题、FSRS记账卡初始化成功"
+        }
+      ],
+      "timeout": {
+        "sla_hours": null,
+        "action": "标题写错走kp.renamed事件，禁新建顶替",
+        "terminal_target": "none"
+      },
+      "branches": [
+        {"when": "out_of_syllabus_archive", "to": "K7", "kind": "branch"},
+        {"when": "ready_to_teach", "to": "K2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "K2",
+      "name": "新块拉单(块清单门)",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "K1处于未学习，准备首次开讲该KP",
+      "actions": [
+        "调材料流查对应真题逐题台账拉子项（台账零行则走通用知识点结构兜底）",
+        "自动附带流7路由的关联教学材料",
+        "允许Ben带非空override_reason越门直放K3"
+      ],
+      "produces_events": ["kp.checklist_pulled", "kp.gate_overridden"],
+      "consumes_events": ["kp.upserted", "material.routed"],
+      "exit_evidence": [
+        {
+          "key": "nonempty_block_checklist",
+          "kind": "verified",
+          "required_event_type": "kp.checklist_pulled",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "块清单落盘且子项数>=1（空清单拒过），标注台账或零行兜底来源"
+        },
+        {
+          "key": "ben_override_gate",
+          "kind": "self_report",
+          "required_event_type": "kp.gate_overridden",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "[自报·越门] Ben亲自越门放行带非空override_reason；天生无第二来源，交叉核对不覆盖"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 72,
+        "action": "已拉单超3天未开讲 -> 站流量预警提示清理或顺延",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "checklist_ready_or_overridden", "to": "K3", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "K3",
+      "name": "讲解激活(已讲解)",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "持有K2有效块清单或合法越门留痕",
+      "actions": [
+        "按清单逐项讲透并原子勾选子项",
+        "激活KP为已讲解并重置首次排期为次日",
+        "同一清单连续第3次顺延强制触发Ben三选一(clear/split/drop)"
+      ],
+      "produces_events": ["kp.activated_taught", "kp.checklist_deferred"],
+      "consumes_events": ["kp.checklist_pulled", "kp.gate_overridden", "session.opened"],
+      "exit_evidence": [
+        {
+          "key": "kp_taught_and_checklist_ok",
+          "kind": "verified",
+          "required_event_type": "kp.activated_taught",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "清单全部勾完或合法顺延(defer_until<=today+30d)且KP落盘为已讲解"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 24,
+        "action": "未勾完且无顺延 -> 当晚L5收尾拦截；顺延到期未勾完强制并入下场",
+        "terminal_target": "handoff:session:L5"
+      },
+      "branches": [
+        {"when": "defer_3rd_choice == 'split'", "to": "K2", "kind": "loop"},
+        {"when": "defer_3rd_choice == 'drop'", "to": "K7", "kind": "branch"},
+        {"when": "taught_activated", "to": "K4", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "K4",
+      "name": "练习与理解验证(练习中)",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "K3已激活（严禁未学先考；开考前必亮依据）",
+      "actions": [
+        "做变式题/快问/混题（混题必记method与method_ok），严守判定门（非空verdict）",
+        "每次attempt同步映射喂进KP FSRS记账卡（错->1、提示对->2、独立对->3，封顶14天）",
+        "练习暴露卡壳自动发交接单到流4 S1入池"
+      ],
+      "produces_events": ["attempt.logged", "mistake.logged", "kp.review_state_upserted", "handoff.created"],
+      "consumes_events": ["kp.activated_taught", "session.unit_executed"],
+      "exit_evidence": [
+        {
+          "key": "two_independent_correct_attempts",
+          "kind": "verified",
+          "required_event_type": "attempt.logged",
+          "cross_checkable": false,
+          "optional": false,
+          "description": ">=2次独立无提示(hint_level==0)正确作答带非空verdict且无未关闭关联卡点"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 168,
+        "action": "停留在练习中超7天未盲判 -> 自动进流6每周老KP盲测强制候选队列（根治已掌握为0）",
+        "terminal_target": "handoff:weekly:W2"
+      },
+      "branches": [
+        {"when": "stuck_exposed", "to": "handoff:stuck:S1", "kind": "branch"},
+        {"when": "ready_for_blind_judge", "to": "K5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "K5",
+      "name": "独立盲判验收",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "K4满足>=2次独立检验，或被流6 W2每周老KP盲测强制出队",
+      "actions": [
+        "派独立盲判子agent（只给题目、Ben答案、四条掌握rubric）",
+        "代码级剔除讲解过程、主观判断与任何即时自评字段",
+        "核验四条：无提示回忆/解释条件/独立应用/区分易混"
+      ],
+      "produces_events": ["blind_judge.passed", "blind_judge.failed", "blind_judge.unjudged"],
+      "consumes_events": ["attempt.logged", "weekly.tasks_dispatched"],
+      "exit_evidence": [
+        {
+          "key": "blind_judge_4_rubrics_passed",
+          "kind": "verified",
+          "required_event_type": "blind_judge.passed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "独立盲判回执含4条pass记录、judge_session_id及输入无即时自评断言"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 336,
+        "action": "无法盲判标unjudged严禁升K6；连续2周已掌握零新增 -> 流10报警并向流5强插盲测任务",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "blind_judge_failed", "to": "K4", "kind": "loop"},
+        {"when": "blind_judge_passed", "to": "K6", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "K6",
+      "name": "已掌握维护与延迟复测",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "K5盲判全过",
+      "actions": [
+        "晋升已掌握（计入毕业数，开放进格3混题池）",
+        "随延迟复测与章节轮巡抽测保持；复测评1(Again)降级退回K4"
+      ],
+      "produces_events": ["kp.mastered", "kp.review_logged", "kp.demoted_to_review"],
+      "consumes_events": ["blind_judge.passed", "clock.tick"],
+      "exit_evidence": [
+        {
+          "key": "delayed_review_pass",
+          "kind": "verified",
+          "required_event_type": "kp.review_logged",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "延迟复测通过事件(rating>=3)"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 336,
+        "action": "到期未测 -> 按FSRS预测保持率从低到高排入格2到期回炉队列",
+        "terminal_target": "handoff:session:L1"
+      },
+      "branches": [
+        {"when": "review_rating == 1", "to": "K4", "kind": "loop"},
+        {"when": "archived_by_ben", "to": "K7", "kind": "branch"},
+        {"when": "maintained", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "K7",
+      "name": "归档冻结",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "Ben批准归档（大纲外/不再学）或K3第3次顺延选drop",
+      "actions": [
+        "仅许经kp.archive_logged进入，记原状态入归档日志，退出总数/到期队列/仪表盘",
+        "硬拦截此后一切attempt/review/mastery/rename写入",
+        "解冻须经kp.unarchived按日志恢复原状态"
+      ],
+      "produces_events": ["kp.archive_logged", "kp.unarchived"],
+      "consumes_events": ["ben.approved", "kp.checklist_deferred"],
+      "exit_evidence": [
+        {
+          "key": "archive_log_written",
+          "kind": "verified",
+          "required_event_type": "kp.archive_logged",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "归档日志写入且后续写操作硬拦截生效"
+        }
+      ],
+      "timeout": {
+        "sla_hours": null,
+        "action": "无超时（冻结终态）",
+        "terminal_target": "none"
+      },
+      "branches": [
+        {"when": "unarchived", "to": "K4", "kind": "loop"},
+        {"when": "frozen", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 1.0, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    }
+  ]
+}

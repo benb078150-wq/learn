@@ -1,0 +1,216 @@
+{
+  "flow_id": "syschange",
+  "name": "修系统流",
+  "block": "service",
+  "version": 1,
+  "entry_stations": ["X1"],
+  "stations": [
+    {
+      "station_id": "X1",
+      "name": "改动立项与合同提取",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "Ben批准某项系统改动（或流1规矩变更涉及代码/流12新件转正）",
+      "actions": [
+        "静态分析/grep跑一次影响面合同提取（列出触及的流、站点表、投影表、外部桩与调用契约）",
+        "仅改参数/规矩文本不改代码则不走流11，直转流1 R1"
+      ],
+      "produces_events": ["syschange.contract_extracted"],
+      "consumes_events": ["ben.approved", "handoff.created", "intake.graduated"],
+      "exit_evidence": [
+        {
+          "key": "impact_contract_extracted",
+          "kind": "verified",
+          "required_event_type": "syschange.contract_extracted",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "改动立项单与影响面合同清单落盘"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 72,
+        "action": "停留>72h未开工 -> 提醒主聊天确认是否取消",
+        "terminal_target": "handoff:watch:D2"
+      },
+      "branches": [
+        {"when": "rule_text_only_no_code", "to": "handoff:rules:R1", "kind": "branch"},
+        {"when": "code_change_scoped", "to": "X2", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "X2",
+      "name": "沙箱开发、防错分级与组件登记",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "X1放行",
+      "actions": [
+        "仅在STUDY_ENV=sandbox下修改代码",
+        "防错分级评审：新站凭证必须先答能否做成control级，确认不能才退alert级",
+        "事件版本纪律：严禁原地改旧事件字段，只许升schema_ver+写upcaster",
+        "登记组件归属(提分/约束/运维)、预期事件与站图5项静态检查(exit 0)"
+      ],
+      "produces_events": ["syschange.sandbox_built"],
+      "consumes_events": ["syschange.contract_extracted"],
+      "exit_evidence": [
+        {
+          "key": "sandbox_graph_and_registry_pass",
+          "kind": "verified",
+          "required_event_type": "syschange.sandbox_built",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "防错分级、upcaster、组件与预期事件登记簿合法、check_flow_graph exit 0、零新增孤儿文件"
+        }
+      ],
+      "timeout": {
+        "sla_hours": null,
+        "action": "开发态无强制超时",
+        "terminal_target": "none"
+      },
+      "branches": [
+        {"when": "sandbox_ready_for_test", "to": "X3", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "X3",
+      "name": "凭证测试、老事件回放与规格检查",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "X2放行",
+      "actions": [
+        "跑全量受影响流凭证测试+站图静态检查+探针逐业务投影零污染检验",
+        "跑schema_ver=1老事件经upcaster回放用例",
+        "虚拟时钟加载旧账真实事件跑模拟回放+沙箱故障注入+最笨随机丢单版模拟Ben",
+        "阈值类手写规格旧账合理性检查（粒度上限只到科目/题型层；实测237 attempts仅覆盖34/259 KP，KP层连展示性阈值都不许挂）"
+      ],
+      "produces_events": ["syschange.tests_passed"],
+      "consumes_events": ["syschange.sandbox_built"],
+      "exit_evidence": [
+        {
+          "key": "credentials_replay_and_rationality_pass",
+          "kind": "verified",
+          "required_event_type": "syschange.tests_passed",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "凭证测试/老事件回放/科目题型层合理性检查/零KP阈值/自愈边界断言全过"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 24,
+        "action": "任一失败阻断并退回X2修补",
+        "terminal_target": "X2"
+      },
+      "branches": [
+        {"when": "any_test_failed", "to": "X2", "kind": "loop"},
+        {"when": "all_tests_passed", "to": "X4", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "X4",
+      "name": "数据对账与规矩增量核查",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "X3放行",
+      "actions": [
+        "用生产只读副本重放投影做四层数据对账（0 diff）",
+        "跑一致性扫描确认规则总量只降不升、总站数只减不增(<=69)、大文件与敏感数据0命中"
+      ],
+      "produces_events": ["syschange.reconciled"],
+      "consumes_events": ["syschange.tests_passed"],
+      "exit_evidence": [
+        {
+          "key": "four_layer_reconcile_and_caps_pass",
+          "kind": "verified",
+          "required_event_type": "syschange.reconciled",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "投影重建0 diff、规则与站数红线不超标、敏感/大文件扫描0命中"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 24,
+        "action": "对账或红线不通过阻断并退回X2",
+        "terminal_target": "X2"
+      },
+      "branches": [
+        {"when": "reconcile_failed", "to": "X2", "kind": "loop"},
+        {"when": "reconcile_passed", "to": "X5", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "X5",
+      "name": "防覆盖发布与上线闸",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": false,
+      "entry_condition": "X4放行+Ben确认diff（且避开2027-01-13/14二模周切换窗口）",
+      "actions": [
+        "推仓前先git fetch拦截远端领先提交（杜绝覆盖回退事故）",
+        "上线闸硬核验（v1.2/v1.3新口径）：每个已声明能力在演练中至少尝试过并留下结果记录（成功事件，或带明确跳过/缺torch等重依赖/样本不足原因的结果记录）",
+        "提交Git节点并触发流9 B1热备"
+      ],
+      "produces_events": ["syschange.release_ready", "syschange.published"],
+      "consumes_events": ["syschange.reconciled", "ben.approved", "backup.hot_created"],
+      "exit_evidence": [
+        {
+          "key": "launch_gate_and_safe_push_pass",
+          "kind": "verified",
+          "required_event_type": "syschange.published",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "远端无未合并提交、全部声明能力均有尝试结果记录、热备存在、远端SHA一致"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 24,
+        "action": "远端冲突或存在从未尝试的能力 -> 直接中止拒放行并告警",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "published_to_prod", "to": "X6", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    },
+    {
+      "station_id": "X6",
+      "name": "首跑观测与事件补偿回退",
+      "auto_heal": false,
+      "poka_yoke_level": "control",
+      "is_terminal": true,
+      "entry_condition": "X5发布上线",
+      "actions": [
+        "观测首轮真实触发（含下次学习场次与定时任务；大切换开启头7天收紧宽限模式）",
+        "若红灯触发回退：代码回退至上个Git节点，数据靠事件日志写补偿事件/按seq重放投影恢复，绝不手改数据库"
+      ],
+      "produces_events": ["syschange.first_run_verified", "syschange.rolled_back"],
+      "consumes_events": ["syschange.published", "session.closed_audit", "watch.heartbeat_aggregated"],
+      "exit_evidence": [
+        {
+          "key": "first_live_run_clean",
+          "kind": "verified",
+          "required_event_type": "syschange.first_run_verified",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "上线后首轮真实流转凭证通过且无新增警报"
+        }
+      ],
+      "timeout": {
+        "sla_hours": 48,
+        "action": "观测期触发红灯 -> 进入事件补偿回退并告警D5",
+        "terminal_target": "handoff:watch:D5"
+      },
+      "branches": [
+        {"when": "red_alert_rollback", "to": "X1", "kind": "loop"},
+        {"when": "first_run_green", "to": "END", "kind": "main"}
+      ],
+      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+    }
+  ]
+}
