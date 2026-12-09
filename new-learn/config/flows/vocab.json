@@ -13,9 +13,9 @@
       "is_terminal": false,
       "entry_condition": "新词导入或2021-2026英语真题原卷词频重算触发",
       "actions": [
-        "按exam_freq_original.csv真题原卷覆盖年数定层（层1>=3年/层2=2年/层3=1年/层4未现）",
+        "按tiers.csv现行口径原值保真tier∈{1..7}（层1>=3年/层2=2年/层3=1年/层4-7未现按ECDICT分档；tier是数据不是公式，不拿exam_freq_original.csv重算归层）",
         "配ECDICT释义并初始化正反FSRS-6卡（保留率0.9）",
-        "层4未现层标rev_eligible=false（永不进V7反向拼写）"
+        "仅tier==1标rev_eligible=true，tier 2-7永不进V7反向拼写"
       ],
       "produces_events": ["vocab.word_upserted"],
       "consumes_events": ["legacy.migrated", "material.quality_verified"],
@@ -26,7 +26,7 @@
           "required_event_type": "vocab.word_upserted",
           "cross_checkable": false,
           "optional": false,
-          "description": "校验tier∈{1,2,3,4}、释义非空、正反FSRS卡JSON合法、真源层数对账一致"
+          "description": "校验tier∈{1..7}原值保真、释义非空、正反FSRS卡JSON合法"
         }
       ],
       "timeout": {
@@ -35,7 +35,7 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "tier_1_to_4_ready", "to": "V2", "kind": "main"}
+        {"when": "tier_1_to_7_ready", "to": "V2", "kind": "main"}
       ],
       "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
     },
@@ -233,7 +233,7 @@
       "auto_heal": false,
       "poka_yoke_level": "control",
       "is_terminal": false,
-      "entry_condition": "层1正向已学词(rev_new<=10/天)或到期反向卡（层4永不进V7）",
+      "entry_condition": "仅tier==1正向已学词(rev_new<=10/天)或到期反向卡（tier 2-7永不进V7）",
       "actions": [
         "给中文不给首字母，拼英文",
         "拼错强制「看着写一次+闭卷默写一次」两遍封顶，评分按第一次",
