@@ -1,0 +1,5 @@
+{
+  "daily_new_quota": 12,
+  "effective_date": "2026-12-05",
+  "source": "自旧系统 data/new_word_quota.json 转入（Step 6 接线 2026-12-09）；定额唯一真源今后在本文件，调额只改本文件并同步记 metric"
+}

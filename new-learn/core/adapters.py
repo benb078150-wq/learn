@@ -3,17 +3,40 @@
 In sandbox mode, ALL 6 external channels hit local disk stubs under `ctx.stubs_dir`
 so the entire system runs 100% offline with zero accidental writes to Notion,
 GitHub data repos, Healthchecks, exam websites, or live chats.
+
+Prod wiring (Step 6 second half, 2026-12-09):
+- Healthchecks: real HTTP ping; URL read at runtime from config/prod_endpoints.json
+  (local-only file, never committed). ok -> POST base URL; fail -> POST base + "/fail".
+- ChatOutbox: appends to data/chat_outbox.jsonl (drained & delivered by the main agent).
+- GitRemote: local bare repos under PACKAGE_ROOT/remotes (git init --bare -b main).
+- ExamSite: read-only GET of public exam-authority pages (URLs in prod_endpoints.json).
+- Notion: payload-file layer ONLY — writes records identical in shape to the sandbox
+  stub under data/notion_payloads/; the real Notion push still goes through the
+  already-verified cron route (dashboard-sync / daily-todo-refresh). This adapter
+  does NOT talk to the Notion API.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import subprocess
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
 from .clock import now_iso_ms
-from .runtime import RuntimeContext, SandboxViolationError, write_stub_record
+from .runtime import PACKAGE_ROOT, RuntimeContext, SandboxViolationError, write_stub_record
+
+PROD_ENDPOINTS_PATH = PACKAGE_ROOT / "config" / "prod_endpoints.json"
+PROD_REMOTES_DIR = PACKAGE_ROOT / "remotes"
+
+
+def _load_prod_endpoints() -> dict:
+    try:
+        return json.loads(PROD_ENDPOINTS_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise AdapterFaultError(f"prod 端点配置读不到（{PROD_ENDPOINTS_PATH}）：{e}") from e
 
 
 class AdapterFaultError(RuntimeError):
@@ -25,7 +48,8 @@ class NotionAdapter:
 
     def __init__(self, ctx: RuntimeContext):
         self.ctx = ctx
-        self._dir = ctx.stubs_dir / "notion"
+        # sandbox: stubs/notion; prod: data/notion_payloads (payload-file layer, see module docstring)
+        self._dir = ctx.stubs_dir / "notion" if ctx.is_sandbox else ctx.data_dir / "notion_payloads"
 
     def _page_path(self, page_id: str) -> Path:
         safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in page_id)
@@ -50,9 +74,9 @@ class NotionAdapter:
         return False
 
     def write_page(self, page_id: str, content: str) -> dict:
-        if not self.ctx.is_sandbox:
-            raise NotImplementedError("prod Notion API 适配器需在 Step 6 切换前接入真实凭证")
-        if self._consume_fault(page_id):
+        # prod: payload-file layer (same record shape as sandbox stub); real Notion
+        # delivery stays on the verified cron route — NOT a Notion API call.
+        if self.ctx.is_sandbox and self._consume_fault(page_id):
             raise AdapterFaultError(f"sandbox Notion 注入超时故障: page={page_id}")
         self._dir.mkdir(parents=True, exist_ok=True)
         sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -66,8 +90,6 @@ class NotionAdapter:
         return rec
 
     def read_page(self, page_id: str) -> dict | None:
-        if not self.ctx.is_sandbox:
-            raise NotImplementedError("prod Notion API 适配器需在 Step 6 切换前接入真实凭证")
         p = self._page_path(page_id)
         if not p.exists():
             return None
@@ -79,11 +101,10 @@ class GitRemoteAdapter:
 
     def __init__(self, ctx: RuntimeContext):
         self.ctx = ctx
-        self._dir = ctx.stubs_dir / "remotes"
+        # sandbox: stubs/remotes; prod: PACKAGE_ROOT/remotes (local bare repos only)
+        self._dir = ctx.stubs_dir / "remotes" if ctx.is_sandbox else PROD_REMOTES_DIR
 
     def ensure_bare_remote(self, name: str) -> Path:
-        if not self.ctx.is_sandbox:
-            raise SandboxViolationError("ensure_bare_remote 仅允许在 sandbox 模式调用")
         bare = self._dir / f"{name}.git"
         if not bare.exists():
             bare.mkdir(parents=True, exist_ok=True)
@@ -99,8 +120,12 @@ class GitRemoteAdapter:
         return bare
 
     def ls_remote_head(self, remote_url: str, branch: str = "main") -> str | None:
-        if self.ctx.is_sandbox and remote_url.startswith(("http://", "https://", "git@", "ssh://")):
-            raise SandboxViolationError(f"沙箱模式禁止直接操作远端网络仓: {remote_url}")
+        if remote_url.startswith(("http://", "https://", "git@", "ssh://")):
+            # sandbox: hard violation; prod: this adapter is local-remotes only
+            # (GitHub pushes go through the github-upload connector, never here).
+            if self.ctx.is_sandbox:
+                raise SandboxViolationError(f"沙箱模式禁止直接操作远端网络仓: {remote_url}")
+            raise AdapterFaultError(f"prod GitRemote 仅允许本地裸仓路径，拒绝网络远端: {remote_url}")
         res = subprocess.run(
             ["git", "ls-remote", "--heads", remote_url, branch],
             capture_output=True,
@@ -133,7 +158,23 @@ class HealthchecksAdapter:
         if self.ctx.is_sandbox:
             write_stub_record(self.ctx, "healthchecks", rec)
             return rec
-        raise NotImplementedError("prod Healthchecks HTTP 投递需在 Step 6 切换时注入真实 URL")
+        # prod: real HTTP ping. URL comes from local-only config/prod_endpoints.json
+        # (never logged/printed). ok -> POST base; fail -> POST base + "/fail".
+        base = (_load_prod_endpoints().get("healthchecks_ping_url") or "").strip()
+        if not base:
+            raise AdapterFaultError("prod_endpoints.json 缺 healthchecks_ping_url，Healthchecks 无法投递")
+        url = base if ok else base.rstrip("/") + "/fail"
+        # GET 打法与旧 canary.py 已验通路径一致（本机出口代理下 POST 曾实测超时）；
+        # summary/missing_count 只留本地记录，不随 ping 外发。
+        req = urllib.request.Request(url, headers={"User-Agent": "learn-system-next/1.0"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                rec["http_status"] = resp.status
+        except urllib.error.HTTPError as e:
+            raise AdapterFaultError(f"Healthchecks ping 返回 HTTP {e.code}") from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise AdapterFaultError(f"Healthchecks ping 投递失败：{e}") from e
+        return rec
 
 
 class ExamSiteAdapter:
@@ -153,7 +194,20 @@ class ExamSiteAdapter:
 
     def fetch_html(self, slug: str) -> str:
         if not self.ctx.is_sandbox:
-            raise NotImplementedError("prod 考试院 HTTP 抓取需在 Step 6 启用")
+            # prod: read-only GET of a public exam-authority page (no login).
+            # Unknown slug / HTTP failure / network failure -> loud AdapterFaultError.
+            urls = _load_prod_endpoints().get("exam_site_urls") or {}
+            url = urls.get(slug)
+            if not url:
+                raise AdapterFaultError(f"prod_endpoints.json 未配置考试院页面 slug: {slug!r}")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (learn-system-next exam watch)"})
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as e:
+                raise AdapterFaultError(f"考试院页面 GET 返回 HTTP {e.code}（slug={slug}）") from e
+            except (urllib.error.URLError, TimeoutError) as e:
+                raise AdapterFaultError(f"考试院页面 GET 失败（slug={slug}）：{e}") from e
         p = self._dir / f"{slug}.html"
         if not p.exists():
             raise AdapterFaultError(f"沙箱考试院夹具不存在: {p}")
@@ -182,7 +236,13 @@ class ChatOutboxAdapter:
             with open(target, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n")
             return rec
-        raise NotImplementedError("prod 对话投递需接入真实 chat.send_message 通道")
+        # prod: append to data/chat_outbox.jsonl (same record shape as sandbox stub);
+        # the main agent drains this file and performs the actual chat delivery.
+        self.ctx.data_dir.mkdir(parents=True, exist_ok=True)
+        target = self.ctx.data_dir / "chat_outbox.jsonl"
+        with open(target, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False, allow_nan=False) + "\n")
+        return rec
 
 
 @dataclass(frozen=True)

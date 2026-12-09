@@ -195,9 +195,12 @@ class BackupFlow:
         return {"path": pack_path, "fwd_count": len(fwd_due), "rev_count": len(rev_due)}
 
     def b4_push_dual_sandbox_remotes(self, *, backup_id: str, backup_path: Path, now: datetime | None = None) -> dict:
-        """B4 异地双仓推送 (auto_heal=True): pushes to BOTH sandbox bare repos & verifies git ls-remote SHA."""
-        if not self.ctx.is_sandbox:
-            raise NotImplementedError("prod 双仓推送需在 Step 6 切换时启用")
+        """B4 异地双仓推送 (auto_heal=True): pushes to BOTH bare repos & verifies git ls-remote SHA.
+
+        Step 6 接线（2026-12-09）：prod 的双仓 = 本地裸仓（PACKAGE_ROOT/remotes，
+        GitRemoteAdapter prod 根），与 sandbox 同一代码路径；GitHub 远端推送不走本流，
+        由 weekly-backup / github-upload 连接器承担。
+        """
         cur = now or now_dt()
         remotes_verified: dict[str, str] = {}
 
@@ -249,9 +252,10 @@ class BackupFlow:
         online_projections_db: Path,
         now: datetime | None = None,
     ) -> dict:
-        """B5 周期真恢复演练 (Mandatory Gate #8): pull from bare remote -> rebuild -> assert hash == online -> run synthetic probe -> assert 0 business pollution!"""
-        if not self.ctx.is_sandbox:
-            raise NotImplementedError("prod 恢复演练需在 Step 6 配置远端只读拉取")
+        """B5 周期真恢复演练 (Mandatory Gate #8): pull from bare remote -> rebuild -> assert hash == online -> run synthetic probe -> assert 0 business pollution!
+
+        Step 6 接线（2026-12-09）：prod 拉取源 = 本地裸仓 learn-data（B4 推送目标），只读 clone。
+        """
         cur = now or now_dt()
         bare = self.adapters.git_remote.ensure_bare_remote("learn-data")
 

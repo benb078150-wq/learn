@@ -66,7 +66,11 @@ class SyncFlow:
         return f"card_sync_{run_id}"
 
     def _dashboard_stub_path(self) -> Path:
-        return self.ctx.stubs_dir / "dashboard_remote.json"
+        # sandbox: stubs/dashboard_remote.json; prod: data/dashboard_remote.json
+        # (payload-file layer — the real space push stays on the dashboard-sync cron route)
+        if self.ctx.is_sandbox:
+            return self.ctx.stubs_dir / "dashboard_remote.json"
+        return self.ctx.data_dir / "dashboard_remote.json"
 
     def y1_build_snapshot(
         self,
@@ -186,11 +190,11 @@ class SyncFlow:
     ) -> dict:
         """Y3 外部投递 (auto_heal=True): mechanical retry <=2x; pushes dashboard + BOTH Notion pages."""
         cur = now or now_dt()
-        if not self.ctx.is_sandbox:
-            raise NotImplementedError("prod 仪表盘与 Notion 投递需在 Step 6 接入真实 API")
-
-        # 1. Deliver dashboard parts to sandbox stub (explicit UTF-8 bytes to avoid Windows CRLF drift)
-        self.ctx.stubs_dir.mkdir(parents=True, exist_ok=True)
+        # Step 6 接线（2026-12-09）：prod 投递 = 载荷文件层（仪表盘拼装文件写 data/，
+        # Notion 两页走 NotionAdapter 的 payload 文件）；真实空间/Notion 推送仍走
+        # 已验通的 cron 路线，本流不直连外部 API。
+        # 1. Deliver dashboard parts to the payload file (explicit UTF-8 bytes to avoid Windows CRLF drift)
+        self._dashboard_stub_path().parent.mkdir(parents=True, exist_ok=True)
         full_text = "".join(parts)
         self._dashboard_stub_path().write_bytes(full_text.encode("utf-8"))
 
