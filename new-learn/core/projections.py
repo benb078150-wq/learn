@@ -50,6 +50,10 @@ SYSTEM_PROJECTION_TABLES = (
     "proj_synthetic_probes",
     "proj_watch_health",
     "proj_known_gaps",
+    "proj_rules_active",
+    "proj_syschanges",
+    "proj_intake",
+    "proj_capability_attempts",
 )
 
 PROJECTIONS_SCHEMA = """
@@ -111,6 +115,40 @@ CREATE TABLE proj_known_gaps (
   gap_id        TEXT PRIMARY KEY,
   recorded_at   TEXT NOT NULL,
   detail_json   TEXT NOT NULL
+);
+
+CREATE TABLE proj_rules_active (
+  proposal_id   TEXT PRIMARY KEY,
+  rule_version  INTEGER NOT NULL DEFAULT 0,
+  target_flow   TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL,
+  section_hash  TEXT NOT NULL DEFAULT '',
+  detail_json   TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE proj_syschanges (
+  change_id     TEXT PRIMARY KEY,
+  title         TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL,
+  detail_json   TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE proj_intake (
+  item_id       TEXT PRIMARY KEY,
+  name          TEXT NOT NULL DEFAULT '',
+  category      TEXT NOT NULL DEFAULT '',
+  status        TEXT NOT NULL,
+  detail_json   TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE proj_capability_attempts (
+  capability_id TEXT PRIMARY KEY,
+  outcome       TEXT NOT NULL,
+  reason        TEXT NOT NULL DEFAULT '',
+  recorded_at   TEXT NOT NULL
 );
 
 -- === Business projection tables (MUST NEVER contain synthetic events) ===
@@ -415,6 +453,65 @@ def _apply_event(con: sqlite3.Connection, ev: EventRecord) -> None:
         con.execute(
             "INSERT OR REPLACE INTO proj_known_gaps (gap_id, recorded_at, detail_json) VALUES (?, ?, ?)",
             (ev.entity_id, ev.ts, json.dumps(p, ensure_ascii=False, sort_keys=True)),
+        )
+        return
+
+    if ev.event_type in ("rule.proposed", "rule.published", "rule.rejected", "rule.activated", "rule.regressed"):
+        status_map = {
+            "rule.proposed": "proposed",
+            "rule.published": "published",
+            "rule.rejected": "rejected",
+            "rule.activated": "activated",
+            "rule.regressed": "regressed",
+        }
+        cur = con.execute(
+            "SELECT rule_version, target_flow, section_hash FROM proj_rules_active WHERE proposal_id = ?",
+            (ev.entity_id,),
+        ).fetchone()
+        rver = int(p.get("rule_version") if p.get("rule_version") is not None else (cur[0] if cur else 0))
+        tflow = p.get("target_flow") or (cur[1] if cur else "")
+        shash = p.get("section_hash") or (cur[2] if cur else "")
+        con.execute(
+            """
+            INSERT OR REPLACE INTO proj_rules_active
+              (proposal_id, rule_version, target_flow, status, section_hash, detail_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (ev.entity_id, rver, tflow, status_map[ev.event_type], shash, json.dumps(p, ensure_ascii=False, sort_keys=True), ev.ts),
+        )
+        return
+
+    if ev.event_type in (
+        "syschange.contract_extracted",
+        "syschange.sandbox_built",
+        "syschange.tests_passed",
+        "syschange.reconciled",
+        "syschange.published",
+        "syschange.first_run_verified",
+        "syschange.rolled_back",
+    ):
+        cur = con.execute("SELECT title FROM proj_syschanges WHERE change_id = ?", (ev.entity_id,)).fetchone()
+        title = p.get("title") or (cur[0] if cur else "")
+        con.execute(
+            "INSERT OR REPLACE INTO proj_syschanges (change_id, title, status, detail_json, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (ev.entity_id, title, ev.event_type.split(".", 1)[1], json.dumps(p, ensure_ascii=False, sort_keys=True), ev.ts),
+        )
+        return
+
+    if ev.event_type in ("intake.registered", "intake.pilot_output", "intake.pilot_paused", "intake.reviewed", "intake.graduated", "intake.retired"):
+        cur = con.execute("SELECT name, category FROM proj_intake WHERE item_id = ?", (ev.entity_id,)).fetchone()
+        name = p.get("name") or (cur[0] if cur else "")
+        cat = p.get("category") or (cur[1] if cur else "")
+        con.execute(
+            "INSERT OR REPLACE INTO proj_intake (item_id, name, category, status, detail_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (ev.entity_id, name, cat, ev.event_type.split(".", 1)[1], json.dumps(p, ensure_ascii=False, sort_keys=True), ev.ts),
+        )
+        return
+
+    if ev.event_type == "capability.attempted":
+        con.execute(
+            "INSERT OR REPLACE INTO proj_capability_attempts (capability_id, outcome, reason, recorded_at) VALUES (?, ?, ?, ?)",
+            (p["capability_id"], p["outcome"], p.get("reason") or "", ev.ts),
         )
         return
 

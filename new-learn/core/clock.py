@@ -36,3 +36,8 @@ def now_iso_ms() -> str:
 
 def today_ymd() -> str:
     return now_local().date().isoformat()
+
+
+# Clean aliases
+TZ_SHANGHAI = TZ
+now_dt = now_local
