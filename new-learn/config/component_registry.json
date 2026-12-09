@@ -33,7 +33,7 @@
     {"id": "script.audit_legacy_data", "path": "new-learn/scripts/audit_legacy_data.py", "category": "约束", "owner_flow": "syschange", "description": "Step 0 旧库只读全量审计与已知漏记基线报告器"},
     {"id": "script.simulate_replay", "path": "new-learn/scripts/simulate_replay.py", "category": "约束", "owner_flow": "syschange", "description": "Step 5 虚拟时钟回放、最笨随机丢单模拟Ben与8类沙箱混沌演习脚本"},
     {"id": "script.verify_mandatory_gates", "path": "new-learn/scripts/verify_mandatory_gates.py", "category": "约束", "owner_flow": "syschange", "description": "Step 5 方案v1.3必过档8项总验入口"},
-    {"id": "script.e2e_live_rehearsal", "path": "new-learn/scripts/e2e_live_rehearsal.py", "category": "约束", "owner_flow": "syschange", "description": "Step 5 活数据副本端到端真跑与老系统同日产出逐项对账报告生成器"},
+    {"id": "script.e2e_live_rehearsal", "path": "new-learn/scripts/e2e_live_rehearsal.py", "category": "约束", "owner_flow": "syschange", "description": "Step 5 活数据副本端到端演练与旧表/新投影搬运保真核对报告生成器（非老脚本黑盒差分）"},
     {"id": "script.check_flow_graph", "path": "new-learn/scripts/check_flow_graph.py", "category": "约束", "owner_flow": "syschange", "description": "站图5项静态检查与69站只减不增红线门"},
     {"id": "script.migrate_from_legacy", "path": "new-learn/scripts/migrate_from_legacy.py", "category": "运维", "owner_flow": "syschange", "description": "两库+词频+OCR幂等全量/增量搬运脚本"},
     {"id": "script.reconcile_migration", "path": "new-learn/scripts/reconcile_migration.py", "category": "约束", "owner_flow": "syschange", "description": "搬运四层数据对账与投影自洽核验"},

@@ -17,7 +17,7 @@
    - `check_flow_graph.py`：必过档第 1 项站图静态检查
    - `verify_mandatory_gates.py`：v1.3 必过档 8 项总验（①②⑤⑥⑦⑧⑩⑮）
    - `simulate_replay.py`：虚拟时钟 14 天快进回放 ＋ 最笨随机丢单版模拟 Ben ＋ 8 类沙箱混沌故障注入
-   - `e2e_live_rehearsal.py`：活库只读副本端到端真跑（L1→L6→Y1–Y5）＋ 老系统同日产出逐项对账报告生成器
+   - `e2e_live_rehearsal.py`：活库只读副本端到端演练（L1→L6→Y1–Y5）＋ 旧表 vs 新投影搬运保真核对报告（不调老脚本；真行为差分见后续 `diff_legacy_vs_new.py`）
    - `migrate_from_legacy.py` / `reconcile_migration.py` / `project.py` / `extract_contracts.py` / `audit_legacy_data.py`
 
 ## 一键验证命令（全程 `STUDY_ENV=sandbox`，零外网写入）
@@ -35,7 +35,7 @@ STUDY_ENV=sandbox python new-learn/scripts/verify_mandatory_gates.py
 # 4. 虚拟时钟回放 + 8 类混沌故障演习
 STUDY_ENV=sandbox python new-learn/scripts/simulate_replay.py
 
-# 5. 活库新鲜副本端到端真跑 + 老系统同日产出逐项对账报告（输出放仓外目录）
+# 5. 活库新鲜副本端到端演练 + 旧表/新投影搬运保真核对（输出放仓外目录；不调老脚本）
 STUDY_ENV=sandbox python new-learn/scripts/e2e_live_rehearsal.py \
   --learning-db <fresh_copy>/learning.db \
   --vocab-db <fresh_copy>/vocab.db \
