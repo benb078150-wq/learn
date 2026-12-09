@@ -15,6 +15,7 @@
     {"id": "core.station_metrics", "path": "new-learn/core/station_metrics.py", "category": "约束", "owner_flow": "watch", "description": "每站在制堆积(WIP)与停留时长计算器"},
     {"id": "core.sweeper", "path": "new-learn/core/sweeper.py", "category": "约束", "owner_flow": "watch", "description": "闹钟扫账、预期事件检查、当周课表避让与if-then提问规格引擎"},
     {"id": "core.fsrs_adapter", "path": "new-learn/core/fsrs_adapter.py", "category": "提分", "owner_flow": "vocab", "description": "FSRS-6调度适配器（词评1拉回当天、KP 14天封顶与保持率分诊）"},
+    {"id": "core.evaluators", "path": "new-learn/core/evaluators.py", "category": "约束", "owner_flow": "watch", "description": "5个纯只读账面自算器（D1条件触发态、D3履职9项、D4断档态、D2课表/打扰数、W1配额与温度计输入）"},
     {"id": "flow.engine.rules", "path": "new-learn/flows/rules_flow.py", "category": "约束", "owner_flow": "rules", "description": "流1 规矩流(R1-R5)执行引擎与单一出处指针编译器"},
     {"id": "flow.engine.vocab", "path": "new-learn/flows/vocab_flow.py", "category": "提分", "owner_flow": "vocab", "description": "流2 词流(V1-V7)执行引擎（tier 1..7保真、仅tier 1进V7、评1回炉、质检与钉子户）"},
     {"id": "flow.engine.kp", "path": "new-learn/flows/kp_flow.py", "category": "提分", "owner_flow": "kp", "description": "流3 知识点流(K1-K7)执行引擎（块清单门、顺延三选一、盲判隔离、归档冻结）"},

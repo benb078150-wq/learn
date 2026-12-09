@@ -359,6 +359,7 @@ class WatchFlow:
         tier0_consecutive_failures: int = 0,
         tier1_consecutive_failures: int = 0,
         l1_undelivered_hours: float = 0.0,
+        probe_ok: bool = True,
         now: datetime | None = None,
     ) -> dict:
         """D5 报警治理与本地聚合外部死人开关:
@@ -404,7 +405,8 @@ class WatchFlow:
         # Non-study group alerts never trigger /fail
         study_missing = [m for m in local_missing_events if m.get("group", "study") != "non_study"]
         should_fail_external = (
-            len(study_missing) > 0
+            (not bool(probe_ok))
+            or len(study_missing) > 0
             or int(tier0_consecutive_failures) >= 2
             or int(tier1_consecutive_failures) >= 3
             or float(l1_undelivered_hours) > 6.0
@@ -485,6 +487,8 @@ class WatchFlow:
             "merged_digest_count": len(merged_digest),
             "external_check_count": 1,
             "external_endpoint": hc_rec["endpoint"],
+            "heartbeat_ok": not should_fail_external,
+            "heartbeat_http_status": hc_rec.get("http_status"),
         }
 
     def d6_run_drill(
