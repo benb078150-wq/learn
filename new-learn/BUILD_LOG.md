@@ -51,6 +51,10 @@
   - 永久标 `SKIPPED` 的不可比项：`vocab_today_random_draw_order`（老脚本 `random.shuffle`）、`legacy_closing_check_vs_new_l5`（老对账有已知三类盲区且依赖活工作区文件）、`new_system_exclusive_mechanisms`（事件账/Predicate/19 表隔离等新机制）；
   - 条件标 `SKIPPED` 项：新旧 `quota_base` 配置不同时的 `vocab_brake_valve_cap`、老脚本无 `py-fsrs` 退回到期日序时的 `kp_due_triage_order`、同日历史 1→3 补评导致的 `vocab_relearn_set` 语义分叉；
   - 若运行机老 Python 缺少 `py-fsrs`/`tzdata`，标 `SKIPPED` 且退出码 `2`（`ENV_INCOMPLETE`），真实不一致一律 `FAIL` 且退出码 `1`，全过退出码 `0`。
+- **真差分实测抓虫与修复（2026-12-10，Ben 拍板）**：
+  - 小鱼在 Linux 真机带 `py-fsrs 6.3.3` 实跑 `diff_legacy_vs_new.py` 捕获 `kp_due_triage_order` 不一致——根因是 `core/fsrs_adapter.py` 的 `retrievability()` 误用了旧版 FSRS v4 近似公式 `(1 + t/(9S))^-1` 及浮点小数天。
+  - 修复：`core/fsrs_adapter.py` `retrievability()` 改为 FSRS-6 原公式 `R = (1 + (19/81) * t / S)^(-0.5)`，且 `t = max(0, (now - last_review).days)` 按整天计（与 `py-fsrs 6.3.3` `elapsed_days` 口径完全对齐）；删除 FSRS v4 老公式与 approx 注释；分诊排序逻辑本身未动。
+
 
 
 

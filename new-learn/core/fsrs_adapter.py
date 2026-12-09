@@ -67,7 +67,11 @@ def _parse_dt(val: str | None, fallback: datetime) -> datetime:
 
 
 def retrievability(card_json: str, now: datetime | None = None) -> float:
-    """Compute FSRS predicted retention R(t, S) in [0.0, 1.0]. Unreviewed cards return 0.0 (highest triage priority)."""
+    """Compute FSRS-6 predicted retention R(t, S) = (1 + (19/81) * t / S)^(-0.5) in [0.0, 1.0].
+
+    `t` is integer elapsed days (`max(0, (now - last_review).days)`), matching py-fsrs 6.3.3.
+    Unreviewed cards return 0.0 (highest triage priority).
+    """
     if not card_json or not card_json.strip():
         return 0.0
     data = validate_card_json(card_json)
@@ -76,10 +80,9 @@ def retrievability(card_json: str, now: datetime | None = None) -> float:
     if stability is None or not last_review or float(stability) <= 0:
         return 0.0
     cur = now or now_dt()
-    elapsed_days = max(0.0, (cur - _parse_dt(last_review, cur)).total_seconds() / 86400.0)
-    # Standard FSRS power-law forgetting curve (F = 19/81, C = -0.5; approx (1 + t/(9*S))^-1)
-    r = math.pow(1.0 + (elapsed_days / (9.0 * float(stability))), -1.0)
-    return round(max(0.0, min(1.0, r)), 6)
+    elapsed_days = max(0, (cur - _parse_dt(last_review, cur)).days)
+    r = math.pow(1.0 + (19.0 / 81.0) * (elapsed_days / float(stability)), -0.5)
+    return max(0.0, min(1.0, r))
 
 
 def review_card(

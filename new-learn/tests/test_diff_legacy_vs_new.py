@@ -31,6 +31,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from core.clock import TZ_SHANGHAI, today_ymd
+from core.fsrs_adapter import retrievability
 from scripts.diff_legacy_vs_new import (
     _rmtree_force,
     main as diff_main,
@@ -107,7 +108,7 @@ con.close()
 '''
 
 LEGACY_LEARN_PY = '''#!/usr/bin/env python3
-import os, sqlite3, sys
+import json, math, os, sqlite3, sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
@@ -118,11 +119,27 @@ SIMULATE_FSRS_FALLBACK = os.environ.get("TEST_LEARN_FSRS_FALLBACK", "") == "1"
 con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True)
 con.row_factory = sqlite3.Row
 cmd = sys.argv[1]
-today = datetime.now(TZ).date().isoformat()
+now = datetime.now(TZ)
+today = now.date().isoformat()
+
+def _card_r(card_json):
+    if not card_json:
+        return None
+    try:
+        d = json.loads(card_json)
+    except Exception:
+        return None
+    s = d.get("stability")
+    lr = d.get("last_review")
+    if not s or not lr:
+        return None
+    dt = datetime.fromisoformat(str(lr).replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TZ)
+    t = max(0, (now - dt.astimezone(TZ)).days)
+    return math.pow(1.0 + (19.0 / 81.0) * (t / float(s)), -0.5)
 
 if cmd == "due":
-    if SIMULATE_FSRS_FALLBACK:
-        print("[提示] due 分诊排序退回到期日序：FSRS 不可用（stub）", file=sys.stderr)
     rows = con.execute(
         "SELECT r.*, k.title, k.subject, k.status FROM reviews r "
         "JOIN knowledge_points k ON k.kp_id = r.kp_id "
@@ -130,6 +147,15 @@ if cmd == "due":
         "ORDER BY r.next_due_at ASC, r.kp_id ASC",
         (today,),
     ).fetchall()
+    if SIMULATE_FSRS_FALLBACK:
+        print("[提示] due 分诊排序退回到期日序：FSRS 不可用（stub）", file=sys.stderr)
+    else:
+        def _tkey(r):
+            rv = _card_r(r["fsrs_card"])
+            if rv is None:
+                return (1, 0.0, r["next_due_at"], r["kp_id"])
+            return (0, rv, r["next_due_at"], r["kp_id"])
+        rows = sorted(rows, key=_tkey)
     if not rows:
         print("今天没有到期复习。")
     else:
@@ -169,9 +195,18 @@ def _build_fixture_dbs(base_dir: Path, today_str: str) -> tuple[Path, Path]:
     )
     lc.execute("INSERT INTO knowledge_points VALUES ('kp_1','洛必达','math','','练习中','','2026-12-01','2026-12-09')")
     lc.execute("INSERT INTO knowledge_points VALUES ('kp_2','中值定理','math','','已讲解','','2026-12-01','2026-12-09')")
+    lc.execute("INSERT INTO knowledge_points VALUES ('kp_rev_a','分部积分','math','','练习中','','2026-12-01','2026-12-09')")
+    lc.execute("INSERT INTO knowledge_points VALUES ('kp_rev_b','定积分','math','','练习中','','2026-12-01','2026-12-09')")
     lc.execute("INSERT INTO knowledge_points VALUES ('kp_arch','旧点','math','','已归档','','2026-12-01','2026-12-09')")
+    # Two reviewed KPs with fractional-hour gap inside the same integer elapsed_days bucket (tests FSRS-6 int days!)
+    from datetime import timedelta as _td
+    now_ref = datetime.now(TZ_SHANGHAI)
+    card_a = json.dumps({"stability": 1.5, "last_review": (now_ref - _td(days=1, hours=20)).isoformat()})
+    card_b = json.dumps({"stability": 1.3, "last_review": (now_ref - _td(days=1, hours=2)).isoformat()})
     lc.execute("INSERT INTO reviews VALUES ('kp_1', ?, 1, 0, 'right', NULL, '')", (today_str,))
     lc.execute("INSERT INTO reviews VALUES ('kp_2', '2026-12-08', 0, 0, NULL, NULL, '')")
+    lc.execute("INSERT INTO reviews VALUES ('kp_rev_a', ?, 1, 0, 'right', ?, ?)", (today_str, (now_ref - _td(days=1, hours=20)).isoformat(), card_a))
+    lc.execute("INSERT INTO reviews VALUES ('kp_rev_b', ?, 1, 0, 'right', ?, ?)", (today_str, (now_ref - _td(days=1, hours=2)).isoformat(), card_b))
     lc.execute("INSERT INTO reviews VALUES ('kp_arch', '2026-12-01', 0, 0, NULL, NULL, '')")
     lc.execute("INSERT INTO stuck_points VALUES ('stk_1','kp_1','math','分部相消','','open','2026-12-07',NULL,NULL)")
     lc.execute("INSERT INTO stuck_points VALUES ('stk_2','kp_2','math','已关','','closed','2026-12-01','2026-12-05',NULL)")
@@ -323,6 +358,29 @@ class TestDiffLegacyVsNew(unittest.TestCase):
             "--day", self.today,
         ])
         self.assertEqual(rc, 2)
+
+    def test_fsrs6_retrievability_formula_and_integer_elapsed_days(self) -> None:
+        """Verify core.fsrs_adapter.retrievability matches py-fsrs 6.3.3: R = (1 + 19/81 * t / S)^(-0.5) with int days."""
+        from datetime import timedelta as _td
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=TZ_SHANGHAI)
+
+        # 1) t == S => R == 0.9 exactly (defining identity of F = 19/81, C = -0.5)
+        card_eq = json.dumps({"stability": 5.0, "last_review": (now - _td(days=5)).isoformat()})
+        self.assertAlmostEqual(retrievability(card_eq, now), 0.9, places=12)
+
+        # 2) Same-day fractional hours (< 24h) => integer elapsed_days == 0 => R == 1.0
+        card_0d = json.dumps({"stability": 2.0, "last_review": (now - _td(hours=23, minutes=59)).isoformat()})
+        self.assertEqual(retrievability(card_0d, now), 1.0)
+
+        # 3) Integer day flooring matches py-fsrs: 1d+20h (S=1.5) vs 1d+2h (S=1.3) both have t=1,
+        #    so S=1.3 MUST have lower R than S=1.5 (under old fractional-day v4 formula, order inverted!)
+        card_a = json.dumps({"stability": 1.5, "last_review": (now - _td(days=1, hours=20)).isoformat()})
+        card_b = json.dumps({"stability": 1.3, "last_review": (now - _td(days=1, hours=2)).isoformat()})
+        r_a = retrievability(card_a, now)
+        r_b = retrievability(card_b, now)
+        self.assertAlmostEqual(r_a, (1.0 + (19.0 / 81.0) * (1 / 1.5)) ** (-0.5), places=12)
+        self.assertAlmostEqual(r_b, (1.0 + (19.0 / 81.0) * (1 / 1.3)) ** (-0.5), places=12)
+        self.assertLess(r_b, r_a)
 
     def test_path_traversal_archive_rejected(self) -> None:
         evil_tar = self.tmp / "evil.tar.gz"
