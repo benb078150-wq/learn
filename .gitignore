@@ -21,3 +21,10 @@ data/dashboard_parts/
 # 放行留痕（含 Ben 原话理由）与定额回退备份不进版本库（2026-12-06）
 data/gate_overrides.jsonl
 *.json.bak
+
+# new-learn 重建沙箱运行态与数据库（绝不进代码仓）
+new-learn/data/
+new-learn/sandbox/
+*.db-wal
+*.db-shm
+*.lock
