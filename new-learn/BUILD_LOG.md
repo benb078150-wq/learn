@@ -42,4 +42,15 @@
 | `flows/session_flow.py` | 无删除（全部校验均为站内安全/格式/投影对账）；`session.json` L1–L6 已全量挂上 predicate（含 L1 `reread_stamp`/`opening_brief_stamped`、L4 `forbidden_keys_absent` 禁即时自评、L6 5 行摘要） | **留**：L1 协议 1 字节篡改 SHA256 拦截、晚间场开场简报、英语双门(语法<6/审题未过)；L3 合法跳过码；L4 禁止当场收尾自评；L5 全投影零盲区对账与 owe 上限/豁免 |
 | `flows/sync_flow.py` / `backup_flow.py` / `watch_flow.py` / `syschange_flow.py` / `intake_flow.py` | 无删除（均为外部 I/O 协议、完整性、探针隔离、自愈红线与上线闸校验）；对应 5 份 `flows/*.json` 共 26 站全部挂上声明式 predicate 由 Gate 同步硬锁 | **留**：Y2 8000B 切段、Y4 0-diff 机械核对、B2 `PRAGMA integrity_check`、B5 重放哈希等值+合成探针隔离、D1 16-cron 注册核对、D5 处置动作+单聚合外部心跳、D6 生产 `announced=True`、X2 沙箱与防错分级、X3 KP 层阈值物理禁令、X4 仓卫生扫描、X5 二模周避让与上线闸、N1 四项齐备与大纲筛选、N4 下架零残留 |
 
+## 2026-12-10 · `fix-2026-12` 第 3 批（病二第 2 步：子进程真差分 `scripts/diff_legacy_vs_new.py`）
+
+- **老脚本只读沙箱解压**：支持 `--legacy-archive`（`.tar.gz`/`.tgz`/`.tar`/`.zip`，带路径穿越防御）、`--legacy-git-repo --legacy-git-ref`（`git archive` 提取）、`--legacy-dir`（拷入临时沙箱、绝不原地运行），解压后对 `.py` 文件 `chmod` 设为只读。
+- **源库零触碰**：使用 SQLite Online Backup API 拷贝 `learning.db` 与 `vocab.db` 至临时沙箱副本，并在跑前/跑后校验源库 SHA256（`source_dbs_untouched` 硬断言）。
+- **双边真实子进程对账**：老侧起子进程执行 `vocab.py today --peek` / `nails` / `relearn --date`、`learn.py due --n 999` / `brief --n 10`；新侧在沙箱内搬运同一批副本后起子进程执行 `ops.py vocab-today` / `vocab-nails` / `vocab-relearn` / `kp-due` / `brief` 逐项比对。
+- **诚实三态（`PASS` / `FAIL` / `SKIPPED`，绝不硬比凑绿）**：
+  - 永久标 `SKIPPED` 的不可比项：`vocab_today_random_draw_order`（老脚本 `random.shuffle`）、`legacy_closing_check_vs_new_l5`（老对账有已知三类盲区且依赖活工作区文件）、`new_system_exclusive_mechanisms`（事件账/Predicate/19 表隔离等新机制）；
+  - 条件标 `SKIPPED` 项：新旧 `quota_base` 配置不同时的 `vocab_brake_valve_cap`、老脚本无 `py-fsrs` 退回到期日序时的 `kp_due_triage_order`、同日历史 1→3 补评导致的 `vocab_relearn_set` 语义分叉；
+  - 若运行机老 Python 缺少 `py-fsrs`/`tzdata`，标 `SKIPPED` 且退出码 `2`（`ENV_INCOMPLETE`），真实不一致一律 `FAIL` 且退出码 `1`，全过退出码 `0`。
+
+
 
