@@ -32,11 +32,37 @@ except Exception:
 DEFAULT_DESIRED_RETENTION = 0.9
 KP_MAX_INTERVAL_DAYS = 14
 
+# Learning/relearning steps: OFF, by decision -- restored to the old system's
+# explicit configuration (vocab.py:114 / learn.py:83, both
+# `learning_steps=(), relearning_steps=()`).
+# - Ben 2026-12-06 ruling: keep as-is; none of the three alternatives won
+#   (A/B did not fix Good skipping a day; C pushed Again/Hard back to +0 days,
+#   which collides with the day-granular due column). Revisit at personal
+#   fitting with review_log data, as that ruling promised.
+# - Re-decided 2026-12-10 by Muse on Ben's delegation ("那就看你的吧"):
+#   keep steps off. Same-day consolidation is handled by the process (the
+#   2026-12-08 same-day relearn list), not by the scheduler. The rebuild had
+#   silently dropped this configuration and run the library default instead.
+LEARNING_STEPS: tuple = ()
+RELEARNING_STEPS: tuple = ()
+
 # FSRS-6 default forgetting-curve constants (py-fsrs 6.3.3 defaults):
 # w20 = 0.1542, factor = 0.9^(-1/w20) - 1, decay = -w20. R(S, S) == 0.9 by construction.
 _FSRS6_W20 = 0.1542
 _FSRS6_FACTOR = 0.9 ** (-1.0 / _FSRS6_W20) - 1.0
 _FSRS6_DECAY = -_FSRS6_W20
+
+
+def _make_scheduler(**extra):
+    """Single source for the Scheduler configuration: retention 0.9, steps off
+    (see LEARNING_STEPS above), plus any per-call extra (e.g. maximum_interval)."""
+    kwargs = {
+        "desired_retention": DEFAULT_DESIRED_RETENTION,
+        "learning_steps": LEARNING_STEPS,
+        "relearning_steps": RELEARNING_STEPS,
+    }
+    kwargs.update(extra)
+    return _PyFsrsScheduler(**kwargs)
 
 
 def new_card_json(now: datetime | None = None) -> str:
@@ -100,7 +126,7 @@ def retrievability(card_json: str, now: datetime | None = None) -> float:
             # test cards) fall through to the identical FSRS-6 formula below.
             card = None
         if card is not None:
-            r = _PyFsrsScheduler().get_card_retrievability(card, cur.astimezone(timezone.utc))
+            r = _make_scheduler().get_card_retrievability(card, cur.astimezone(timezone.utc))
             return round(max(0.0, min(1.0, float(r))), 6)
     elapsed_days = max(0, (cur - _parse_dt(last_review, cur)).days)
     r = _fsrs6_retrievability_formula(float(stability), elapsed_days)
@@ -156,10 +182,10 @@ def review_card(
         data = dict(data)
         data["card_id"] = int(datetime.now(timezone.utc).timestamp() * 1000) % 10**13
 
-    kwargs = {"desired_retention": DEFAULT_DESIRED_RETENTION}
+    kwargs = {}
     if max_interval_days is not None:
         kwargs["maximum_interval"] = int(max_interval_days)
-    sched = _PyFsrsScheduler(**kwargs)
+    sched = _make_scheduler(**kwargs)
     rating_map = {
         1: _PyFsrsRating.Again,
         2: _PyFsrsRating.Hard,
