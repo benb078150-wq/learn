@@ -395,7 +395,11 @@ class VocabFlow:
         now: datetime | None = None,
         source_tag: str = "",
     ) -> EventRecord:
-        """V4 当天回炉 (1 round only before session close)."""
+        """V4 当天回炉 (1 round only before session close).
+
+        裁定（Ben 2026-12-10）：回炉评分只记事件、不进调度器；回炉答对
+        明天仍到期再考（卡的 S/D/到期日不动）。
+        """
         if relearn_rating not in (1, 2, 3, 4):
             raise VocabFlowError(f"V4 拒收：relearn_rating={relearn_rating!r} 非法")
         st = self.get_word_state(word)
