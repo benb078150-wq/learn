@@ -137,7 +137,8 @@ def _card_r(card_json):
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=TZ)
     t = max(0, (now - dt.astimezone(TZ)).days)
-    return math.pow(1.0 + (19.0 / 81.0) * (t / float(s)), -0.5)
+    # FSRS-6 default (w20 = 0.1542). The 19/81, -0.5 pair is FSRS-4.5/5, NOT FSRS-6.
+    return math.pow(1.0 + (0.9 ** (-1.0 / 0.1542) - 1.0) * (t / float(s)), -0.1542)
 
 if cmd == "due":
     rows = con.execute(
@@ -360,13 +361,20 @@ class TestDiffLegacyVsNew(unittest.TestCase):
         self.assertEqual(rc, 2)
 
     def test_fsrs6_retrievability_formula_and_integer_elapsed_days(self) -> None:
-        """Verify core.fsrs_adapter.retrievability matches py-fsrs 6.3.3: R = (1 + 19/81 * t / S)^(-0.5) with int days."""
+        """Verify core.fsrs_adapter.retrievability matches py-fsrs 6.3.3.
+
+        FSRS-6 default: R = (1 + factor*t/S)^(-w20), factor = 0.9^(-1/w20) - 1,
+        w20 = 0.1542, t = integer elapsed days. (The 19/81, -0.5 pair is
+        FSRS-4.5/5, NOT FSRS-6 -- 2026-12-10 correction.)
+        """
         from datetime import timedelta as _td
         now = datetime(2026, 12, 10, 12, 0, tzinfo=TZ_SHANGHAI)
+        w20 = 0.1542
+        factor = 0.9 ** (-1.0 / w20) - 1.0
 
-        # 1) t == S => R == 0.9 exactly (defining identity of F = 19/81, C = -0.5)
+        # 1) t == S => R == 0.9 (defining identity, holds for FSRS-6 by construction)
         card_eq = json.dumps({"stability": 5.0, "last_review": (now - _td(days=5)).isoformat()})
-        self.assertAlmostEqual(retrievability(card_eq, now), 0.9, places=12)
+        self.assertAlmostEqual(retrievability(card_eq, now), 0.9, places=6)
 
         # 2) Same-day fractional hours (< 24h) => integer elapsed_days == 0 => R == 1.0
         card_0d = json.dumps({"stability": 2.0, "last_review": (now - _td(hours=23, minutes=59)).isoformat()})
@@ -378,9 +386,13 @@ class TestDiffLegacyVsNew(unittest.TestCase):
         card_b = json.dumps({"stability": 1.3, "last_review": (now - _td(days=1, hours=2)).isoformat()})
         r_a = retrievability(card_a, now)
         r_b = retrievability(card_b, now)
-        self.assertAlmostEqual(r_a, (1.0 + (19.0 / 81.0) * (1 / 1.5)) ** (-0.5), places=12)
-        self.assertAlmostEqual(r_b, (1.0 + (19.0 / 81.0) * (1 / 1.3)) ** (-0.5), places=12)
+        self.assertAlmostEqual(r_a, (1.0 + factor * (1 / 1.5)) ** (-w20), places=6)
+        self.assertAlmostEqual(r_b, (1.0 + factor * (1 / 1.3)) ** (-w20), places=6)
         self.assertLess(r_b, r_a)
+
+        # 4) Spot-check against the library's own numbers: R(5, 10) == 0.940344 (py-fsrs 6.3.3)
+        card_spot = json.dumps({"stability": 10.0, "last_review": (now - _td(days=5)).isoformat()})
+        self.assertAlmostEqual(retrievability(card_spot, now), 0.940344, places=6)
 
     def test_path_traversal_archive_rejected(self) -> None:
         evil_tar = self.tmp / "evil.tar.gz"

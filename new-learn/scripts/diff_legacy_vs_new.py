@@ -43,7 +43,8 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from core.clock import today_ymd
+from core.clock import now_dt, today_ymd
+from core.fsrs_adapter import retrievability
 from scripts.migrate_from_legacy import migrate as migrate_legacy_to_events
 
 OPS_SCRIPT = PACKAGE_ROOT / "scripts" / "ops.py"
@@ -260,6 +261,67 @@ def parse_legacy_due_kp_ids(stdout: str) -> list[str]:
     return ids
 
 
+def kp_triage_order_matches(
+    leg_ids: list[str], new_ids: list[str], proj_db: Path, now_ref
+) -> tuple[bool, str]:
+    """Tie-aware KP triage order comparison (2026-12-10 fix).
+
+    The legacy side sorts by (group, R, due) with a stable sort over SQL row
+    order; the new side adds kp_id as a final tie-break. Cards with an
+    exactly equal sort key (same R -- including R == 1.0 same-day cards --
+    and same due date, or same due date in the no-data group) may legitimately
+    appear in either order. This check verifies the sort-KEY sequence is
+    identical and that each equal-key block holds the same KP set, instead of
+    demanding byte-identical order. A real formula difference changes R and
+    therefore the key sequence, so it still fails here.
+    """
+    con = sqlite3.connect(f"file:{proj_db}?mode=ro", uri=True)
+    try:
+        rows = {r[0]: (r[1], r[2]) for r in con.execute("SELECT kp_id, next_due_at, fsrs_card FROM proj_reviews")}
+    finally:
+        con.close()
+
+    def _key(kp_id: str):
+        due, fc = rows.get(kp_id, (None, ""))
+        if due is None:
+            return None
+        try:
+            d = json.loads(fc) if fc else {}
+        except Exception:
+            d = {}
+        if d.get("stability") and d.get("last_review"):
+            return (0, retrievability(fc, now_ref), due)
+        return (1, 0.0, due)
+
+    if len(leg_ids) != len(new_ids):
+        return False, f"长度不同：legacy={len(leg_ids)} new={len(new_ids)}"
+    new_keys = [_key(k) for k in new_ids]
+    if any(k is None for k in new_keys):
+        return False, "新侧队列中有查不到卡的 KP"
+    i = 0
+    n = len(new_ids)
+    while i < n:
+        j = i
+        while j + 1 < n and new_keys[j + 1] == new_keys[i]:
+            j += 1
+        block_new = set(new_ids[i : j + 1])
+        block_leg = set(leg_ids[i : j + 1])
+        if block_new != block_leg:
+            return (
+                False,
+                f"位置 {i} 起 (R={new_keys[i][1]}, due={new_keys[i][2]}) 的分诊块不一致："
+                f"legacy={sorted(block_leg)} new={sorted(block_new)}",
+            )
+        for k in leg_ids[i : j + 1]:
+            if _key(k) != new_keys[i]:
+                return (
+                    False,
+                    f"位置 {i} 的 legacy KP {k} 排序键与新侧不一致（公式或取数差异，非 tie-break）",
+                )
+        i = j + 1
+    return True, "分诊键序列一致，仅同键组内顺序不同（tie-break），R 值与分组均对上"
+
+
 def parse_legacy_brief(stdout: str) -> dict[str, int | None]:
     kp_total: int | None = None
     stuck_open: int | None = None
@@ -383,6 +445,9 @@ def run_diff(
             "brief": [sys.executable, str(OPS_SCRIPT), "brief"],
         }
         new_out: dict[str, dict] = {}
+        # Reference time for the KP triage tie-aware comparison: both sides
+        # run within minutes of this, so integer elapsed days agree.
+        triage_now = now_dt()
         for key, cmd in new_cmds.items():
             res = _run_cmd(cmd, env=new_env, cwd=PACKAGE_ROOT)
             subprocess_logs[f"new:{key}"] = {"returncode": res["returncode"], "stderr": res["stderr"][:500]}
@@ -568,12 +633,15 @@ def run_diff(
                         reason="legacy learn.py due 因缺少 py-fsrs 退回到期日序，与新系统 FSRS 保持率分诊序不可比",
                     )
                 else:
+                    ok, tie_reason = kp_triage_order_matches(
+                        leg_due_ids, new_due_ids, new_data_dir / "projections.db", triage_now
+                    )
                     _add(
                         "kp_due_triage_order",
-                        "PASS" if leg_due_ids == new_due_ids else "FAIL",
+                        "PASS" if ok else "FAIL",
                         legacy=leg_due_ids[:8],
                         new=new_due_ids[:8],
-                        reason="" if leg_due_ids == new_due_ids else "排序不一致（请查同保持率 tie-break 或 FSRS 版本）",
+                        reason=tie_reason,
                     )
 
         # --- 5E. Legacy learn.py brief --n 10 ---
