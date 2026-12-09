@@ -76,9 +76,12 @@ class TestBatch5ReplayAndGates(unittest.TestCase):
             CREATE TABLE today_picks (date TEXT, word TEXT, kind TEXT);
             INSERT INTO words VALUES ('until', '/ənˈtɪl/', '直到', '{}', 1, '2026-12-09', '', '', '{}', 0, NULL, 1);
             INSERT INTO words VALUES ('culture', '/ˈkʌltʃə/', '文化', '{}', 1, '2026-12-09', '', '', '{}', 0, NULL, 2);
-            INSERT INTO review_log VALUES (1, 1, 'until', 'fwd', 1765000000, 1, 1, NULL);
-            INSERT INTO review_log VALUES (2, 1, 'until', 'fwd', 1765000100, 1, 1, NULL);
-            INSERT INTO review_log VALUES (3, 1, 'until', 'fwd', 1765000200, 1, 1, NULL);
+            INSERT INTO words VALUES ('deal', '/diːl/', '处理', '{}', 1, '2026-12-09', '', '', '{}', 0, NULL, 1);
+            INSERT INTO review_log VALUES (1, 1, 'until', 'fwd', 1765000000000, 1, 1, NULL);
+            INSERT INTO review_log VALUES (2, 1, 'until', 'fwd', 1765000100000, 1, 1, NULL);
+            INSERT INTO review_log VALUES (3, 1, 'until', 'fwd', 1765000200000, 1, 1, NULL);
+            -- Mid-session same-day rating=1 on 2026-12-09 20:06 +08:00 (1796817960000 ms) pending relearn & enrich
+            INSERT INTO review_log VALUES (4, 3, 'deal', 'fwd', 1796817960000, 1, 1, NULL);
             """
         )
         vc.commit()
@@ -93,6 +96,8 @@ class TestBatch5ReplayAndGates(unittest.TestCase):
             day="2026-12-09",
         )
         self.assertTrue(rep["passed"], f"Rehearsal failed: {rep}")
+        self.assertIn("deal", rep["e2e_session"]["sandbox_relearned_words"])
+        self.assertIn("deal", rep["e2e_session"]["sandbox_enriched_words"])
         self.assertTrue(all(rep["same_day_parity"].values()))
         self.assertTrue((out_dir / "rehearsal_report.md").exists())
         self.assertTrue((out_dir / "rehearsal_report.json").exists())

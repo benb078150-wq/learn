@@ -214,12 +214,45 @@ def run_rehearsal(
     )
     if sample_word:
         vocab_flow.v3_grade_forward(word=sample_word, rating=1, now=now)
-        vocab_flow.v4_complete_relearn(word=sample_word, relearn_rating=3, now=now)
-        vocab_flow.v5_enrich_weak_word(
-            word=sample_word,
-            hook=f"沙箱演练记忆钩子({sample_word})",
-            example=f"During the sandbox rehearsal we verified {sample_word} carefully today.",
-        )
+
+    # Complete ALL same-day pending relearns & weak-word enriches inside sandbox before L5
+    # so fresh mid-session live DB snapshots (e.g., Ben's ongoing evening session) rehearse cleanly
+    # without relaxing L5's strict daily closing audit semantics!
+    today_r1: set[str] = set()
+    today_relearned: set[str] = set()
+    today_weak: set[str] = set()
+    word_he: dict[str, tuple[str, str]] = {}
+    for ev in store.iter_events(include_synthetic=False, upcast=False):
+        p = ev.payload
+        if ev.event_type in ("vocab.word_upserted", "vocab.enriched"):
+            word_he[p["word"]] = ((p.get("hook") or "").strip(), (p.get("example") or "").strip())
+        if ev.ts[:10] != d:
+            continue
+        if ev.event_type == "vocab.graded":
+            rt = int(p.get("review_rating") or 0)
+            if rt == 1:
+                today_r1.add(p["word"])
+                today_weak.add(p["word"])
+            elif rt == 2:
+                today_weak.add(p["word"])
+        elif ev.event_type == "vocab.relearn_completed":
+            today_relearned.add(p["word"])
+
+    sandbox_relearned: list[str] = []
+    for w in sorted(today_r1 - today_relearned):
+        vocab_flow.v4_complete_relearn(word=w, relearn_rating=3, now=now)
+        sandbox_relearned.append(w)
+
+    sandbox_enriched: list[str] = []
+    for w in sorted(today_weak):
+        h, ex = word_he.get(w, ("", ""))
+        if not (h and ex):
+            vocab_flow.v5_enrich_weak_word(
+                word=w,
+                hook=h or f"沙箱演练记忆钩子({w})",
+                example=ex or f"During the sandbox rehearsal we carefully practiced {w} in context today.",
+            )
+            sandbox_enriched.append(w)
     if sample_kp_id:
         kp_flow.k4_log_attempt(
             kp_id=sample_kp_id,
@@ -288,7 +321,9 @@ def run_rehearsal(
         "e2e_session": {
             "session_id": sid,
             "reread_stamp": l1_res["reread_stamp"],
-            "sample_word_graded_relearned_enriched": sample_word,
+            "sample_word_graded": sample_word,
+            "sandbox_relearned_words": sandbox_relearned,
+            "sandbox_enriched_words": sandbox_enriched,
             "sample_kp_attempted": sample_kp_id,
             "v2_queue_locked": {"due_fwd": len(v2_res["due_fwd"]), "pinned_nails": len(v2_res["pinned_nails"])},
             "l4_prefill_draft": l4_res["draft"],
@@ -333,7 +368,7 @@ def run_rehearsal(
         "## 二、端到端晚间场真跑（L1 → L6 → Y1–Y5 全沙箱打桩）",
         "",
         f"- **L1 盘哈希签收**：`{l1_res['reread_stamp']}`",
-        f"- **词流演练（V2/V3/V4/V5）**：真实词 `{sample_word}` 评 1 → 当天回炉 → 例句钩子质检通过",
+        f"- **词流演练（V2/V3/V4/V5）**：样例词 `{sample_word}` 评 1；沙箱收尾前补齐当日全部待回炉词 {len(sandbox_relearned)} 个（`{sandbox_relearned}`）与缺钩子/例句弱词 {len(sandbox_enriched)} 个（`{sandbox_enriched}`）",
         f"- **KP 流演练（K4）**：真实 KP `{sample_kp_id}` 过判定门（非空 verdict）并喂入 KP FSRS",
         f"- **L4 预填草稿（仅数字痕迹）**：`{json.dumps(l4_res['draft'], ensure_ascii=False)}`",
         f"- **L5 收尾对账**：`passed={l5_res['passed']}`（零盲区拦截全部绿灯）",
