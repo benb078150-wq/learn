@@ -196,7 +196,7 @@ def cmd_vocab_relearn(args) -> int:
     ctx = _ctx()
     if args.word:
         vf = VocabFlow(EventStore(ctx.events_db))
-        rec = vf.v4_complete_relearn(word=args.word, relearn_rating=args.rating)
+        rec = vf.v4_complete_relearn(word=args.word, relearn_rating=args.rating, source_tag=getattr(args, "source_tag", "") or "")
         rebuild_all(ctx.events_db, ctx.projections_db)
         print(json.dumps({"relearned": args.word, "rating": args.rating, "event_id": rec.event_id}, ensure_ascii=False))
         return 0
@@ -527,7 +527,7 @@ def main(argv=None) -> int:
     p.add_argument("--twice-confirmed", action="store_true"); p.set_defaults(fn=cmd_vocab_grade)
     p = sub.add_parser("vocab-enrich"); p.add_argument("--word", required=True); p.add_argument("--hook", required=True)
     p.add_argument("--example", required=True); p.set_defaults(fn=cmd_vocab_enrich)
-    p = sub.add_parser("vocab-relearn"); p.add_argument("--day"); p.add_argument("--word"); p.add_argument("--rating", type=int, default=3)
+    p = sub.add_parser("vocab-relearn"); p.add_argument("--day"); p.add_argument("--word"); p.add_argument("--rating", type=int, default=3); p.add_argument("--source-tag", default="")
     p.set_defaults(fn=cmd_vocab_relearn)
     p = sub.add_parser("vocab-nails"); p.set_defaults(fn=cmd_vocab_nails)
     p = sub.add_parser("vocab-stats"); p.set_defaults(fn=cmd_vocab_stats)
