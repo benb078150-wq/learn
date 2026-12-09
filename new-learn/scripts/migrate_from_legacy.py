@@ -21,13 +21,14 @@ import hashlib
 import json
 import sqlite3
 import sys
+from datetime import datetime
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from core.clock import now_iso_ms
+from core.clock import TZ_SHANGHAI, now_iso_ms
 from core.events import EventStore, build_reserved_fields
 from core.projections import rebuild_all
 from core.runtime import get_runtime
@@ -48,6 +49,12 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _epoch_to_iso(val: int | float | None, fallback: str) -> str:
+    if val is None:
+        return fallback
+    num = float(val)
+    sec = num / 1000.0 if num >= 1e12 else num
+    return datetime.fromtimestamp(sec, tz=TZ_SHANGHAI).isoformat(timespec="milliseconds")
 def _row_hash(values: tuple) -> str:
     raw = json.dumps(list(values), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
@@ -303,7 +310,8 @@ def migrate(
                 null_duration_count += 1
             max_rl = max(max_rl, int(d["id"]))
             if int(d["id"]) > min_rl:
-                queue(event_id=f"mig:v:rlog:{d['id']}", flow_id="vocab", entity_id=f"word:{d['word']}:{d['direction']}", card_id=f"card_vocab_{d['word']}_{d['direction']}", event_type="vocab.graded", payload=d, source_tag="migration:vocab.db:review_log")
+                ev_ts = _epoch_to_iso(d.get("review_time"), ts_now)
+                queue(event_id=f"mig:v:rlog:{d['id']}", flow_id="vocab", entity_id=f"word:{d['word']}:{d['direction']}", card_id=f"card_vocab_{d['word']}_{d['direction']}", event_type="vocab.graded", payload=d, ts=ev_ts, source_tag="migration:vocab.db:review_log")
         new_wm_v["append_max_id"]["review_log"] = max_rl
 
         seen_picks: list[str] = []
@@ -312,7 +320,8 @@ def migrate(
             pkey = f"{d['date']}:{d['kind']}:{d['word']}"
             seen_picks.append(pkey)
             if not incremental or pkey not in old_v_picks:
-                queue(event_id=f"mig:v:pick:{pkey}", flow_id="vocab", entity_id=f"word:{d['word']}", card_id=f"card_vocab_{d['word']}", event_type="vocab.today_pick_recorded", payload=d, source_tag="migration:vocab.db:today_picks")
+                pick_ts = f"{d['date']}T08:00:00.000+08:00"
+                queue(event_id=f"mig:v:pick:{pkey}", flow_id="vocab", entity_id=f"word:{d['word']}", card_id=f"card_vocab_{d['word']}", event_type="vocab.today_pick_recorded", payload=d, ts=pick_ts, source_tag="migration:vocab.db:today_picks")
         new_wm_v["append_seen_picks"] = seen_picks
     finally:
         vcon.close()

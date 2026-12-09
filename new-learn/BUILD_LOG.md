@@ -14,3 +14,8 @@
    - V1 校验口径：**按 `1..7` 原值保真**；`tier` 是数据不是公式，不拿 `exam_freq_original.csv` 重新归层（词频表是 `tier 1–3` 的证据来源，非重算指令）。
    - V7 反向拼写准入：**仅 `tier == 1`** 允许开启反向拼写卡（与现行 `vocab.py` 一致）。
    - 同步更新 `config/flows/vocab.json` 与建造方案文档 V1 条目。
+4. **第五批活数据端到端演练捕获的真实搬运缺陷（2026-12-09）**
+   - 现象：对真实 `vocab.db` 搬运后执行晚间场 L5 收尾对账，L5 拦截了全部 88 个历史评 1 词。
+   - 根因：`migrate_from_legacy.py` 搬运 `review_log` 时未将 `review_time`（Unix 毫秒时间戳）转为历史 `ts`，导致全部历史评分事件落成搬运当天的 `ts`，被 L5 当成当日未回炉/缺钩子词。
+   - 修复：`migrate_from_legacy.py` 新增 `_epoch_to_iso()`，自动识别毫秒/秒时间戳并还原 `Asia/Shanghai` 历史 `ts`（`today_picks` 同步按 `date` 设历史 `ts`），修后活数据端到端真跑 0 差通过。
+
