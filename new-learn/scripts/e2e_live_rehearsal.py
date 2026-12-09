@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""End-to-End Live-Data Sandbox Rehearsal & Same-Day Legacy-vs-New Reconciliation Report.
+"""End-to-End Live-Data Sandbox Rehearsal & Migration-Fidelity Projection Parity Report.
 
-Ben's 2026-12-09 Hard Deliverable for Batch 5:
-1. Opens supplied live DB copies (`--learning-db`, `--vocab-db`) strictly READ-ONLY (`?mode=ro`).
-2. Migrates them into an isolated sandbox `events.db` -> `projections.db` and runs 4-layer reconciliation.
-3. Computes exact side-by-side same-day reconciliation between Legacy DB queries (`vocab.py today/relearn/nails`
-   & `learn.py due_rows` + `opening_brief.py` stuck pool) and New System projections/flows:
-   - Vocab: due_fwd set, rev_due set, load_total, brake-valve effective new cap, rev_new tier==1 pool, nails set
-   - KP: due KP set, FSRS retention triage order, status distribution
-   - Stuck: open/rechecking counts & due recheck IDs
-4. Runs a full sandbox evening session end-to-end (`L1 -> L2 -> L3 -> L4 -> L5 -> L6 -> Y1..Y5` all stubbed!)
-   including 1 real vocab forward grade + relearn + enrich and 1 KP attempt + verdict.
-5. Writes `rehearsal_report.md` and `rehearsal_report.json` into `--out-dir` (outside git repo!).
+Scope & Honesty Note (2026-12-09 fix-2026-12 Batch 0):
+- This script does NOT invoke legacy `vocab.py` / `learn.py` / `opening_brief.py` subprocesses.
+  Its Section 1 comparison executes the SAME SQL/Python snapshot helpers against the read-only
+  legacy DB tables vs. the migrated `projections.db` tables — proving **migration data fidelity
+  and projection-query parity**, NOT black-box behavioral equivalence against legacy scripts
+  (true subprocess differential verification belongs to the dedicated `diff_legacy_vs_new.py`).
+- Steps performed (100% sandbox, strictly read-only on inputs):
+  1. Opens supplied live DB copies (`--learning-db`, `--vocab-db`) strictly READ-ONLY (`?mode=ro`).
+  2. Migrates them into an isolated sandbox `events.db` -> `projections.db` and runs 4-layer reconciliation.
+  3. Runs identical snapshot queries against legacy tables vs. `projections.db` (due_fwd, due_rev,
+     load_total, brake-valve cap, tier-1 rev_new pool, nails, due KPs + FSRS triage order, stuck pool).
+  4. Runs a full sandbox evening session end-to-end (`L1 -> L2 -> L3 -> L4 -> L5 -> L6 -> Y1..Y5`,
+     all external writes stubbed) on the migrated ledger.
+  5. Writes `rehearsal_report.md` and `rehearsal_report.json` into `--out-dir` (outside git repo!).
 """
 from __future__ import annotations
 
@@ -337,15 +340,16 @@ def run_rehearsal(
     (out_dir / "rehearsal_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 
     md_lines = [
-        f"# 切换前沙箱活数据端到端演练报告（{d}）",
+        f"# 沙箱活数据迁移保真核对与端到端演练报告（{d}）",
         "",
         f"- **总结论**：`{'PASS' if all_passed else 'FAIL'}`",
         f"- **源库（只读副本）**：`{learning_db.name}` + `{vocab_db.name}`",
         f"- **迁移事件数**：{mig['events_inserted']} 条｜**四层对账**：`{'PASS' if rec_ok else 'FAIL'}`",
+        "- **口径说明**：下表由同一查询函数分别读旧表与 `projections.db`，验证的是**搬运保真与投影同口径一致**（未调用老系统脚本子进程；真黑盒行为差分由 `diff_legacy_vs_new.py` 承担）。",
         "",
-        "## 一、老系统 vs 新系统同日产出逐项对账",
+        "## 一、旧表 vs 新投影同口径逐项核对（搬运保真）",
         "",
-        "| 对账项 | 老系统产出 | 新系统产出 | 逐项一致 |",
+        "| 核对项 | 旧表查询值 | 新投影查询值 | 逐项一致 |",
         "|---|---|---|---|",
     ]
     num_map = report["legacy_vs_new_numbers"]
@@ -381,7 +385,9 @@ def run_rehearsal(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Ben's Batch 5 E2E live-data rehearsal & Legacy-vs-New report")
+    parser = argparse.ArgumentParser(
+        description="Sandbox E2E live-data rehearsal & migration-fidelity projection parity report (does not invoke legacy scripts)"
+    )
     parser.add_argument("--learning-db", type=Path, required=True)
     parser.add_argument("--vocab-db", type=Path, required=True)
     parser.add_argument("--exam-freq-csv", type=Path, default=None)

@@ -449,6 +449,30 @@ class EventStore:
         finally:
             ro.close()
 
+    def iter_entity_events(
+        self,
+        flow_id: str,
+        entity_id: str,
+        *,
+        include_synthetic: bool = True,
+        upcast: bool = True,
+    ) -> list[EventRecord]:
+        """Indexed per-entity event query using idx_events_flow_entity(flow_id, entity_id, seq)."""
+        ro = self._connect_ro()
+        try:
+            sql = "SELECT * FROM events WHERE flow_id IN (?, 'system') AND entity_id = ?"
+            params: list = [flow_id, entity_id]
+            if not include_synthetic:
+                sql += " AND is_synthetic = 0"
+            sql += " ORDER BY seq ASC"
+            rows = ro.execute(sql, params).fetchall()
+            out = [self._row_to_record(r, upcast=upcast) for r in rows]
+            if not include_synthetic:
+                out = [e for e in out if not e.is_synthetic]
+            return out
+        finally:
+            ro.close()
+
     def count_events(self, *, include_synthetic: bool = True) -> int:
         ro = self._connect_ro()
         try:

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from core.clock import TZ_SHANGHAI, now_dt
 from core.events import EventRecord, EventStore
-from core.gate import TransitionGate
+from core.gate import GateRejectedError, TransitionGate
 from core.runtime import FLOWS_DIR
 
 VALID_ROLES = frozenset({"active_binding", "stage_gated", "archive_source", "deprecated"})
@@ -201,15 +201,16 @@ class MaterialsFlow:
                 "index_ref": index_ref,
             },
         )
-        if not complete:
-            raise MaterialsFlowError(
-                f"M2 完整度锁死 ({material_id})：存在未提取缺页/图片（{missing_pages_note or '未注明页码'}），已锁 incomplete 禁入 M3"
-            )
-
         to_st = "END" if role in ("archive_source", "deprecated") else "M3"
-        self.gate.try_advance(
-            flow_id="materials", entity_id=material_id, card_id=self._card_id(material_id), from_station="M2", to_station=to_st
-        )
+        # M2 completeness & syllabus gate delegated directly to Gate + materials.json M2 predicate
+        try:
+            self.gate.try_advance(
+                flow_id="materials", entity_id=material_id, card_id=self._card_id(material_id), from_station="M2", to_station=to_st
+            )
+        except GateRejectedError as exc:
+            raise MaterialsFlowError(
+                f"M2 完整度/质量关锁死 ({material_id})：{missing_pages_note or exc}"
+            ) from exc
         return {"material_id": material_id, "role": role, "next_station": to_st}
 
     def m3_bind_triggers(self, *, material_id: str, triggers: dict, now: datetime | None = None) -> dict:
@@ -222,10 +223,6 @@ class MaterialsFlow:
             raise MaterialsFlowError(f"M3 拒收 ({material_id})：材料处于 incomplete，请先在 M2 补齐提取")
 
         clean = {k: v for k, v in (triggers or {}).items() if k in VALID_TRIGGER_KEYS and v}
-        if m["role"] == "active_binding" and not clean:
-            raise MaterialsFlowError(
-                f"M3 硬门拒收 ({material_id})：active_binding 材料必须至少绑定一个触发器 (kp_ids/slot/session_type/stage_from)"
-            )
         cur = now or now_dt()
         self.store.append(
             flow_id="materials",
@@ -239,7 +236,16 @@ class MaterialsFlow:
             ts=cur.isoformat(),
             payload={"material_id": material_id, "triggers": clean},
         )
-        # Re-emit material.registered projection update with role/complete/triggers synced
+        # M3 non-empty trigger gate for active_binding delegated directly to Gate + materials.json M3 predicate
+        try:
+            self.gate.try_advance(
+                flow_id="materials", entity_id=material_id, card_id=self._card_id(material_id), from_station="M3", to_station="M4"
+            )
+        except GateRejectedError as exc:
+            raise MaterialsFlowError(
+                f"M3 硬门拒收 ({material_id})：active_binding 材料必须至少绑定一个触发器 ({exc})"
+            ) from exc
+        # Re-emit material.registered projection update only after Gate passes
         self.store.append(
             flow_id="materials",
             entity_id=material_id,
@@ -259,9 +265,6 @@ class MaterialsFlow:
                 "sha256": m["sha256"],
                 "triggers": clean,
             },
-        )
-        self.gate.try_advance(
-            flow_id="materials", entity_id=material_id, card_id=self._card_id(material_id), from_station="M3", to_station="M4"
         )
         return {"material_id": material_id, "triggers": clean, "next_station": "M4"}
 

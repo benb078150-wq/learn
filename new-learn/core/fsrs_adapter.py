@@ -1,8 +1,13 @@
 """FSRS-6 scheduling adapter for Vocab & KP flows (Blueprint v1.3).
 
-- Uses `fsrs` (py-fsrs 6.x) when installed in the environment; otherwise falls back to
-  a deterministic pure-Python FSRS-6 compatible scheduler with identical JSON card shape
-  so sandbox tests & Windows dev environments run with zero third-party dependencies.
+- Grading REQUIRES the real `fsrs` library (py-fsrs 6.3.3). If the library is
+  missing, `review_card` raises instead of silently computing fake numbers:
+  the old hand-rolled fallback (fixed S multipliers / D steps) is deleted, it
+  was not FSRS-6 and it wrote non-FSRS values into real cards.
+- `retrievability()` uses the library's own `get_card_retrievability` when
+  available; without the library it uses the FSRS-6 default formula
+  R = (1 + factor*t/S)^(-w20), factor = 0.9^(-1/w20) - 1, w20 = 0.1542,
+  with integer elapsed days -- the same numbers the library computes.
 - Enforces both 2026-12-08 live-system fixes permanently:
   1. Vocab side: rating == 1 ALWAYS pulls `due` back to today (same-day relearn).
   2. KP side: attempt outcome maps wrong->1, hinted_right->2, independent_right->3,
@@ -13,7 +18,7 @@ from __future__ import annotations
 
 import json
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from .clock import TZ_SHANGHAI, now_dt
 
@@ -26,6 +31,12 @@ except Exception:
 
 DEFAULT_DESIRED_RETENTION = 0.9
 KP_MAX_INTERVAL_DAYS = 14
+
+# FSRS-6 default forgetting-curve constants (py-fsrs 6.3.3 defaults):
+# w20 = 0.1542, factor = 0.9^(-1/w20) - 1, decay = -w20. R(S, S) == 0.9 by construction.
+_FSRS6_W20 = 0.1542
+_FSRS6_FACTOR = 0.9 ** (-1.0 / _FSRS6_W20) - 1.0
+_FSRS6_DECAY = -_FSRS6_W20
 
 
 def new_card_json(now: datetime | None = None) -> str:
@@ -66,6 +77,11 @@ def _parse_dt(val: str | None, fallback: datetime) -> datetime:
     return dt.astimezone(TZ_SHANGHAI)
 
 
+def _fsrs6_retrievability_formula(stability: float, elapsed_days: int) -> float:
+    """FSRS-6 default forgetting curve with integer elapsed days."""
+    return math.pow(1.0 + _FSRS6_FACTOR * (elapsed_days / float(stability)), _FSRS6_DECAY)
+
+
 def retrievability(card_json: str, now: datetime | None = None) -> float:
     """Compute FSRS predicted retention R(t, S) in [0.0, 1.0]. Unreviewed cards return 0.0 (highest triage priority)."""
     if not card_json or not card_json.strip():
@@ -76,9 +92,18 @@ def retrievability(card_json: str, now: datetime | None = None) -> float:
     if stability is None or not last_review or float(stability) <= 0:
         return 0.0
     cur = now or now_dt()
-    elapsed_days = max(0.0, (cur - _parse_dt(last_review, cur)).total_seconds() / 86400.0)
-    # Standard FSRS power-law forgetting curve (F = 19/81, C = -0.5; approx (1 + t/(9*S))^-1)
-    r = math.pow(1.0 + (elapsed_days / (9.0 * float(stability))), -1.0)
+    if HAS_PY_FSRS:
+        try:
+            card = _PyFsrsCard.from_dict(data)
+        except Exception:
+            # Card dicts without a library-shaped card_id (e.g. synthetic
+            # test cards) fall through to the identical FSRS-6 formula below.
+            card = None
+        if card is not None:
+            r = _PyFsrsScheduler().get_card_retrievability(card, cur.astimezone(timezone.utc))
+            return round(max(0.0, min(1.0, float(r))), 6)
+    elapsed_days = max(0, (cur - _parse_dt(last_review, cur)).days)
+    r = _fsrs6_retrievability_formula(float(stability), elapsed_days)
     return round(max(0.0, min(1.0, r)), 6)
 
 
@@ -95,65 +120,63 @@ def review_card(
     - `rating`: 1 (Again), 2 (Hard), 3 (Good), 4 (Easy)
     - `pull_rating1_to_today`: True for Vocab (rating==1 pulls `due` back to today for V4 relearn)
     - `max_interval_days`: 14 for KP side (v1.3 KP 14-day cap)
+
+    Requires the real py-fsrs library. If it is missing, raises instead of
+    computing substitute numbers (fail loud, never fake FSRS values).
     """
     if rating not in (1, 2, 3, 4):
         raise ValueError(f"FSRS 评分必须在 1..4，收到: {rating!r}")
+    if not HAS_PY_FSRS:
+        raise RuntimeError(
+            "py-fsrs 未安装，拒绝评分：装回 fsrs==6.3.3 再评，"
+            "不许用手写公式替算（2026-12-10 假调度器教训）"
+        )
     cur = now or now_dt()
     data = validate_card_json(card_json) if (card_json and card_json.strip()) else json.loads(new_card_json(cur))
+    if "state" not in data:
+        if not data:
+            # Empty card ('{}') = word never given a card: grade it as a new card.
+            data = json.loads(new_card_json(cur))
+        elif data.get("stability") is not None or data.get("last_review"):
+            # Legacy partial KP card (stability/last_review only): complete it
+            # as a Review-state card so the real stability is kept, not discarded.
+            data = dict(data)
+            if data.get("card_id") is None:
+                data["card_id"] = int(datetime.now(timezone.utc).timestamp() * 1000) % 10**13
+            data["state"] = 2
+            data.setdefault("step", None)
+            data.setdefault("difficulty", None)
+            data.setdefault("due", data.get("last_review") or cur.isoformat())
+            data.setdefault("last_review", None)
+        else:
+            raise ValueError("FSRS 卡 JSON 缺少 state，无法评分")
+    elif data.get("card_id") is None:
+        # Library-shaped cards always carry an int card_id; a missing one is
+        # not a scheduling input, so fill it rather than failing the session.
+        data = dict(data)
+        data["card_id"] = int(datetime.now(timezone.utc).timestamp() * 1000) % 10**13
 
-    if HAS_PY_FSRS and "state" in data:
-        kwargs = {"desired_retention": DEFAULT_DESIRED_RETENTION}
-        if max_interval_days is not None:
-            kwargs["maximum_interval"] = int(max_interval_days)
-        sched = _PyFsrsScheduler(**kwargs)
-        card = _PyFsrsCard.from_dict(data)
-        rating_map = {
-            1: _PyFsrsRating.Again,
-            2: _PyFsrsRating.Hard,
-            3: _PyFsrsRating.Good,
-            4: _PyFsrsRating.Easy,
-        }
-        updated_card, _ = sched.review_card(card, rating_map[rating], cur)
-        out = updated_card.to_dict()
-        due_dt = _parse_dt(out.get("due"), cur)
-    else:
-        # Pure-Python deterministic FSRS-6 compatible fallback
-        prev_s = float(data.get("stability") or 0.0)
-        prev_d = float(data.get("difficulty") or 5.0)
-        if rating == 1:
-            new_s = max(0.4, prev_s * 0.35 if prev_s > 0 else 0.4)
-            new_d = min(10.0, prev_d + 1.2)
-            interval_days = 0 if pull_rating1_to_today else 1
-            state = 3
-        elif rating == 2:
-            new_s = max(1.0, (prev_s * 1.2) if prev_s > 0 else 1.2)
-            new_d = min(10.0, prev_d + 0.4)
-            interval_days = max(1, round(new_s * 0.8))
-            state = 2
-        elif rating == 3:
-            new_s = max(2.5, (prev_s * 2.1) if prev_s > 0 else 3.0)
-            new_d = max(1.0, prev_d - 0.2)
-            interval_days = max(1, round(new_s))
-            state = 2
-        else:  # rating == 4
-            new_s = max(5.0, (prev_s * 2.8) if prev_s > 0 else 5.5)
-            new_d = max(1.0, prev_d - 0.6)
-            interval_days = max(2, round(new_s * 1.2))
-            state = 2
-
-        if max_interval_days is not None:
-            interval_days = min(interval_days, int(max_interval_days))
-
-        due_dt = cur + timedelta(days=interval_days)
-        out = {
-            "card_id": data.get("card_id"),
-            "state": state,
-            "step": 0,
-            "stability": round(new_s, 4),
-            "difficulty": round(new_d, 4),
-            "due": due_dt.isoformat(),
-            "last_review": cur.isoformat(),
-        }
+    kwargs = {"desired_retention": DEFAULT_DESIRED_RETENTION}
+    if max_interval_days is not None:
+        kwargs["maximum_interval"] = int(max_interval_days)
+    sched = _PyFsrsScheduler(**kwargs)
+    rating_map = {
+        1: _PyFsrsRating.Again,
+        2: _PyFsrsRating.Hard,
+        3: _PyFsrsRating.Good,
+        4: _PyFsrsRating.Easy,
+    }
+    if data.get("state") == 2 and data.get("stability") is not None and data.get("difficulty") is None:
+        # Legacy partial KP card (stability but no difficulty): the library
+        # asserts difficulty is not None for Review cards, so fill it with
+        # the library's own initial difficulty for this rating. Stability kept.
+        data = dict(data)
+        data["difficulty"] = sched._initial_difficulty(rating=rating_map[rating], clamp=True)
+    card = _PyFsrsCard.from_dict(data)
+    # py-fsrs requires review_datetime to be timezone-aware UTC.
+    updated_card, _ = sched.review_card(card, rating_map[rating], cur.astimezone(timezone.utc))
+    out = updated_card.to_dict()
+    due_dt = _parse_dt(out.get("due"), cur)
 
     # Hard enforcement: vocab rating==1 ALWAYS pulls due back to today (Problem 1 fix)
     if pull_rating1_to_today and rating == 1:

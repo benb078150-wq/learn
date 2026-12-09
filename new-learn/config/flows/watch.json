@@ -3,7 +3,12 @@
   "name": "盯守流",
   "block": "service",
   "version": 1,
-  "entry_stations": ["D1", "D3", "D4", "D6"],
+  "entry_stations": [
+    "D1",
+    "D3",
+    "D4",
+    "D6"
+  ],
   "stations": [
     {
       "station_id": "D1",
@@ -18,7 +23,11 @@
         "无条件或条件已满足而缺席时立即生成expected_event.missing当天报警",
         "每日注入1条synthetic:true假学习事件走完评分->事件账->投影->核对终点（业务投影物理排除）"
       ],
-      "produces_events": ["watch.registry_audited", "expected_event.missing", "watch.synthetic_probe_passed"],
+      "produces_events": [
+        "watch.registry_audited",
+        "expected_event.missing",
+        "watch.synthetic_probe_passed"
+      ],
       "consumes_events": [
         "clock.tick",
         "sync.stamped",
@@ -42,7 +51,26 @@
           "required_event_type": "watch.registry_audited",
           "cross_checkable": false,
           "optional": false,
-          "description": "audit-registry零漏登记、满足条件的预期事件无当天缺席、合法静默窗记skipped_window"
+          "description": "audit-registry零漏登记、满足条件的预期事件无当天缺席、合法静默窗记skipped_window",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "watch.registry_audited",
+                "field": "unregistered_crons",
+                "cmp": "==",
+                "value": 0
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "watch.registry_audited",
+                "field": "synthetic_probe_ok",
+                "cmp": "bool",
+                "value": true
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -51,10 +79,38 @@
         "terminal_target": "D5"
       },
       "branches": [
-        {"when": "missing_expected_event_or_probe_fail", "to": "D5", "kind": "branch"},
-        {"when": "audit_ok", "to": "D2", "kind": "main"}
+        {
+          "when": "missing_expected_event_or_probe_fail",
+          "to": "D5",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "watch.registry_audited",
+            "field": "missing_expected_count",
+            "cmp": ">=",
+            "value": 1
+          }
+        },
+        {
+          "when": "audit_ok",
+          "to": "D2",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "watch.registry_audited",
+            "field": "missing_expected_count",
+            "cmp": "==",
+            "value": 0
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "D2",
@@ -68,8 +124,15 @@
         "执行各站timeout.action：学习链超时严格遵守提问规格（固定+事件时刻不做作息学习；先读当周课表/日历避开上课与睡眠；受每日打扰上限约束；if-then一键成约［实施意图元分析］）",
         "命中上课/睡眠或超日上限的提问自动并入下次开场清单"
       ],
-      "produces_events": ["watch.swept", "watch.prompt_queued"],
-      "consumes_events": ["watch.registry_audited", "material.calendar_updated", "handoff.created"],
+      "produces_events": [
+        "watch.swept",
+        "watch.prompt_queued"
+      ],
+      "consumes_events": [
+        "watch.registry_audited",
+        "material.calendar_updated",
+        "handoff.created"
+      ],
       "exit_evidence": [
         {
           "key": "wip_and_timeout_swept",
@@ -77,7 +140,13 @@
           "required_event_type": "watch.swept",
           "cross_checkable": false,
           "optional": false,
-          "description": "watch.swept含各站WIP快照、当周课表避让校验与当日打扰计数"
+          "description": "watch.swept含各站WIP快照、当周课表避让校验与当日打扰计数",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "watch.swept",
+            "field": "run_id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -86,10 +155,24 @@
         "terminal_target": "D5"
       },
       "branches": [
-        {"when": "alert_triggered", "to": "D5", "kind": "branch"},
-        {"when": "sweep_clean", "to": "D5", "kind": "main"}
+        {
+          "when": "alert_triggered",
+          "to": "D5",
+          "kind": "branch"
+        },
+        {
+          "when": "sweep_clean",
+          "to": "D5",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "D3",
@@ -103,8 +186,16 @@
         "核查9项：单词FSRS回炉与拟合400/1000、KP FSRS喂卡、sessions/metrics/review_events产出、KP已掌握破冰、月度两件、弱词hook/example完整率、知识库14天取用率、自报占比与连报异常(预留抽检字段)、报警可行动率",
         "偶发缺产出宽限内先入watchlist，越宽限overdue发硬交接单推流6与D5"
       ],
-      "produces_events": ["watch.duty_report", "handoff.created"],
-      "consumes_events": ["clock.tick", "watch.swept", "session.closed_audit", "material.used"],
+      "produces_events": [
+        "watch.duty_report",
+        "handoff.created"
+      ],
+      "consumes_events": [
+        "clock.tick",
+        "watch.swept",
+        "session.closed_audit",
+        "material.used"
+      ],
       "exit_evidence": [
         {
           "key": "duty_report_persisted",
@@ -112,7 +203,13 @@
           "required_event_type": "watch.duty_report",
           "cross_checkable": false,
           "optional": false,
-          "description": "产出各机制实测值、healthy/watchlist/overdue判定及预留burn_rate_meta字段"
+          "description": "产出各机制实测值、healthy/watchlist/overdue判定及预留burn_rate_meta字段",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "watch.duty_report",
+            "field": "report_id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -121,10 +218,37 @@
         "terminal_target": "D5"
       },
       "branches": [
-        {"when": "overdue_detected", "to": "D5", "kind": "branch"},
-        {"when": "all_healthy_or_watchlist", "to": "handoff:weekly:W5", "kind": "main"}
+        {
+          "when": "overdue_detected",
+          "to": "D5",
+          "kind": "branch",
+          "predicate": {
+            "op": "len_gte",
+            "event_type": "watch.duty_report",
+            "field": "overdue",
+            "min_len": 1
+          }
+        },
+        {
+          "when": "all_healthy_or_watchlist",
+          "to": "handoff:weekly:W5",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "watch.duty_report",
+            "field": "overdue",
+            "cmp": "==",
+            "value": []
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "D4",
@@ -137,8 +261,15 @@
         "只查真实学习事件(attempt/review/vocab.graded，严禁含synthetic与闲聊)+读calendar豁免+rest_days",
         "严格状态机跃迁：normal -> silent_48h_asked(同轮仅问1次) -> power_save(72h自动切换) -> recovery_d1 -> recovery_d2 -> normal"
       ],
-      "produces_events": ["watch.silence_state_updated"],
-      "consumes_events": ["clock.tick", "attempt.logged", "vocab.graded", "weekly.stage_switched"],
+      "produces_events": [
+        "watch.silence_state_updated"
+      ],
+      "consumes_events": [
+        "clock.tick",
+        "attempt.logged",
+        "vocab.graded",
+        "weekly.stage_switched"
+      ],
       "exit_evidence": [
         {
           "key": "silence_state_transition_valid",
@@ -146,7 +277,20 @@
           "required_event_type": "watch.silence_state_updated",
           "cross_checkable": false,
           "optional": false,
-          "description": "silence_state事件落盘且状态跃迁合法"
+          "description": "silence_state事件落盘且状态跃迁合法",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "watch.silence_state_updated",
+            "field": "next_state",
+            "cmp": "in",
+            "value": [
+              "normal",
+              "silent_48h_asked",
+              "power_save",
+              "recovery_d1",
+              "recovery_d2"
+            ]
+          }
         }
       ],
       "timeout": {
@@ -155,9 +299,19 @@
         "terminal_target": "D5"
       },
       "branches": [
-        {"when": "state_checked", "to": "D5", "kind": "main"}
+        {
+          "when": "state_checked",
+          "to": "D5",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "D5",
@@ -172,7 +326,10 @@
         "连续3天无Ben输入自动切降级态，只留最高优先级(提分/Tier-0)报警",
         "本地聚合全部机制心跳算出缺席清单留本地读，外部只发1个Healthchecks聚合心跳（全绿GET / 缺席或Tier-0连败>=2发POST /fail）"
       ],
-      "produces_events": ["watch.alert_dispatched", "watch.heartbeat_aggregated"],
+      "produces_events": [
+        "watch.alert_dispatched",
+        "watch.heartbeat_aggregated"
+      ],
       "consumes_events": [
         "watch.registry_audited",
         "expected_event.missing",
@@ -190,7 +347,14 @@
           "required_event_type": "watch.heartbeat_aggregated",
           "cross_checkable": false,
           "optional": false,
-          "description": "处置动作/日预算/降级态校验通过、本地缺席清单落盘、单一聚合外部心跳(或桩)成功"
+          "description": "处置动作/日预算/降级态校验通过、本地缺席清单落盘、单一聚合外部心跳(或桩)成功",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "watch.heartbeat_aggregated",
+            "field": "external_check_count",
+            "cmp": "==",
+            "value": 1
+          }
         }
       ],
       "timeout": {
@@ -199,9 +363,19 @@
         "terminal_target": "END"
       },
       "branches": [
-        {"when": "dispatched_and_pinged", "to": "END", "kind": "main"}
+        {
+          "when": "dispatched_and_pinged",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.995, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.995,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "D6",
@@ -214,8 +388,14 @@
         "沙箱混沌演习：立稳态假设清单，从真实故障清单选题小剂量注入，严格只注synthetic:true合成数据，落盘drill.experiment_recorded",
         "生产预告演习：每月1次提前告知Ben(announced:true)，受控窗口验证L1主聊天+单一聚合Healthchecks /fail真响并清理演习标"
       ],
-      "produces_events": ["drill.experiment_recorded", "drill.alert_received"],
-      "consumes_events": ["clock.tick", "watch.alert_dispatched"],
+      "produces_events": [
+        "drill.experiment_recorded",
+        "drill.alert_received"
+      ],
+      "consumes_events": [
+        "clock.tick",
+        "watch.alert_dispatched"
+      ],
       "exit_evidence": [
         {
           "key": "drill_recorded_and_alert_confirmed",
@@ -223,7 +403,25 @@
           "required_event_type": "drill.experiment_recorded",
           "cross_checkable": false,
           "optional": false,
-          "description": "实验记录与真响回执齐全（生产演习须announced==true）"
+          "description": "实验记录与真响回执齐全（生产演习须announced==true）",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "drill.experiment_recorded",
+                "field": "steady_state_hypothesis",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "drill.experiment_recorded",
+                "field": "synthetic_isolation_violations",
+                "cmp": "==",
+                "value": 0
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -232,10 +430,24 @@
         "terminal_target": "D5"
       },
       "branches": [
-        {"when": "drill_failed_alert_channel", "to": "D5", "kind": "branch"},
-        {"when": "drill_passed", "to": "END", "kind": "main"}
+        {
+          "when": "drill_failed_alert_channel",
+          "to": "D5",
+          "kind": "branch"
+        },
+        {
+          "when": "drill_passed",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 720, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 720,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }

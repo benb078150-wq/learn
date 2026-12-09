@@ -3,7 +3,9 @@
   "name": "新件窗口",
   "block": "intake",
   "version": 1,
-  "entry_stations": ["N1"],
+  "entry_stations": [
+    "N1"
+  ],
   "stations": [
     {
       "station_id": "N1",
@@ -16,8 +18,13 @@
         "登记名称、归属(提分/约束/运维)、山东专升本大纲相关性、最小履职清单、试跑截止日(默认14天)",
         "评估若实为既有流的一站则直接转入流11或流1，不另开新件"
       ],
-      "produces_events": ["intake.registered"],
-      "consumes_events": ["ben.input", "handoff.created"],
+      "produces_events": [
+        "intake.registered"
+      ],
+      "consumes_events": [
+        "ben.input",
+        "handoff.created"
+      ],
       "exit_evidence": [
         {
           "key": "intake_four_fields_complete",
@@ -25,7 +32,42 @@
           "required_event_type": "intake.registered",
           "cross_checkable": false,
           "optional": false,
-          "description": "归属、大纲相关性、最小履职清单、截止日四项齐全"
+          "description": "归属、大纲相关性、最小履职清单、截止日四项齐全",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "intake.registered",
+                "field": "name",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "intake.registered",
+                "field": "category",
+                "cmp": "in",
+                "value": [
+                  "提分",
+                  "约束",
+                  "运维"
+                ]
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "intake.registered",
+                "field": "syllabus_relevant",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "len_gte",
+                "event_type": "intake.registered",
+                "field": "duty_checklist",
+                "min_len": 1
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -34,11 +76,29 @@
         "terminal_target": "END"
       },
       "branches": [
-        {"when": "belongs_to_existing_flow_rule", "to": "handoff:rules:R1", "kind": "branch"},
-        {"when": "belongs_to_existing_flow_code", "to": "handoff:syschange:X1", "kind": "branch"},
-        {"when": "approved_for_pilot", "to": "N2", "kind": "main"}
+        {
+          "when": "belongs_to_existing_flow_rule",
+          "to": "handoff:rules:R1",
+          "kind": "branch"
+        },
+        {
+          "when": "belongs_to_existing_flow_code",
+          "to": "handoff:syschange:X1",
+          "kind": "branch"
+        },
+        {
+          "when": "approved_for_pilot",
+          "to": "N2",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "N2",
@@ -51,8 +111,14 @@
         "在隔离开关下跑真实样本（如种子源须真抓到1条讲稿并产出1条台账互证知识点才算跑通），只计数不绑死主链",
         "发现核心取数不通立即暂停止损，绝不挂空转cron"
       ],
-      "produces_events": ["intake.pilot_output", "intake.pilot_paused"],
-      "consumes_events": ["intake.registered", "clock.tick"],
+      "produces_events": [
+        "intake.pilot_output",
+        "intake.pilot_paused"
+      ],
+      "consumes_events": [
+        "intake.registered",
+        "clock.tick"
+      ],
       "exit_evidence": [
         {
           "key": "pilot_real_output_recorded",
@@ -60,7 +126,24 @@
           "required_event_type": "intake.pilot_output",
           "cross_checkable": false,
           "optional": false,
-          "description": "试跑期内产生>=1条符合履职清单的真实产出事件"
+          "description": "试跑期内产生>=1条符合履职清单的真实产出事件",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "intake.pilot_output",
+                "field": "output_summary",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "intake.pilot_output",
+                "field": "evidence_ref",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -69,9 +152,19 @@
         "terminal_target": "N3"
       },
       "branches": [
-        {"when": "pilot_paused_or_deadline_reached", "to": "N3", "kind": "main"}
+        {
+          "when": "pilot_paused_or_deadline_reached",
+          "to": "N3",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 336, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 336,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "N3",
@@ -83,8 +176,14 @@
       "actions": [
         "对比履职清单实测产出与维护成本，向Ben提交一页「转正/延期/下架」建议单（全用工具查出的数）"
       ],
-      "produces_events": ["intake.reviewed"],
-      "consumes_events": ["intake.pilot_output", "intake.pilot_paused", "clock.tick"],
+      "produces_events": [
+        "intake.reviewed"
+      ],
+      "consumes_events": [
+        "intake.pilot_output",
+        "intake.pilot_paused",
+        "clock.tick"
+      ],
       "exit_evidence": [
         {
           "key": "pilot_review_report_complete",
@@ -92,7 +191,18 @@
           "required_event_type": "intake.reviewed",
           "cross_checkable": false,
           "optional": false,
-          "description": "实测产出报告完整且全部数字由工具查出"
+          "description": "实测产出报告完整且全部数字由工具查出",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "intake.reviewed",
+            "field": "recommendation",
+            "cmp": "in",
+            "value": [
+              "graduate",
+              "extend",
+              "retire"
+            ]
+          }
         }
       ],
       "timeout": {
@@ -101,10 +211,41 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "extend_pilot", "to": "N2", "kind": "loop"},
-        {"when": "ready_for_ben_decision", "to": "N4", "kind": "main"}
+        {
+          "when": "extend_pilot",
+          "to": "N2",
+          "kind": "loop",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "intake.reviewed",
+            "field": "recommendation",
+            "cmp": "==",
+            "value": "extend"
+          }
+        },
+        {
+          "when": "ready_for_ben_decision",
+          "to": "N4",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "intake.reviewed",
+            "field": "recommendation",
+            "cmp": "in",
+            "value": [
+              "graduate",
+              "retire"
+            ]
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "N4",
@@ -117,8 +258,14 @@
         "转正则走流11 X1正式并入既有流或立新流并登记流10盯守册",
         "下架则彻底物理清除入口与配置（只留事件历史），零孤儿残留"
       ],
-      "produces_events": ["intake.graduated", "intake.retired"],
-      "consumes_events": ["intake.reviewed", "intake.ben_decided"],
+      "produces_events": [
+        "intake.graduated",
+        "intake.retired"
+      ],
+      "consumes_events": [
+        "intake.reviewed",
+        "intake.ben_decided"
+      ],
       "exit_evidence": [
         {
           "key": "ben_final_decision",
@@ -134,7 +281,14 @@
           "required_event_type": "intake.graduated",
           "cross_checkable": false,
           "optional": true,
-          "description": "转正交接至流11（若下架则为intake.retired）"
+          "description": "转正交接至流11（若下架则为intake.retired）",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "intake.graduated",
+            "field": "decision",
+            "cmp": "==",
+            "value": "graduate"
+          }
         }
       ],
       "timeout": {
@@ -143,10 +297,50 @@
         "terminal_target": "none"
       },
       "branches": [
-        {"when": "graduated_to_syschange", "to": "handoff:syschange:X1", "kind": "branch"},
-        {"when": "retired_cleanly", "to": "END", "kind": "main"}
+        {
+          "when": "graduated_to_syschange",
+          "to": "handoff:syschange:X1",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "intake.graduated",
+            "field": "decision",
+            "cmp": "==",
+            "value": "graduate"
+          }
+        },
+        {
+          "when": "retired_cleanly",
+          "to": "END",
+          "kind": "main",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "intake.retired",
+                "field": "decision",
+                "cmp": "==",
+                "value": "retire"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "intake.retired",
+                "field": "residual_entries_cleaned",
+                "cmp": "bool",
+                "value": true
+              }
+            ]
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 1.0, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 1.0,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }

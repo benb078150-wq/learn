@@ -19,7 +19,7 @@ from pathlib import Path
 
 from core.clock import TZ_SHANGHAI, now_dt
 from core.events import EventRecord, EventStore
-from core.gate import TransitionGate
+from core.gate import GateRejectedError, TransitionGate
 from core.runtime import FLOWS_DIR
 
 VALID_SUBJECTS = frozenset({"math", "english", "computer", "chinese"})
@@ -89,6 +89,7 @@ class StuckFlow:
             station_to="S1",
             actor="ben",
             evidence_kind="verified",
+            ts=cur.isoformat(),
             payload={
                 "id": stuck_id,
                 "kp_id": kp_id,
@@ -339,11 +340,6 @@ class StuckFlow:
             )
             return {"stuck_id": stuck_id, "passed": False, "next_station": "S3"}
 
-        # Passing close requires >=2 days delay!
-        if days_since_created < 2:
-            raise StuckFlowError(
-                f"S5 延迟硬门拦截 ({stuck_id})：入池仅 {days_since_created} 天 (<2 天)，禁止当晚或次日直接关停！"
-            )
         if not st.get("kp_id") and not (no_kp_override_reason or "").strip():
             raise StuckFlowError(f"S5 越门拦截 ({stuck_id})：无 kp_id 卡点关停必须提供显式 override_reason")
 
@@ -356,17 +352,22 @@ class StuckFlow:
             station_to="S5",
             actor="ben",
             evidence_kind="verified",
+            ts=cur.isoformat(),
             payload={"id": stuck_id, "rating": int(rating), "days_since_created": days_since_created},
         )
         sr = {"no_kp_override_reason": {"note": no_kp_override_reason.strip()}} if (not st.get("kp_id")) else None
-        self.gate.try_advance(
-            flow_id="stuck",
-            entity_id=stuck_id,
-            card_id=self._card_id(stuck_id),
-            from_station="S5",
-            to_station="S6",
-            provided_self_reports=sr,
-        )
+        # >=2d delayed recheck gate delegated solely to Gate + stuck.json S5 predicate (elapsed_days_gte >= 2)
+        try:
+            self.gate.try_advance(
+                flow_id="stuck",
+                entity_id=stuck_id,
+                card_id=self._card_id(stuck_id),
+                from_station="S5",
+                to_station="S6",
+                provided_self_reports=sr,
+            )
+        except GateRejectedError as exc:
+            raise StuckFlowError(f"S5 延迟硬门拦截 ({stuck_id})：{exc}") from exc
         # S6 terminal closure
         updated = dict(st)
         updated["status"] = "closed"

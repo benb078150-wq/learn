@@ -42,6 +42,13 @@ if str(PACKAGE_ROOT) not in sys.path:
 os.environ.setdefault("STUDY_ENV", "prod")
 
 from core.clock import TZ_SHANGHAI, now_dt, today_ymd  # noqa: E402
+from core.evaluators import (  # noqa: E402
+    compute_calendar_and_prompt_count,
+    compute_condition_states,
+    compute_duty_readings,
+    compute_silence_inputs,
+    compute_w1_inputs,
+)
 from core.events import EventStore  # noqa: E402
 from core.fsrs_adapter import retrievability  # noqa: E402
 from core.projections import rebuild_all  # noqa: E402
@@ -51,6 +58,7 @@ from flows.kp_flow import KPFlow  # noqa: E402
 from flows.session_flow import SessionFlow, compute_file_sha256  # noqa: E402
 from flows.vocab_flow import VocabFlow, brake_valve_cap  # noqa: E402
 from flows.watch_flow import WatchFlow  # noqa: E402
+from flows.weekly_flow import WeeklyFlow  # noqa: E402
 from scripts.reconcile_migration import _compute_nails  # noqa: E402
 
 KP_DUE_STATUSES = ("已讲解", "理解待验证", "练习中", "需复习", "已掌握")
@@ -459,22 +467,165 @@ def cmd_brief(args) -> int:
     return 0
 
 
+def _load_observed_crons(observed_file: str | None) -> tuple[list[str], str]:
+    if observed_file:
+        p = Path(observed_file)
+        raw = p.read_text(encoding="utf-8").strip()
+        if raw.startswith("["):
+            items = [str(x).strip() for x in json.loads(raw) if str(x).strip()]
+        else:
+            items = [line.strip() for line in raw.splitlines() if line.strip() and not line.strip().startswith("#")]
+        return sorted(set(items)), "external_file"
+    sched = json.loads((PACKAGE_ROOT / "config" / "schedules.json").read_text(encoding="utf-8"))
+    return sorted(s["id"] for s in sched.get("schedules", []) if s.get("status") == "active"), "schedules_fallback"
+
+
 def cmd_watch_audit(args) -> int:
     ctx = _ctx()
     store = EventStore(ctx.events_db)
+    if ctx.events_db.exists():
+        rebuild_all(ctx.events_db, ctx.projections_db)
     wf = WatchFlow(store, ctx)
-    sched = json.loads((PACKAGE_ROOT / "config" / "schedules.json").read_text(encoding="utf-8"))
-    observed = sorted(s["id"] for s in sched.get("schedules", []) if s.get("status") == "active")
+    observed, observed_source = _load_observed_crons(getattr(args, "observed_crons_file", None))
     first7 = today_ymd() <= "2026-12-16"  # 切换日 2026-12-09 起头 7 天收紧宽限
-    res = wf.d1_audit_and_probe(run_id=f"canary_{today_ymd()}", observed_cron_ids=observed,
-                                first_7_days=first7, run_synthetic_probe=True)
+    cond_states = compute_condition_states(ctx.events_db, ctx.projections_db)
+    sil_inputs = compute_silence_inputs(ctx.events_db, ctx.projections_db)
+    run_id = f"canary_{today_ymd()}"
+
+    try:
+        res = wf.d1_audit_and_probe(
+            run_id=run_id,
+            observed_cron_ids=observed,
+            first_7_days=first7,
+            condition_states=cond_states,
+            run_synthetic_probe=True,
+        )
+    except Exception as exc:
+        d5_fail = wf.d5_govern_alerts_and_aggregate_heartbeat(
+            run_id=f"{run_id}_d1err",
+            alerts=[{
+                "title": "D1 审计或合成探针异常",
+                "tier": 0,
+                "category": "约束",
+                "remediation_action": f"立即核查 D1 报错并补登记/修复探针：{exc}",
+            }],
+            local_missing_events=[],
+            days_without_ben_input=sil_inputs["days_without_ben_input"],
+            probe_ok=False,
+        )
+        print(f"[失败] watch-audit D1 异常，已打 /fail：{exc}", file=sys.stderr)
+        print(json.dumps({
+            "run_id": run_id,
+            "heartbeat_ok": d5_fail["heartbeat_ok"],
+            "external_endpoint": d5_fail["external_endpoint"],
+            "error": str(exc),
+        }, ensure_ascii=False, indent=1))
+        return 1
+
     missing = res["expected_report"]["missing"]
-    from core.adapters import get_adapters
-    hc = get_adapters(ctx).healthchecks.ping(
-        ok=True, summary=f"D1 audit done; missing_expected={len(missing)}; probe_ok={res['synthetic_probe_ok']}")
-    print(json.dumps({"run_id": res["run_id"], "registered_crons": res["registered_crons"],
-                      "missing_expected": missing, "synthetic_probe_ok": res["synthetic_probe_ok"],
-                      "heartbeat_http_status": hc.get("http_status")}, ensure_ascii=False, indent=1))
+    probe_ok = bool(res["synthetic_probe_ok"])
+    alerts = [
+        {
+            "title": f"预期事件缺席: {m['id']} ({m['event_type']})",
+            "tier": 0,
+            "category": "约束",
+            "remediation_action": f"检查 {m['producer']} 定时入口与日志，补跑并核验产出",
+        }
+        for m in missing
+    ]
+    d5_res = wf.d5_govern_alerts_and_aggregate_heartbeat(
+        run_id=run_id,
+        alerts=alerts,
+        local_missing_events=missing,
+        days_without_ben_input=sil_inputs["days_without_ben_input"],
+        probe_ok=probe_ok,
+    )
+    out = {
+        "run_id": res["run_id"],
+        "observed_source": observed_source,
+        "registered_crons": res["registered_crons"],
+        "condition_states": cond_states,
+        "missing_expected": missing,
+        "synthetic_probe_ok": probe_ok,
+        "heartbeat_ok": d5_res["heartbeat_ok"],
+        "external_endpoint": d5_res["external_endpoint"],
+        "heartbeat_http_status": d5_res.get("heartbeat_http_status"),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    if not d5_res["heartbeat_ok"]:
+        print(
+            f"[失败] watch-audit 检出 {len(missing)} 项预期事件缺席 / probe_ok={probe_ok}，已打 {d5_res['external_endpoint']}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def cmd_watch_duty(args) -> int:
+    ctx = _ctx()
+    store = EventStore(ctx.events_db)
+    if ctx.events_db.exists():
+        rebuild_all(ctx.events_db, ctx.projections_db)
+    readings = compute_duty_readings(ctx.events_db, ctx.projections_db)
+    wf = WatchFlow(store, ctx)
+    res = wf.d3_duty_checkup(report_id=f"duty_{today_ymd()}", mechanism_readings=readings)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"readings": readings, "result": res}, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_watch_silence(args) -> int:
+    ctx = _ctx()
+    store = EventStore(ctx.events_db)
+    if ctx.events_db.exists():
+        rebuild_all(ctx.events_db, ctx.projections_db)
+    inp = compute_silence_inputs(ctx.events_db, ctx.projections_db)
+    wf = WatchFlow(store, ctx)
+    res = wf.d4_silence_state_machine(
+        run_id=f"silence_{today_ymd()}",
+        prev_state=inp["prev_state"],
+        is_planned_pause_or_rest=inp["is_planned_pause_or_rest"],
+    )
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"inputs": inp, "result": res}, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_watch_sweep(args) -> int:
+    ctx = _ctx()
+    store = EventStore(ctx.events_db)
+    if ctx.events_db.exists():
+        rebuild_all(ctx.events_db, ctx.projections_db)
+    day = args.day or today_ymd()
+    cal = compute_calendar_and_prompt_count(ctx.events_db, day=day)
+    wf = WatchFlow(store, ctx)
+    res = wf.d2_sweep_wip_and_timeouts(
+        run_id=f"sweep_{day}",
+        calendar_blocks=cal["calendar_blocks"],
+        prompts_sent_today=cal["prompts_sent_today"],
+    )
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"calendar": cal, "overdue_cards": len(res["overdue_cards"]), "overdue_handoffs": len(res["overdue_handoffs"])}, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_weekly_quota(args) -> int:
+    ctx = _ctx()
+    store = EventStore(ctx.events_db)
+    if ctx.events_db.exists():
+        rebuild_all(ctx.events_db, ctx.projections_db)
+    day = args.day or today_ymd()
+    inp = compute_w1_inputs(ctx.projections_db, day=day)
+    wk = WeeklyFlow(store)
+    res = wk.w1_recompute_quota(
+        day=day,
+        exam_date=args.exam_date,
+        subject_states=inp["subject_states"],
+        due_dates_14d=inp["due_dates_14d"],
+        thermometer_stats=inp["thermometer_stats"],
+    )
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"inputs": inp, "result": res}, ensure_ascii=False, indent=1))
     return 0
 
 
@@ -559,7 +710,11 @@ def main(argv=None) -> int:
     p = sub.add_parser("session-owe"); p.add_argument("--check", required=True); p.add_argument("--reason", required=True)
     p.add_argument("--day"); p.add_argument("--note"); p.set_defaults(fn=cmd_session_owe)
     p = sub.add_parser("brief"); p.set_defaults(fn=cmd_brief)
-    p = sub.add_parser("watch-audit"); p.set_defaults(fn=cmd_watch_audit)
+    p = sub.add_parser("watch-audit"); p.add_argument("--observed-crons-file"); p.set_defaults(fn=cmd_watch_audit)
+    p = sub.add_parser("watch-duty"); p.set_defaults(fn=cmd_watch_duty)
+    p = sub.add_parser("watch-silence"); p.set_defaults(fn=cmd_watch_silence)
+    p = sub.add_parser("watch-sweep"); p.add_argument("--day"); p.set_defaults(fn=cmd_watch_sweep)
+    p = sub.add_parser("weekly-quota"); p.add_argument("--day"); p.add_argument("--exam-date", default="2027-04-18"); p.set_defaults(fn=cmd_weekly_quota)
     p = sub.add_parser("backup-verify"); p.set_defaults(fn=cmd_backup_verify)
     p = sub.add_parser("backup-offline-pack"); p.add_argument("--out", required=True); p.set_defaults(fn=cmd_backup_offline_pack)
 

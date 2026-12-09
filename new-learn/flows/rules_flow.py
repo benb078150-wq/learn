@@ -17,7 +17,7 @@ from pathlib import Path
 
 from core.events import EventRecord, EventStore
 from core.flows import load_all_flows, load_registry
-from core.gate import TransitionGate
+from core.gate import GateRejectedError, TransitionGate
 from core.handoff import create_handoff
 from core.runtime import CONFIG_DIR, FLOWS_DIR
 from scripts.check_flow_graph import run_checks as run_flow_graph_checks
@@ -162,7 +162,16 @@ class RulesFlow:
                 "passed": passed,
             },
         )
-        if not passed:
+        # R2 -> R3 vs R2 -> R1 pass/fail gate delegated directly to Gate + rules.json R2 branch predicates
+        try:
+            return self.gate.try_advance(
+                flow_id="rules",
+                entity_id=proposal_id,
+                card_id=self._card_id(proposal_id),
+                from_station="R2",
+                to_station="R3",
+            )
+        except GateRejectedError as exc:
             self.gate.try_advance(
                 flow_id="rules",
                 entity_id=proposal_id,
@@ -172,15 +181,8 @@ class RulesFlow:
             )
             raise RulesFlowError(
                 f"R2 审查未过（已退回 R1）：syllabus_in_scope={syllabus_in_scope}, "
-                f"conflict_check={conflict_check!r}, single_source_ok={single_source_ok}"
-            )
-        return self.gate.try_advance(
-            flow_id="rules",
-            entity_id=proposal_id,
-            card_id=self._card_id(proposal_id),
-            from_station="R2",
-            to_station="R3",
-        )
+                f"conflict_check={conflict_check!r}, single_source_ok={single_source_ok} ({exc})"
+            ) from exc
 
     def r3_compile_and_verify(
         self,
@@ -195,9 +197,6 @@ class RulesFlow:
         rule_cap = int(self.runtime_cfg.get("rule_cap", 19))
         station_budget = int(self.runtime_cfg.get("station_count_budget", 69))
         fdir = flows_dir_override or self.flows_dir
-
-        if current_rule_count > rule_cap:
-            raise RulesFlowError(f"R3 拒收：规则总量 {current_rule_count} 超出硬上限 cap={rule_cap}")
 
         if proposed_new_stations > 0 and not self._has_graduated_intake(graduated_intake_id):
             create_handoff(
@@ -239,13 +238,17 @@ class RulesFlow:
                 "section_hashes": section_hashes,
             },
         )
-        passed = self.gate.try_advance(
-            flow_id="rules",
-            entity_id=proposal_id,
-            card_id=self._card_id(proposal_id),
-            from_station="R3",
-            to_station="R4",
-        )
+        # rule_count <= 19 cap delegated directly to Gate + rules.json R3 predicate (field_in_range 0..19)
+        try:
+            passed = self.gate.try_advance(
+                flow_id="rules",
+                entity_id=proposal_id,
+                card_id=self._card_id(proposal_id),
+                from_station="R3",
+                to_station="R4",
+            )
+        except GateRejectedError as exc:
+            raise RulesFlowError(f"R3 拒收（Gate 拦截）：{exc}") from exc
         return passed, pointer_md, section_hashes
 
     def r4_ben_decide(

@@ -3,7 +3,9 @@
   "name": "卡点流",
   "block": "learning",
   "version": 1,
-  "entry_stations": ["S1"],
+  "entry_stations": [
+    "S1"
+  ],
   "stations": [
     {
       "station_id": "S1",
@@ -17,8 +19,16 @@
         "课后主动提问严守提问规格（固定+事件时刻、发问前先读当周课表/日历避开上课与睡眠、日上限、if-then一键成约）",
         "池子未销数>12软上限时按同章同类合并成专题卡点"
       ],
-      "produces_events": ["stuck.upserted"],
-      "consumes_events": ["ben.input", "handoff.created", "session.mindmap_checked", "blind_judge.failed", "material.calendar_updated"],
+      "produces_events": [
+        "stuck.upserted"
+      ],
+      "consumes_events": [
+        "ben.input",
+        "handoff.created",
+        "session.mindmap_checked",
+        "blind_judge.failed",
+        "material.calendar_updated"
+      ],
       "exit_evidence": [
         {
           "key": "stuck_persisted",
@@ -26,7 +36,30 @@
           "required_event_type": "stuck.upserted",
           "cross_checkable": false,
           "optional": false,
-          "description": "title与subject非空落盘回读一致"
+          "description": "title与subject非空落盘回读一致",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "stuck.upserted",
+                "field": "title",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "stuck.upserted",
+                "field": "subject",
+                "cmp": "in",
+                "value": [
+                  "math",
+                  "english",
+                  "computer",
+                  "chinese"
+                ]
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -35,9 +68,19 @@
         "terminal_target": "handoff:weekly:W4"
       },
       "branches": [
-        {"when": "pooled_open", "to": "S2", "kind": "main"}
+        {
+          "when": "pooled_open",
+          "to": "S2",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "S2",
@@ -50,8 +93,14 @@
         "按真题分值权重+同权先旧后新排进晚间格1（每晚深做1-2个，深度永不砍）",
         "入池>7天强制打标「今晚格1必排」；躺满>=10天强制走老化重诊岔路"
       ],
-      "produces_events": ["stuck.triaged", "stuck.downgraded"],
-      "consumes_events": ["stuck.upserted", "session.opened"],
+      "produces_events": [
+        "stuck.triaged",
+        "stuck.downgraded"
+      ],
+      "consumes_events": [
+        "stuck.upserted",
+        "session.opened"
+      ],
       "exit_evidence": [
         {
           "key": "stuck_triaged_in_brief",
@@ -59,7 +108,13 @@
           "required_event_type": "stuck.triaged",
           "cross_checkable": false,
           "optional": false,
-          "description": "开场清单已拉出未销池与超期标牌"
+          "description": "开场清单已拉出未销池与超期标牌",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "stuck.triaged",
+            "field": "id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -68,11 +123,78 @@
         "terminal_target": "S6"
       },
       "branches": [
-        {"when": "aged_10d_split", "to": "S1", "kind": "loop"},
-        {"when": "aged_10d_downgraded", "to": "S6", "kind": "branch"},
-        {"when": "scheduled_grid1", "to": "S3", "kind": "main"}
+        {
+          "when": "aged_10d_split",
+          "to": "S1",
+          "kind": "loop",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "stuck.triaged",
+                "field": "age_days",
+                "cmp": ">=",
+                "value": 10
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "stuck.triaged",
+                "field": "aging_action",
+                "cmp": "==",
+                "value": "split"
+              }
+            ]
+          }
+        },
+        {
+          "when": "aged_10d_downgraded",
+          "to": "S6",
+          "kind": "branch",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "stuck.triaged",
+                "field": "age_days",
+                "cmp": ">=",
+                "value": 10
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "stuck.triaged",
+                "field": "aging_action",
+                "cmp": "==",
+                "value": "downgrade"
+              },
+              {
+                "op": "event_exists",
+                "event_type": "stuck.downgraded"
+              }
+            ]
+          }
+        },
+        {
+          "when": "scheduled_grid1",
+          "to": "S3",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "stuck.triaged",
+            "field": "age_days",
+            "cmp": "<",
+            "value": 10
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "S3",
@@ -85,8 +207,15 @@
         "按深度档深拆并过退出四条：合书复述/辨易混/深层变式题(至少改两项)/定2-3天后复测题",
         "23:20未拆透标「半拆」，锁死明晚格1第一个深做名额"
       ],
-      "produces_events": ["stuck.deep_done", "stuck.oral_exit_verified", "stuck.half_done"],
-      "consumes_events": ["stuck.triaged", "attempt.logged"],
+      "produces_events": [
+        "stuck.deep_done",
+        "stuck.oral_exit_verified",
+        "stuck.half_done"
+      ],
+      "consumes_events": [
+        "stuck.triaged",
+        "attempt.logged"
+      ],
       "exit_evidence": [
         {
           "key": "variant_attempt_passed",
@@ -94,7 +223,24 @@
           "required_event_type": "stuck.deep_done",
           "cross_checkable": false,
           "optional": false,
-          "description": "当晚变式attempt(非空verdict/right/hint_level==0)+必填recheck_at(YYYY-MM-DD)"
+          "description": "当晚变式attempt(非空verdict/right/hint_level==0)+必填recheck_at(YYYY-MM-DD)",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "stuck.deep_done",
+                "field": "variant_verdict",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "stuck.deep_done",
+                "field": "recheck_at",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         },
         {
           "key": "oral_retell_and_contrast",
@@ -111,10 +257,24 @@
         "terminal_target": "S2"
       },
       "branches": [
-        {"when": "half_done_sleep_gate", "to": "S3", "kind": "loop"},
-        {"when": "four_exits_passed", "to": "S4", "kind": "main"}
+        {
+          "when": "half_done_sleep_gate",
+          "to": "S3",
+          "kind": "loop"
+        },
+        {
+          "when": "four_exits_passed",
+          "to": "S4",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 12,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "S4",
@@ -128,8 +288,13 @@
         "到达recheck_at当天由闹钟扫账自动推入S5",
         "同日到期>=2个自动触发错开提示（一场验一个，余者顺延明晚首验）"
       ],
-      "produces_events": ["stuck.recheck_due"],
-      "consumes_events": ["stuck.deep_done", "clock.tick"],
+      "produces_events": [
+        "stuck.recheck_due"
+      ],
+      "consumes_events": [
+        "stuck.deep_done",
+        "clock.tick"
+      ],
       "exit_evidence": [
         {
           "key": "recheck_window_reached",
@@ -137,7 +302,13 @@
           "required_event_type": "stuck.recheck_due",
           "cross_checkable": false,
           "optional": false,
-          "description": "到达recheck_at当天由闹钟扫账签发到期推进事件"
+          "description": "到达recheck_at当天由闹钟扫账签发到期推进事件",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "stuck.recheck_due",
+            "field": "recheck_at",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -146,9 +317,19 @@
         "terminal_target": "S5"
       },
       "branches": [
-        {"when": "due_reached", "to": "S5", "kind": "main"}
+        {
+          "when": "due_reached",
+          "to": "S5",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 12,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "S5",
@@ -162,8 +343,15 @@
         "验证review_events存在入池后>=2天的rating>=3通过流水",
         "无kp_id时须显式override_reason越门"
       ],
-      "produces_events": ["stuck.recheck_passed", "stuck.recheck_failed", "stuck.no_kp_overridden"],
-      "consumes_events": ["stuck.recheck_due", "kp.review_logged"],
+      "produces_events": [
+        "stuck.recheck_passed",
+        "stuck.recheck_failed",
+        "stuck.no_kp_overridden"
+      ],
+      "consumes_events": [
+        "stuck.recheck_due",
+        "kp.review_logged"
+      ],
       "exit_evidence": [
         {
           "key": "delayed_recheck_pass_evidence",
@@ -171,7 +359,26 @@
           "required_event_type": "stuck.recheck_passed",
           "cross_checkable": false,
           "optional": false,
-          "description": "入池后>=2天且rating>=3的review_events通过流水"
+          "description": "入池后>=2天且rating>=3的review_events通过流水",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "field_in_range",
+                "event_type": "stuck.recheck_passed",
+                "field": "rating",
+                "min": 3,
+                "max": 4
+              },
+              {
+                "op": "elapsed_days_gte",
+                "from_event_type": "stuck.upserted",
+                "to_event_type": "stuck.recheck_passed",
+                "from_field": "created_at",
+                "min_days": 2
+              }
+            ]
+          }
         },
         {
           "key": "no_kp_override_reason",
@@ -188,10 +395,43 @@
         "terminal_target": "handoff:session:L5"
       },
       "branches": [
-        {"when": "rating < 3", "to": "S3", "kind": "loop"},
-        {"when": "rating >= 3", "to": "S6", "kind": "main"}
+        {
+          "when": "rating < 3",
+          "to": "S3",
+          "kind": "loop"
+        },
+        {
+          "when": "rating >= 3",
+          "to": "S6",
+          "kind": "main",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "field_in_range",
+                "event_type": "stuck.recheck_passed",
+                "field": "rating",
+                "min": 3,
+                "max": 4
+              },
+              {
+                "op": "elapsed_days_gte",
+                "from_event_type": "stuck.upserted",
+                "to_event_type": "stuck.recheck_passed",
+                "from_field": "created_at",
+                "min_days": 2
+              }
+            ]
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "S6",
@@ -204,8 +444,13 @@
         "置终态；closed且有延迟证据者计入毕业点数（进格3混题池）",
         "历史只读留档"
       ],
-      "produces_events": ["stuck.closed"],
-      "consumes_events": ["stuck.recheck_passed", "stuck.downgraded"],
+      "produces_events": [
+        "stuck.closed"
+      ],
+      "consumes_events": [
+        "stuck.recheck_passed",
+        "stuck.downgraded"
+      ],
       "exit_evidence": [
         {
           "key": "terminal_closure_verified",
@@ -213,7 +458,17 @@
           "required_event_type": "stuck.closed",
           "cross_checkable": false,
           "optional": false,
-          "description": "终态事件与延迟证据链完整落盘"
+          "description": "终态事件与延迟证据链完整落盘",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "stuck.closed",
+            "field": "status",
+            "cmp": "in",
+            "value": [
+              "closed",
+              "downgraded"
+            ]
+          }
         }
       ],
       "timeout": {
@@ -222,9 +477,19 @@
         "terminal_target": "none"
       },
       "branches": [
-        {"when": "closed_or_downgraded", "to": "END", "kind": "main"}
+        {
+          "when": "closed_or_downgraded",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 1.0, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 1.0,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }

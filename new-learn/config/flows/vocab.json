@@ -3,7 +3,10 @@
   "name": "词流",
   "block": "learning",
   "version": 1,
-  "entry_stations": ["V1", "V2"],
+  "entry_stations": [
+    "V1",
+    "V2"
+  ],
   "stations": [
     {
       "station_id": "V1",
@@ -17,8 +20,13 @@
         "配ECDICT释义并初始化正反FSRS-6卡（保留率0.9）",
         "仅tier==1标rev_eligible=true，tier 2-7永不进V7反向拼写"
       ],
-      "produces_events": ["vocab.word_upserted"],
-      "consumes_events": ["legacy.migrated", "material.quality_verified"],
+      "produces_events": [
+        "vocab.word_upserted"
+      ],
+      "consumes_events": [
+        "legacy.migrated",
+        "material.quality_verified"
+      ],
       "exit_evidence": [
         {
           "key": "word_initialized",
@@ -26,7 +34,31 @@
           "required_event_type": "vocab.word_upserted",
           "cross_checkable": false,
           "optional": false,
-          "description": "校验tier∈{1..7}原值保真、释义非空、正反FSRS卡JSON合法"
+          "description": "校验tier∈{1..7}原值保真、释义非空、正反FSRS卡JSON合法",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "field_in_range",
+                "event_type": "vocab.word_upserted",
+                "field": "tier",
+                "min": 1,
+                "max": 7
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "vocab.word_upserted",
+                "field": "meaning",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "vocab.word_upserted",
+                "field": "fsrs_card",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -35,9 +67,19 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "tier_1_to_7_ready", "to": "V2", "kind": "main"}
+        {
+          "when": "tier_1_to_7_ready",
+          "to": "V2",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "V2",
@@ -52,8 +94,15 @@
         "锁定当日due/new/rev_due/rev_new（反向新卡<=10且仅层1，排除当日刚抽新词）",
         "钉子户强制置顶直推V6"
       ],
-      "produces_events": ["vocab.today_pick_recorded", "vocab.queue_locked"],
-      "consumes_events": ["vocab.word_upserted", "weekly.quota_recomputed", "session.opened"],
+      "produces_events": [
+        "vocab.today_pick_recorded",
+        "vocab.queue_locked"
+      ],
+      "consumes_events": [
+        "vocab.word_upserted",
+        "weekly.quota_recomputed",
+        "session.opened"
+      ],
       "exit_evidence": [
         {
           "key": "daily_queue_locked",
@@ -61,7 +110,13 @@
           "required_event_type": "vocab.queue_locked",
           "cross_checkable": false,
           "optional": false,
-          "description": "锁定事件落盘、互斥无双计、新词数<=min(quota,valve)"
+          "description": "锁定事件落盘、互斥无双计、新词数<=min(quota,valve)",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.queue_locked",
+            "field": "date",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -70,11 +125,29 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "is_nail == true", "to": "V6", "kind": "branch"},
-        {"when": "direction == 'rev'", "to": "V7", "kind": "branch"},
-        {"when": "direction == 'fwd'", "to": "V3", "kind": "main"}
+        {
+          "when": "is_nail == true",
+          "to": "V6",
+          "kind": "branch"
+        },
+        {
+          "when": "direction == 'rev'",
+          "to": "V7",
+          "kind": "branch"
+        },
+        {
+          "when": "direction == 'fwd'",
+          "to": "V3",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "V3",
@@ -89,8 +162,12 @@
         "评分与客观痕迹（答题间隔/线索记录）做交叉核对，有分歧才追问",
         "评1到期日强制拉回当天"
       ],
-      "produces_events": ["vocab.graded"],
-      "consumes_events": ["vocab.queue_locked"],
+      "produces_events": [
+        "vocab.graded"
+      ],
+      "consumes_events": [
+        "vocab.queue_locked"
+      ],
       "exit_evidence": [
         {
           "key": "fwd_grade_logged",
@@ -98,7 +175,26 @@
           "required_event_type": "vocab.graded",
           "cross_checkable": true,
           "optional": false,
-          "description": "vocab.graded含rating∈{1..4}、direction='fwd'、FSRS新卡回读一致、与客观痕迹无冲突"
+          "description": "vocab.graded含rating∈{1..4}、direction='fwd'、FSRS新卡回读一致、与客观痕迹无冲突",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "vocab.graded",
+                "field": "direction",
+                "cmp": "==",
+                "value": "fwd"
+              },
+              {
+                "op": "field_in_range",
+                "event_type": "vocab.graded",
+                "field": "review_rating",
+                "min": 1,
+                "max": 4
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -107,13 +203,76 @@
         "terminal_target": "handoff:session:L4"
       },
       "branches": [
-        {"when": "nails_triggered(rating1_since_last_double3 >= 3)", "to": "V6", "kind": "branch"},
-        {"when": "rating == 1", "to": "V4", "kind": "branch"},
-        {"when": "rating == 2 and missing_hook_or_example", "to": "V5", "kind": "branch"},
-        {"when": "tier == 1 and rating >= 3 and rev_not_started", "to": "V7", "kind": "branch"},
-        {"when": "rating >= 3", "to": "V2", "kind": "loop"}
+        {
+          "when": "nails_triggered(rating1_since_last_double3 >= 3)",
+          "to": "V6",
+          "kind": "branch",
+          "predicate": {
+            "op": "count_since_last_reset",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "count_value": 1,
+            "reset_value": 3,
+            "reset_consecutive": 2,
+            "min_count": 3
+          }
+        },
+        {
+          "when": "rating == 1",
+          "to": "V4",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "cmp": "==",
+            "value": 1
+          }
+        },
+        {
+          "when": "rating == 2 and missing_hook_or_example",
+          "to": "V5",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "cmp": "==",
+            "value": 2
+          }
+        },
+        {
+          "when": "tier == 1 and rating >= 3 and rev_not_started",
+          "to": "V7",
+          "kind": "branch",
+          "predicate": {
+            "op": "field_in_range",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "min": 3,
+            "max": 4
+          }
+        },
+        {
+          "when": "rating >= 3",
+          "to": "V2",
+          "kind": "loop",
+          "predicate": {
+            "op": "field_in_range",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "min": 2,
+            "max": 4
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "V4",
@@ -126,8 +285,12 @@
         "同场散场前按当日末评=1清单复抽一轮（只回炉一轮，不无限循环）",
         "同步检查该词是否缺hook/example，缺则分流V5"
       ],
-      "produces_events": ["vocab.relearn_completed"],
-      "consumes_events": ["vocab.graded"],
+      "produces_events": [
+        "vocab.relearn_completed"
+      ],
+      "consumes_events": [
+        "vocab.graded"
+      ],
       "exit_evidence": [
         {
           "key": "same_day_relearn_done",
@@ -135,7 +298,14 @@
           "required_event_type": "vocab.relearn_completed",
           "cross_checkable": false,
           "optional": false,
-          "description": "当日存在评1之后的复抽事件或场次登记本轮回炉完结"
+          "description": "当日存在评1之后的复抽事件或场次登记本轮回炉完结",
+          "predicate": {
+            "op": "field_in_range",
+            "event_type": "vocab.relearn_completed",
+            "field": "relearn_rating",
+            "min": 1,
+            "max": 4
+          }
         }
       ],
       "timeout": {
@@ -144,11 +314,38 @@
         "terminal_target": "handoff:session:L5"
       },
       "branches": [
-        {"when": "missing_hook_or_example", "to": "V5", "kind": "branch"},
-        {"when": "nails_triggered", "to": "V6", "kind": "branch"},
-        {"when": "relearn_passed_or_round_done", "to": "V2", "kind": "loop"}
+        {
+          "when": "missing_hook_or_example",
+          "to": "V5",
+          "kind": "branch"
+        },
+        {
+          "when": "nails_triggered",
+          "to": "V6",
+          "kind": "branch",
+          "predicate": {
+            "op": "count_since_last_reset",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "count_value": 1,
+            "reset_value": 3,
+            "reset_consecutive": 2,
+            "min_count": 3
+          }
+        },
+        {
+          "when": "relearn_passed_or_round_done",
+          "to": "V2",
+          "kind": "loop"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "V5",
@@ -161,8 +358,13 @@
         "现场编例句与记忆钩子暂存事件队列，散场批量落盘",
         "硬质检：hook非空、example>=5词含目标词、不含中文、不命中空壳模板(This X is good)"
       ],
-      "produces_events": ["vocab.enriched"],
-      "consumes_events": ["vocab.graded", "vocab.relearn_completed"],
+      "produces_events": [
+        "vocab.enriched"
+      ],
+      "consumes_events": [
+        "vocab.graded",
+        "vocab.relearn_completed"
+      ],
       "exit_evidence": [
         {
           "key": "hook_and_example_quality_pass",
@@ -170,7 +372,24 @@
           "required_event_type": "vocab.enriched",
           "cross_checkable": false,
           "optional": false,
-          "description": "质检通过且回读一致（空壳/含中文拒收）"
+          "description": "质检通过且回读一致（空壳/含中文拒收）",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "vocab.enriched",
+                "field": "hook",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "vocab.enriched",
+                "field": "example",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -179,11 +398,38 @@
         "terminal_target": "handoff:session:L5"
       },
       "branches": [
-        {"when": "quality_rejected", "to": "V5", "kind": "loop"},
-        {"when": "nails_triggered", "to": "V6", "kind": "branch"},
-        {"when": "enriched_ok", "to": "V2", "kind": "main"}
+        {
+          "when": "quality_rejected",
+          "to": "V5",
+          "kind": "loop"
+        },
+        {
+          "when": "nails_triggered",
+          "to": "V6",
+          "kind": "branch",
+          "predicate": {
+            "op": "count_since_last_reset",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "count_value": 1,
+            "reset_value": 3,
+            "reset_consecutive": 2,
+            "min_count": 3
+          }
+        },
+        {
+          "when": "enriched_ok",
+          "to": "V2",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "V6",
@@ -196,8 +442,15 @@
         "每场开场置顶专项拆解：词根拆解+记忆钩子+放进句子+易混词对照辨析",
         "追踪无提示裸答连胜：仅连续两次评3出站，中途评1或评2断连胜清零"
       ],
-      "produces_events": ["vocab.nail_session_logged", "vocab.nail_graduated"],
-      "consumes_events": ["vocab.graded", "vocab.enriched", "vocab.queue_locked"],
+      "produces_events": [
+        "vocab.nail_session_logged",
+        "vocab.nail_graduated"
+      ],
+      "consumes_events": [
+        "vocab.graded",
+        "vocab.enriched",
+        "vocab.queue_locked"
+      ],
       "exit_evidence": [
         {
           "key": "nail_breakdown_done",
@@ -205,15 +458,39 @@
           "required_event_type": "vocab.nail_session_logged",
           "cross_checkable": false,
           "optional": false,
-          "description": "当场专项拆解事件+非空hook/example"
+          "description": "当场专项拆解事件+非空hook/example",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "vocab.nail_session_logged",
+                "field": "root_breakdown",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "vocab.nail_session_logged",
+                "field": "confusable_contrast",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         },
         {
           "key": "double_bare_pass",
           "kind": "verified",
-          "required_event_type": "vocab.nail_graduated",
+          "required_event_type": "vocab.graded",
           "cross_checkable": false,
           "optional": false,
-          "description": "连续两次无提示裸答评3（中途评1/2清零连胜）"
+          "description": "连续两次无提示裸答评3（中途评1/2清零连胜）",
+          "predicate": {
+            "op": "consecutive_tail_count",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "value": 3,
+            "min_count": 2
+          }
         }
       ],
       "timeout": {
@@ -222,10 +499,31 @@
         "terminal_target": "handoff:weekly:W4"
       },
       "branches": [
-        {"when": "double_bare_pass_achieved", "to": "V2", "kind": "main"},
-        {"when": "else", "to": "V6", "kind": "loop"}
+        {
+          "when": "double_bare_pass_achieved",
+          "to": "V2",
+          "kind": "main",
+          "predicate": {
+            "op": "consecutive_tail_count",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "value": 3,
+            "min_count": 2
+          }
+        },
+        {
+          "when": "else",
+          "to": "V6",
+          "kind": "loop"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "V7",
@@ -239,8 +537,13 @@
         "拼错强制「看着写一次+闭卷默写一次」两遍封顶，评分按第一次",
         "自报与拼写交互客观痕迹交叉核对，有分歧才追问（不做10%随机抽检，预留字段）"
       ],
-      "produces_events": ["vocab.graded", "vocab.rev_twice_confirmed"],
-      "consumes_events": ["vocab.queue_locked"],
+      "produces_events": [
+        "vocab.graded",
+        "vocab.rev_twice_confirmed"
+      ],
+      "consumes_events": [
+        "vocab.queue_locked"
+      ],
       "exit_evidence": [
         {
           "key": "rev_grade_logged",
@@ -248,7 +551,26 @@
           "required_event_type": "vocab.graded",
           "cross_checkable": true,
           "optional": false,
-          "description": "vocab.graded（direction='rev'）落盘回读一致"
+          "description": "vocab.graded（direction='rev'）落盘回读一致",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "vocab.graded",
+                "field": "direction",
+                "cmp": "==",
+                "value": "rev"
+              },
+              {
+                "op": "field_in_range",
+                "event_type": "vocab.graded",
+                "field": "review_rating",
+                "min": 1,
+                "max": 4
+              }
+            ]
+          }
         },
         {
           "key": "rev_miss_twice_confirm",
@@ -265,11 +587,52 @@
         "terminal_target": "handoff:session:L3"
       },
       "branches": [
-        {"when": "nails_triggered_rev", "to": "V6", "kind": "branch"},
-        {"when": "rating == 1", "to": "V4", "kind": "branch"},
-        {"when": "rating >= 3", "to": "V2", "kind": "loop"}
+        {
+          "when": "nails_triggered_rev",
+          "to": "V6",
+          "kind": "branch",
+          "predicate": {
+            "op": "count_since_last_reset",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "count_value": 1,
+            "reset_value": 3,
+            "reset_consecutive": 2,
+            "min_count": 3
+          }
+        },
+        {
+          "when": "rating == 1",
+          "to": "V4",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "cmp": "==",
+            "value": 1
+          }
+        },
+        {
+          "when": "rating >= 3",
+          "to": "V2",
+          "kind": "loop",
+          "predicate": {
+            "op": "field_in_range",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "min": 2,
+            "max": 4
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }

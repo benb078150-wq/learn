@@ -3,7 +3,9 @@
   "name": "学习场次流",
   "block": "learning",
   "version": 1,
-  "entry_stations": ["L1"],
+  "entry_stations": [
+    "L1"
+  ],
   "stations": [
     {
       "station_id": "L1",
@@ -19,8 +21,19 @@
         "自动加载流7路由到本场的教学材料",
         "延迟自评校准（设计决定，只录不喂）：先由Ben做前日所学点的延迟把握预测，再复测揭晓写calibration.delta_recorded（攒够>=200对再启用喂入W1）"
       ],
-      "produces_events": ["session.opened", "handoff.acked", "calibration.delta_recorded"],
-      "consumes_events": ["ben.input", "rule.published", "handoff.created", "material.routed", "material.calendar_updated", "weekly.tasks_dispatched"],
+      "produces_events": [
+        "session.opened",
+        "handoff.acked",
+        "calibration.delta_recorded"
+      ],
+      "consumes_events": [
+        "ben.input",
+        "rule.published",
+        "handoff.created",
+        "material.routed",
+        "material.calendar_updated",
+        "weekly.tasks_dispatched"
+      ],
       "exit_evidence": [
         {
           "key": "session_opened_with_hash_and_brief",
@@ -28,7 +41,30 @@
           "required_event_type": "session.opened",
           "cross_checkable": false,
           "optional": false,
-          "description": "含盘哈希凭证(已重读@ver/sha8)、开场简报留戳、交接单签收回执、延迟校准事件"
+          "description": "含盘哈希凭证(已重读@ver/sha8)、开场简报留戳、交接单签收回执、延迟校准事件",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "session.opened",
+                "field": "reread_stamp",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "session.opened",
+                "field": "session_type",
+                "cmp": "in",
+                "value": [
+                  "evening",
+                  "vocab",
+                  "exercise",
+                  "english"
+                ]
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -37,11 +73,66 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "rest_or_power_save_mode", "to": "L5", "kind": "branch"},
-        {"when": "session_type == 'evening'", "to": "L2", "kind": "main"},
-        {"when": "session_type in ('vocab','exercise','english')", "to": "L3", "kind": "branch"}
+        {
+          "when": "rest_or_power_save_mode",
+          "to": "L5",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "session.opened",
+            "field": "rest_or_power_save",
+            "cmp": "bool",
+            "value": true
+          }
+        },
+        {
+          "when": "session_type == 'evening'",
+          "to": "L2",
+          "kind": "main",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "session.opened",
+                "field": "session_type",
+                "cmp": "==",
+                "value": "evening"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "session.opened",
+                "field": "opening_brief_stamped",
+                "cmp": "bool",
+                "value": true
+              }
+            ]
+          }
+        },
+        {
+          "when": "session_type in ('vocab','exercise','english')",
+          "to": "L3",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "session.opened",
+            "field": "session_type",
+            "cmp": "in",
+            "value": [
+              "vocab",
+              "exercise",
+              "english"
+            ]
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "L2",
@@ -55,8 +146,15 @@
         "Ben报今天学校讲了啥（英语除外），按课本目录抽问1点",
         "默图漏项第2类自动发交接单入流4 S1卡点流"
       ],
-      "produces_events": ["session.mindmap_checked", "grid_timing.logged", "handoff.created"],
-      "consumes_events": ["session.opened", "material.routed"],
+      "produces_events": [
+        "session.mindmap_checked",
+        "grid_timing.logged",
+        "handoff.created"
+      ],
+      "consumes_events": [
+        "session.opened",
+        "material.routed"
+      ],
       "exit_evidence": [
         {
           "key": "mindmap_checked_record",
@@ -64,7 +162,13 @@
           "required_event_type": "session.mindmap_checked",
           "cross_checkable": false,
           "optional": false,
-          "description": "默图计时与查漏记录落盘"
+          "description": "默图计时与查漏记录落盘",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "session.mindmap_checked",
+            "field": "session_id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -73,9 +177,19 @@
         "terminal_target": "L3"
       },
       "branches": [
-        {"when": "mindmap_done_or_degraded", "to": "L3", "kind": "main"}
+        {
+          "when": "mindmap_done_or_degraded",
+          "to": "L3",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 12,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "L3",
@@ -90,8 +204,17 @@
         "状态差/时间紧按砍序砍尾（先砍语文->数学量->英语顺延->计算机减量不减深度->卡点深度永不砍），记skipped:cut",
         "23:20停笔硬闸自动切L4"
       ],
-      "produces_events": ["session.unit_executed", "grid_timing.logged", "session.cut_tail_declared"],
-      "consumes_events": ["session.opened", "session.mindmap_checked", "attempt.logged", "vocab.graded"],
+      "produces_events": [
+        "session.unit_executed",
+        "grid_timing.logged",
+        "session.cut_tail_declared"
+      ],
+      "consumes_events": [
+        "session.opened",
+        "session.mindmap_checked",
+        "attempt.logged",
+        "vocab.graded"
+      ],
       "exit_evidence": [
         {
           "key": "unit_gate_and_grid_timings",
@@ -99,7 +222,13 @@
           "required_event_type": "session.unit_executed",
           "cross_checkable": false,
           "optional": false,
-          "description": "attempt带非空verdict、grid_timing连续落账(含合法skipped)、判题门留痕回执"
+          "description": "attempt带非空verdict、grid_timing连续落账(含合法skipped)、判题门留痕回执",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "session.unit_executed",
+            "field": "session_id",
+            "cmp": "nonempty"
+          }
         },
         {
           "key": "cut_tail_declaration",
@@ -116,9 +245,19 @@
         "terminal_target": "L4"
       },
       "branches": [
-        {"when": "completed_or_sleep_gate_2320", "to": "L4", "kind": "main"}
+        {
+          "when": "completed_or_sleep_gate_2320",
+          "to": "L4",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "L4",
@@ -133,8 +272,17 @@
         "落盘session与metrics；收尾严禁记录当场主观掌握自评（延迟至次日L1校准）",
         "触发流1/流2交接单激活探针"
       ],
-      "produces_events": ["session.logged", "metric.logged", "session.draft_prefilled"],
-      "consumes_events": ["session.unit_executed", "vocab.relearn_completed", "vocab.enriched", "material.used"],
+      "produces_events": [
+        "session.logged",
+        "metric.logged",
+        "session.draft_prefilled"
+      ],
+      "consumes_events": [
+        "session.unit_executed",
+        "vocab.relearn_completed",
+        "vocab.enriched",
+        "material.used"
+      ],
       "exit_evidence": [
         {
           "key": "prefilled_draft_and_session_logged",
@@ -142,7 +290,28 @@
           "required_event_type": "session.draft_prefilled",
           "cross_checkable": false,
           "optional": false,
-          "description": "预填草稿生成、session与活跃日metrics>=1落盘（不含当场自评）、pending_enrich==0、relearn已清"
+          "description": "预填草稿生成、session与活跃日metrics>=1落盘（不含当场自评）、pending_enrich==0、relearn已清",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "session.draft_prefilled",
+                "field": "session_id",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "forbidden_keys_absent",
+                "event_type": "session.draft_prefilled",
+                "keys": [
+                  "instant_self_eval",
+                  "closing_self_eval",
+                  "self_confidence",
+                  "mastery_self_score"
+                ]
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -151,10 +320,24 @@
         "terminal_target": "L5"
       },
       "branches": [
-        {"when": "weak_vocab_unenriched", "to": "handoff:vocab:V5", "kind": "loop"},
-        {"when": "draft_and_logs_ready", "to": "L5", "kind": "main"}
+        {
+          "when": "weak_vocab_unenriched",
+          "to": "handoff:vocab:V5",
+          "kind": "loop"
+        },
+        {
+          "when": "draft_and_logs_ready",
+          "to": "L5",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "L5",
@@ -169,8 +352,17 @@
         "纯投影断言核对全部硬项：activity_no_session_or_metric/opening_brief_missing/review_events_gap/recheck_overdue/block_checklist/verdict_gap/grid_timing_gap/vocab_weak_unenriched/vocab_relearn_pending/thermo_quota_drift/weekly_quota_mismatch/activity_zero_log",
         "合法owe逃生口(48h TTL、非豁免活owe上限2条、ben_deferred豁免上限)并自动销账已清零owe"
       ],
-      "produces_events": ["session.closed_audit", "owe.recorded"],
-      "consumes_events": ["session.draft_prefilled", "session.logged", "metric.logged", "ben.session_draft_signed", "clock.tick"],
+      "produces_events": [
+        "session.closed_audit",
+        "owe.recorded"
+      ],
+      "consumes_events": [
+        "session.draft_prefilled",
+        "session.logged",
+        "metric.logged",
+        "ben.session_draft_signed",
+        "clock.tick"
+      ],
       "exit_evidence": [
         {
           "key": "closing_audit_passed",
@@ -178,7 +370,13 @@
           "required_event_type": "session.closed_audit",
           "cross_checkable": false,
           "optional": false,
-          "description": "Ben预填签字+可核对自报项无未解分歧+全部投影硬项全绿(或合法未过期owe覆盖)"
+          "description": "Ben预填签字+可核对自报项无未解分歧+全部投影硬项全绿(或合法未过期owe覆盖)",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "session.closed_audit",
+            "field": "day",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -187,10 +385,24 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "audit_blocked_with_missing_items", "to": "L4", "kind": "loop"},
-        {"when": "audit_passed_or_valid_owe", "to": "L6", "kind": "main"}
+        {
+          "when": "audit_blocked_with_missing_items",
+          "to": "L4",
+          "kind": "loop"
+        },
+        {
+          "when": "audit_passed_or_valid_owe",
+          "to": "L6",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "L6",
@@ -203,8 +415,13 @@
         "由投影自动填出真实数字（销账数/新词数/连续清账天数/层1进度/顺延项）产出五行摘要",
         "向流8同步流Y1发同步触发信号"
       ],
-      "produces_events": ["session.summary_archived", "handoff.created"],
-      "consumes_events": ["session.closed_audit"],
+      "produces_events": [
+        "session.summary_archived",
+        "handoff.created"
+      ],
+      "consumes_events": [
+        "session.closed_audit"
+      ],
       "exit_evidence": [
         {
           "key": "five_line_real_summary_archived",
@@ -212,7 +429,13 @@
           "required_event_type": "session.summary_archived",
           "cross_checkable": false,
           "optional": false,
-          "description": "摘要落盘且数字与投影100%一致（禁编数）"
+          "description": "摘要落盘且数字与投影100%一致（禁编数）",
+          "predicate": {
+            "op": "len_gte",
+            "event_type": "session.summary_archived",
+            "field": "lines",
+            "min_len": 5
+          }
         }
       ],
       "timeout": {
@@ -221,9 +444,19 @@
         "terminal_target": "none"
       },
       "branches": [
-        {"when": "archived_and_sync_signaled", "to": "END", "kind": "main"}
+        {
+          "when": "archived_and_sync_signaled",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 1.0, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 1.0,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }
