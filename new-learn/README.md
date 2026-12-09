@@ -1,44 +1,45 @@
-# `new-learn`（Ben 专升本学习系统 · 重建版 v1.3 · 第一批底座交付）
+# `new-learn`（Ben 专升本学习系统 · 重建版 v1.3）
 
 > 严格按《新系统建造方案文档（v1.3）》实施；本仓 **仅存代码与配置，严禁任何学习数据或 `.db` 文件入仓**。
 
-## 第一批交付范围（Batch 1）
+## 模块总览（全量 11 条工作流 ＋ 新件窗口 ＝ 69 站）
 
 1. **薄共用底座（`new-learn/core/`）**：
-   - `events.py`：单写方只追加事件流水账 `events.db`（WAL + 跨平台文件锁 + 另开只读连接回读校验 + 禁 NaN/Infinity + 禁止绕过 `gate` 直写 `station.passed` + 第一天写死 `is_synthetic` / `payload.synthetic` 隔离标记 + 4 组降级机制预留字段）。
-   - `projections.py`：`projections.db` 全量确定性重建、`compute_projection_hashes()` 全表校验和，以及 `verify_synthetic_isolation()` 对全部 19 张业务投影表逐表断言 0 探针污染。
-   - `gate.py`：唯一过站盖章机 `TransitionGate`，强制校验站点表放行凭证、分支合法性、显式自报项计数与 `cross_checkable` 边界，并物理拒绝在学习站/核对站（`auto_heal=false`）挂载自愈器。
-   - `handoff.py`：跨流/跨对话交接单（`open -> acked -> fulfilled`）。
-   - `upcasters.py`：事件只升版本不原地改结构 + 链式向上转换。
-   - `runtime.py` & `clock.py`：`STUDY_ENV=sandbox|prod` 物理隔离开关（沙箱检出生产凭证即 `exit 2` 自杀）+ 本地测试桩写入 + `Asia/Shanghai` 与虚拟时钟。
+   - `events.py` / `projections.py` / `gate.py` / `handoff.py` / `upcasters.py` / `runtime.py` / `clock.py`
+   - `adapters.py`（6 大外部 I/O 沙箱物理测试桩）、`sweeper.py`（闹钟扫账、条件预期事件、当周课表避让与 `if-then` 提问门）、`station_metrics.py`、`fsrs_adapter.py`（词评 1 拉回当天、KP 14 天封顶与保持率分诊）
 2. **机器可读站点表与登记簿（`new-learn/config/`）**：
-   - `config/flows/registry.json` + 12 份流 JSON（11 条主工作流 65 站 + 新件窗口 4 站 = **严格 69 站**），每站完整定义五格（进站条件 / 站内动作 / 放行凭证 / 超时处置 / 岔口条件）、`auto_heal`、`poka_yoke_level`、`slo_reserved`。
-   - `config/expected_events.json`：15 条预期事件登记簿（带 `trigger_condition` 区分无条件周期与条件触发，按真实节奏设周期并含头 7 天收紧宽限）。
-   - `config/component_registry.json` & `config/runtime.json`。
-3. **必过档静态检查与幂等搬运/四层对账（`new-learn/scripts/`）**：
-   - `check_flow_graph.py`：站图 7 项静态检查（69 站红线、无死胡同、超时有终点、凭证有生产者、预期事件有生产者/消费者/触发条件、零孤儿站、自愈红线）。
-   - `migrate_from_legacy.py`：只读打开旧库，幂等可重跑全量 + 增量迁移（含补遗 `exam_freq_original.csv` 与 `ocr/2021-2026.txt` 支持）。
-   - `reconcile_migration.py`：四层数据对账 + 投影重放哈希等值 + 逐表探针零污染校验。
+   - `config/flows/registry.json` + 12 份流 JSON（严格 69 站）、`expected_events.json`（15 项含 `trigger_condition`）、`schedules.json`（16 个活机定时任务）、`component_registry.json`、`runtime.json`
+3. **11 条流 ＋ 新件窗口运行引擎（`new-learn/flows/`）**：
+   - 宪法与系统运维：`rules_flow.py` (R1–R5)、`syschange_flow.py` (X1–X6)、`intake_flow.py` (N1–N4)
+   - 内部学习主块：`vocab_flow.py` (V1–V7)、`kp_flow.py` (K1–K7)、`stuck_flow.py` (S1–S6)、`session_flow.py` (L1–L6)、`weekly_flow.py` (W1–W6)
+   - 外部服务圈：`materials_flow.py` (M1–M6)、`sync_flow.py` (Y1–Y5)、`backup_flow.py` (B1–B5)、`watch_flow.py` (D1–D6)
+4. **验收、演练与迁移工具（`new-learn/scripts/`）**：
+   - `check_flow_graph.py`：必过档第 1 项站图静态检查
+   - `verify_mandatory_gates.py`：v1.3 必过档 8 项总验（①②⑤⑥⑦⑧⑩⑮）
+   - `simulate_replay.py`：虚拟时钟 14 天快进回放 ＋ 最笨随机丢单版模拟 Ben ＋ 8 类沙箱混沌故障注入
+   - `e2e_live_rehearsal.py`：活库只读副本端到端真跑（L1→L6→Y1–Y5）＋ 老系统同日产出逐项对账报告生成器
+   - `migrate_from_legacy.py` / `reconcile_migration.py` / `project.py` / `extract_contracts.py` / `audit_legacy_data.py`
 
-## 本地验证命令
+## 一键验证命令（全程 `STUDY_ENV=sandbox`，零外网写入）
 
 ```bash
 # 1. 站图静态检查（必过档第 1 项）
 python new-learn/scripts/check_flow_graph.py
 
-# 2. 底座与反例单元测试
-python -m unittest discover -s new-learn/tests -v
+# 2. 全量单元测试（Batch 1-5）
+STUDY_ENV=sandbox python -m unittest discover -s new-learn/tests -v
 
-# 3. 在沙箱副本库演练幂等搬运与四层对账（输出放仓外目录）
-STUDY_ENV=sandbox python new-learn/scripts/migrate_from_legacy.py \
-  --learning-db <copy>/learning.db \
-  --vocab-db <copy>/vocab.db \
-  --exam-freq-csv learn-system/data/exam_freq_original.csv \
-  --data-dir <outside-repo>/sandbox-run
+# 3. 必过档 8 项总验
+STUDY_ENV=sandbox python new-learn/scripts/verify_mandatory_gates.py
 
-STUDY_ENV=sandbox python new-learn/scripts/reconcile_migration.py \
-  --learning-db <copy>/learning.db \
-  --vocab-db <copy>/vocab.db \
+# 4. 虚拟时钟回放 + 8 类混沌故障演习
+STUDY_ENV=sandbox python new-learn/scripts/simulate_replay.py
+
+# 5. 活库新鲜副本端到端真跑 + 老系统同日产出逐项对账报告（输出放仓外目录）
+STUDY_ENV=sandbox python new-learn/scripts/e2e_live_rehearsal.py \
+  --learning-db <fresh_copy>/learning.db \
+  --vocab-db <fresh_copy>/vocab.db \
   --exam-freq-csv learn-system/data/exam_freq_original.csv \
-  --data-dir <outside-repo>/sandbox-run
+  --out-dir /tmp/new-learn-rehearsal \
+  --day 2026-12-09
 ```
