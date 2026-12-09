@@ -392,6 +392,7 @@ class VocabFlow:
         direction: str = "fwd",
         relearn_rating: int,
         now: datetime | None = None,
+        source_tag: str = "",
     ) -> EventRecord:
         """V4 当天回炉 (1 round only before session close)."""
         if relearn_rating not in (1, 2, 3, 4):
@@ -410,7 +411,8 @@ class VocabFlow:
             station_to="V4",
             actor="ben",
             evidence_kind="verified",
-            payload={"word": word, "direction": direction, "relearn_rating": int(relearn_rating), "day": cur.date().isoformat()},
+            source_tag=source_tag,
+            payload={"word": word, "direction": direction, "relearn_rating": int(relearn_rating), "day": cur.date().isoformat(), **({"origin": source_tag} if source_tag else {})},
         )
         missing_he = (not (st.get("hook") or "").strip()) or (not (st.get("example") or "").strip())
         nails = self.compute_nails_stats(word, direction)
