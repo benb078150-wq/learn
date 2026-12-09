@@ -5,7 +5,8 @@
   "components": [
     {"id": "core.events", "path": "new-learn/core/events.py", "category": "约束", "owner_flow": "system", "description": "单写方只追加事件流水账与合成探针隔离底座"},
     {"id": "core.projections", "path": "new-learn/core/projections.py", "category": "约束", "owner_flow": "system", "description": "确定性物化投影重建与逐表探针零污染检验"},
-    {"id": "core.gate", "path": "new-learn/core/gate.py", "category": "约束", "owner_flow": "system", "description": "唯一过站盖章机、自报计数与自愈物理禁令"},
+    {"id": "core.gate", "path": "new-learn/core/gate.py", "category": "约束", "owner_flow": "system", "description": "唯一过站盖章机、声明式Predicate求值、自报计数与自愈物理禁令"},
+    {"id": "core.predicates", "path": "new-learn/core/predicates.py", "category": "约束", "owner_flow": "system", "description": "白名单声明式Predicate求值器与静态Schema校验（零eval，13算子）"},
     {"id": "core.handoff", "path": "new-learn/core/handoff.py", "category": "约束", "owner_flow": "system", "description": "跨流/跨对话交接单四态原语"},
     {"id": "core.upcasters", "path": "new-learn/core/upcasters.py", "category": "运维", "owner_flow": "syschange", "description": "事件版本只升不改与链式向上转换器"},
     {"id": "core.runtime", "path": "new-learn/core/runtime.py", "category": "运维", "owner_flow": "syschange", "description": "STUDY_ENV=sandbox|prod 物理隔离开关与外部桩"},

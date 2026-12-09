@@ -31,7 +31,7 @@ from core.fsrs_adapter import (
     retrievability,
     review_card,
 )
-from core.gate import TransitionGate
+from core.gate import GateRejectedError, TransitionGate
 from core.handoff import create_handoff
 from core.runtime import FLOWS_DIR
 
@@ -426,6 +426,7 @@ class KPFlow:
             station_to="K4",
             actor="ben",
             evidence_kind="verified",
+            ts=cur.isoformat(),
             payload={
                 "event_id": att_id,
                 "kp_id": kp_id,
@@ -488,32 +489,22 @@ class KPFlow:
             payload=rev,
         )
 
-        # Check independent unhinted right attempts count & open linked stuck points
-        indep_ok = 0
-        open_stuck_ids: dict[str, str] = {}
-        for ev in self.store.iter_events(include_synthetic=False, upcast=False):
-            p = ev.payload
-            if ev.event_type == "attempt.logged" and p.get("kp_id") == kp_id:
-                if p.get("result") == "right" and int(p.get("hint_level") or 0) == 0 and (p.get("verdict") or "").strip():
-                    indep_ok += 1
-            elif ev.event_type == "stuck.upserted" and p.get("kp_id") == kp_id:
-                open_stuck_ids[p["id"]] = p["status"]
-        open_stuck = [sid for sid, status in open_stuck_ids.items() if status not in ("closed", "downgraded")]
-        ready_k5 = indep_ok >= 2 and len(open_stuck) == 0
-
-        if ready_k5:
+        # K4 -> K5 transition gate delegated solely to Gate + kp.json predicate
+        # (event_count_where(attempt.logged, right & hint_level==0 & verdict nonempty, >=2) AND no_open_linked_stuck)
+        try:
             self.gate.try_advance(
                 flow_id="kp", entity_id=kp_id, card_id=self._card_id(kp_id), from_station="K4", to_station="K5"
             )
+            advanced_to_k5 = True
+        except GateRejectedError:
+            advanced_to_k5 = False
 
         return {
             "attempt_id": att_id,
             "fsrs_rating": rating,
             "next_due_at": new_due,
             "predicted_retention": retrievability(new_card, cur),
-            "independent_right_count": indep_ok,
-            "open_stuck_count": len(open_stuck),
-            "advanced_to_k5": ready_k5,
+            "advanced_to_k5": advanced_to_k5,
         }
 
     def k5_blind_judge(
@@ -645,6 +636,7 @@ class KPFlow:
             station_to="K6",
             actor="ben",
             evidence_kind="verified",
+            ts=cur.isoformat(),
             payload={
                 "id": rid,
                 "kp_id": kp_id,

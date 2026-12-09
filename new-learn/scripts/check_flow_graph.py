@@ -25,6 +25,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from core.flows import FlowPolicyError, assert_auto_heal_policy, load_all_flows, load_registry
+from core.predicates import validate_predicate_schema
 from core.runtime import CONFIG_DIR, FLOWS_DIR
 
 REQUIRED_STATION_KEYS = (
@@ -174,8 +175,10 @@ def run_checks(
                     if "cross_checkable" not in req:
                         errors.append(f"[自报缺边界] {label}.{req.get('key')} 缺少 cross_checkable 声明")
 
-    # Check 5: Every exit credential has a declared producer
+    # Check 5 & Check 8: Every exit credential has a declared producer, AND declarative predicates are schema-valid
     credentials_checked = 0
+    predicates_checked = 0
+    known_events = set(all_produced.keys()) | external_inputs
     for (fid, sid), st in station_map.items():
         for req in st.get("exit_evidence", []):
             credentials_checked += 1
@@ -186,6 +189,31 @@ def run_checks(
             if ev_type not in all_produced and ev_type not in external_inputs:
                 errors.append(
                     f"[凭证无生产者] {fid}.{sid}.{req.get('key')} 需要事件 {ev_type!r}，但全图无任何站点生产该事件"
+                )
+            pred = req.get("predicate")
+            if req.get("kind") != "self_report" and pred is None:
+                errors.append(
+                    f"[Predicate缺失] {fid}.{sid}.{req.get('key')} 为硬凭证但缺少声明式 predicate"
+                )
+            elif pred is not None:
+                predicates_checked += 1
+                errors.extend(
+                    validate_predicate_schema(
+                        pred,
+                        known_events,
+                        context=f"{fid}.{sid}.exit_evidence.{req.get('key')}",
+                    )
+                )
+        for br in st.get("branches", []):
+            b_pred = br.get("predicate")
+            if b_pred is not None:
+                predicates_checked += 1
+                errors.extend(
+                    validate_predicate_schema(
+                        b_pred,
+                        known_events,
+                        context=f"{fid}.{sid}.branch->{br.get('to')}",
+                    )
                 )
 
     # Check 6: Every expected event has a producer, consumer, and trigger_condition
@@ -284,6 +312,7 @@ def run_checks(
         "per_flow_counts": per_flow_counts,
         "credentials_checked": credentials_checked,
         "self_report_items": self_report_count,
+        "predicates_checked": predicates_checked,
         "expected_events_checked": len(exp_list),
         "reachable_stations": reachable_total,
         "orphan_stations": orphan_stations,
@@ -311,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
     counts_str = ", ".join(f"{k}={v}" for k, v in summary["per_flow_counts"].items())
     print(f"各流站数: {counts_str}")
     print(f"核验放行凭证数: {summary['credentials_checked']} (其中显式自报项: {summary['self_report_items']})")
+    print(f"核验声明式 Predicate 数: {summary['predicates_checked']}")
     print(f"核验预期事件数: {summary['expected_events_checked']}")
     print(f"可达站数: {summary['reachable_stations']}/{summary['total_stations']} (孤儿站: {len(summary['orphan_stations'])})")
     print("检查项明细:")
@@ -319,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
         ("无死胡同/封闭死区站", not any(("[死胡同" in e or "[死循环" in e or "[封闭死区" in e) for e in errors)),
         ("所有超时处置均有明确终点", not any("[超时" in e for e in errors)),
         ("所有放行凭证均有生产者", not any("[凭证" in e for e in errors)),
+        ("所有声明式 Predicate 白名单与事件引用合法", not any("[Predicate" in e for e in errors)),
         ("所有预期事件均有生产者、消费者与触发条件", not any("[预期事件" in e for e in errors)),
         ("零孤儿站 (69/69 全可达)", len(summary["orphan_stations"]) == 0),
         ("自愈红线 (仅允许 Y1/Y2/Y3/B3/B4/D5)", not any("[自愈红线" in e for e in errors)),

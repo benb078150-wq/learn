@@ -3,7 +3,9 @@
   "name": "同步流",
   "block": "service",
   "version": 1,
-  "entry_stations": ["Y1"],
+  "entry_stations": [
+    "Y1"
+  ],
   "stations": [
     {
       "station_id": "Y1",
@@ -16,8 +18,14 @@
         "从事件投影直接构造dashboard_snapshot（含workflow_health与各站流量）和notion_payload（每日待办+周定额段）",
         "纯投影读、零正则抠中文；机械站允许重放投影1次"
       ],
-      "produces_events": ["sync.snapshot_built"],
-      "consumes_events": ["clock.tick", "session.summary_archived", "weekly.quota_recomputed"],
+      "produces_events": [
+        "sync.snapshot_built"
+      ],
+      "consumes_events": [
+        "clock.tick",
+        "session.summary_archived",
+        "weekly.quota_recomputed"
+      ],
       "exit_evidence": [
         {
           "key": "snapshot_valid",
@@ -25,7 +33,13 @@
           "required_event_type": "sync.snapshot_built",
           "cross_checkable": false,
           "optional": false,
-          "description": "快照JSON必填段齐全、时间戳为当前分钟、无null/缺失关键数字"
+          "description": "快照JSON必填段齐全、时间戳为当前分钟、无null/缺失关键数字",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "sync.snapshot_built",
+            "field": "run_id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -34,10 +48,37 @@
         "terminal_target": "Y5"
       },
       "branches": [
-        {"when": "quiet_window_0000_0700", "to": "Y5", "kind": "branch"},
-        {"when": "snapshot_ready", "to": "Y2", "kind": "main"}
+        {
+          "when": "quiet_window_0000_0700",
+          "to": "Y5",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "sync.snapshot_built",
+            "field": "status",
+            "cmp": "==",
+            "value": "skipped_window"
+          }
+        },
+        {
+          "when": "snapshot_ready",
+          "to": "Y2",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "sync.snapshot_built",
+            "field": "generated_at",
+            "cmp": "nonempty"
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "Y2",
@@ -50,8 +91,12 @@
         "仪表盘快照按<=8000字节原子切段生成manifest（先写临时目录再原子替换）",
         "计算Notion每日待办与每周要做定额段的内容SHA256"
       ],
-      "produces_events": ["sync.parts_signed"],
-      "consumes_events": ["sync.snapshot_built"],
+      "produces_events": [
+        "sync.parts_signed"
+      ],
+      "consumes_events": [
+        "sync.snapshot_built"
+      ],
       "exit_evidence": [
         {
           "key": "parts_under_8000b_and_hashed",
@@ -59,7 +104,25 @@
           "required_event_type": "sync.parts_signed",
           "cross_checkable": false,
           "optional": false,
-          "description": "所有段<=8000B、零单行超限、原子替换成功"
+          "description": "所有段<=8000B、零单行超限、原子替换成功",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "sync.parts_signed",
+                "field": "part_count",
+                "cmp": ">=",
+                "value": 1
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "sync.parts_signed",
+                "field": "snapshot_sha256",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -68,9 +131,19 @@
         "terminal_target": "Y5"
       },
       "branches": [
-        {"when": "parts_ready", "to": "Y3", "kind": "main"}
+        {
+          "when": "parts_ready",
+          "to": "Y3",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "Y3",
@@ -84,8 +157,12 @@
         "Notion推每日待办+若周定额哈希变化则自动推每周要做定额段（打通问题十最后一公里）",
         "网络超时指数退避重试2次(10s->30s)或断点续推失败段"
       ],
-      "produces_events": ["sync.delivered"],
-      "consumes_events": ["sync.parts_signed"],
+      "produces_events": [
+        "sync.delivered"
+      ],
+      "consumes_events": [
+        "sync.parts_signed"
+      ],
       "exit_evidence": [
         {
           "key": "remote_api_delivered",
@@ -93,7 +170,14 @@
           "required_event_type": "sync.delivered",
           "cross_checkable": false,
           "optional": false,
-          "description": "每段与远端API（或沙箱桩）返回成功"
+          "description": "每段与远端API（或沙箱桩）返回成功",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "sync.delivered",
+            "field": "dashboard_parts",
+            "cmp": ">=",
+            "value": 1
+          }
         }
       ],
       "timeout": {
@@ -102,10 +186,24 @@
         "terminal_target": "Y5"
       },
       "branches": [
-        {"when": "delivery_failed_after_retry", "to": "Y5", "kind": "branch"},
-        {"when": "delivery_ok", "to": "Y4", "kind": "main"}
+        {
+          "when": "delivery_failed_after_retry",
+          "to": "Y5",
+          "kind": "branch"
+        },
+        {
+          "when": "delivery_ok",
+          "to": "Y4",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "Y4",
@@ -119,8 +217,13 @@
         "拉回Notion两页目标块核对远端SHA256==本地SHA256",
         "严禁自愈吞错，严禁肉眼核对"
       ],
-      "produces_events": ["sync.verified", "sync.verify_failed"],
-      "consumes_events": ["sync.delivered"],
+      "produces_events": [
+        "sync.verified",
+        "sync.verify_failed"
+      ],
+      "consumes_events": [
+        "sync.delivered"
+      ],
       "exit_evidence": [
         {
           "key": "mechanical_zero_diff",
@@ -128,7 +231,13 @@
           "required_event_type": "sync.verified",
           "cross_checkable": false,
           "optional": false,
-          "description": "仪表盘0 diff且Notion两页哈希100%一致"
+          "description": "仪表盘0 diff且Notion两页哈希100%一致",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "sync.verified",
+            "field": "dashboard_sha256",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -137,10 +246,24 @@
         "terminal_target": "Y5"
       },
       "branches": [
-        {"when": "verify_failed_retry_once", "to": "Y3", "kind": "loop"},
-        {"when": "verify_passed_or_final_fail", "to": "Y5", "kind": "main"}
+        {
+          "when": "verify_failed_retry_once",
+          "to": "Y3",
+          "kind": "loop"
+        },
+        {
+          "when": "verify_passed_or_final_fail",
+          "to": "Y5",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "Y5",
@@ -153,8 +276,14 @@
         "成功或静默窗(skipped_window)写流10绿戳",
         "失败写警报单（连续3次失败升聚合Healthchecks /fail）"
       ],
-      "produces_events": ["sync.stamped"],
-      "consumes_events": ["sync.verified", "sync.verify_failed", "sync.snapshot_built"],
+      "produces_events": [
+        "sync.stamped"
+      ],
+      "consumes_events": [
+        "sync.verified",
+        "sync.verify_failed",
+        "sync.snapshot_built"
+      ],
       "exit_evidence": [
         {
           "key": "sync_result_stamped",
@@ -162,7 +291,18 @@
           "required_event_type": "sync.stamped",
           "cross_checkable": false,
           "optional": false,
-          "description": "同步结果事件落盘（含ok/skipped_window/failed）"
+          "description": "同步结果事件落盘（含ok/skipped_window/failed）",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "sync.stamped",
+            "field": "status",
+            "cmp": "in",
+            "value": [
+              "ok",
+              "skipped_window",
+              "failed"
+            ]
+          }
         }
       ],
       "timeout": {
@@ -171,9 +311,19 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "stamped", "to": "END", "kind": "main"}
+        {
+          "when": "stamped",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }

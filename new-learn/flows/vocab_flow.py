@@ -25,7 +25,7 @@ from pathlib import Path
 from core.clock import now_dt, today_ymd
 from core.events import EventRecord, EventStore, build_reserved_fields
 from core.fsrs_adapter import new_card_json, review_card, validate_card_json
-from core.gate import TransitionGate
+from core.gate import GateRejectedError, TransitionGate
 from core.runtime import FLOWS_DIR
 
 VALID_TIERS = frozenset({1, 2, 3, 4, 5, 6, 7})
@@ -324,6 +324,7 @@ class VocabFlow:
             station_to="V3",
             actor="ben",
             evidence_kind="verified",
+            ts=cur.isoformat(),
             payload={
                 "id": rlog_id,
                 "card_id": None,
@@ -412,6 +413,7 @@ class VocabFlow:
             actor="ben",
             evidence_kind="verified",
             source_tag=source_tag,
+            ts=cur.isoformat(),
             payload={"word": word, "direction": direction, "relearn_rating": int(relearn_rating), "day": cur.date().isoformat(), **({"origin": source_tag} if source_tag else {})},
         )
         missing_he = (not (st.get("hook") or "").strip()) or (not (st.get("example") or "").strip())
@@ -506,18 +508,8 @@ class VocabFlow:
             },
         )
         stats = self.compute_nails_stats(word, direction)
-        if stats["ready_to_graduate"]:
-            self.store.append(
-                flow_id="vocab",
-                entity_id=f"word:{word}:{direction}",
-                card_id=self._card_id(word, direction),
-                event_type="vocab.nail_graduated",
-                station_from="V6",
-                station_to="V6",
-                actor="gate",
-                evidence_kind="verified",
-                payload={"word": word, "direction": direction, "consecutive_rating3": stats["consecutive_rating3"]},
-            )
+        # Graduation decision delegated directly to Gate + vocab.json V6 predicate (consecutive_tail_count >= 2)
+        try:
             ev = self.gate.try_advance(
                 flow_id="vocab",
                 entity_id=f"word:{word}:{direction}",
@@ -525,8 +517,21 @@ class VocabFlow:
                 from_station="V6",
                 to_station="V2",
             )
-            return ev, {**stats, "graduated": True}
-        return None, {**stats, "graduated": False}
+        except GateRejectedError:
+            return None, {**stats, "graduated": False}
+
+        self.store.append(
+            flow_id="vocab",
+            entity_id=f"word:{word}:{direction}",
+            card_id=self._card_id(word, direction),
+            event_type="vocab.nail_graduated",
+            station_from="V6",
+            station_to="V2",
+            actor="gate",
+            evidence_kind="verified",
+            payload={"word": word, "direction": direction, "consecutive_rating3": stats["consecutive_rating3"]},
+        )
+        return ev, {**stats, "graduated": True}
 
     def v7_grade_reverse(
         self,
@@ -572,6 +577,7 @@ class VocabFlow:
             station_to="V7",
             actor="ben",
             evidence_kind="verified",
+            ts=cur.isoformat(),
             payload={
                 "id": rlog_id,
                 "card_id": None,

@@ -3,7 +3,9 @@
   "name": "知识点流",
   "block": "learning",
   "version": 1,
-  "entry_stations": ["K1"],
+  "entry_stations": [
+    "K1"
+  ],
   "stations": [
     {
       "station_id": "K1",
@@ -17,8 +19,16 @@
         "初始化KP FSRS记账卡（间隔封顶14天）",
         "向流7材料流请求挂载关联教学材料"
       ],
-      "produces_events": ["kp.upserted", "kp.review_state_upserted", "kp.renamed"],
-      "consumes_events": ["legacy.migrated", "rule.published", "material.triggers_bound"],
+      "produces_events": [
+        "kp.upserted",
+        "kp.review_state_upserted",
+        "kp.renamed"
+      ],
+      "consumes_events": [
+        "legacy.migrated",
+        "rule.published",
+        "material.triggers_bound"
+      ],
       "exit_evidence": [
         {
           "key": "kp_created_with_fsrs",
@@ -26,7 +36,34 @@
           "required_event_type": "kp.upserted",
           "cross_checkable": false,
           "optional": false,
-          "description": "学科合法、标题过字符门、无重复标题、FSRS记账卡初始化成功"
+          "description": "学科合法、标题过字符门、无重复标题、FSRS记账卡初始化成功",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "kp.upserted",
+                "field": "subject",
+                "cmp": "in",
+                "value": [
+                  "math",
+                  "english",
+                  "computer",
+                  "chinese"
+                ]
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "kp.upserted",
+                "field": "title",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_exists",
+                "event_type": "kp.review_state_upserted"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -35,10 +72,24 @@
         "terminal_target": "none"
       },
       "branches": [
-        {"when": "out_of_syllabus_archive", "to": "K7", "kind": "branch"},
-        {"when": "ready_to_teach", "to": "K2", "kind": "main"}
+        {
+          "when": "out_of_syllabus_archive",
+          "to": "K7",
+          "kind": "branch"
+        },
+        {
+          "when": "ready_to_teach",
+          "to": "K2",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "K2",
@@ -52,8 +103,14 @@
         "自动附带流7路由的关联教学材料",
         "允许Ben带非空override_reason越门直放K3"
       ],
-      "produces_events": ["kp.checklist_pulled", "kp.gate_overridden"],
-      "consumes_events": ["kp.upserted", "material.routed"],
+      "produces_events": [
+        "kp.checklist_pulled",
+        "kp.gate_overridden"
+      ],
+      "consumes_events": [
+        "kp.upserted",
+        "material.routed"
+      ],
       "exit_evidence": [
         {
           "key": "nonempty_block_checklist",
@@ -61,7 +118,13 @@
           "required_event_type": "kp.checklist_pulled",
           "cross_checkable": false,
           "optional": false,
-          "description": "块清单落盘且子项数>=1（空清单拒过），标注台账或零行兜底来源"
+          "description": "块清单落盘且子项数>=1（空清单拒过），标注台账或零行兜底来源",
+          "predicate": {
+            "op": "len_gte",
+            "event_type": "kp.checklist_pulled",
+            "field": "items",
+            "min_len": 1
+          }
         },
         {
           "key": "ben_override_gate",
@@ -78,9 +141,19 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "checklist_ready_or_overridden", "to": "K3", "kind": "main"}
+        {
+          "when": "checklist_ready_or_overridden",
+          "to": "K3",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "K3",
@@ -94,8 +167,15 @@
         "激活KP为已讲解并重置首次排期为次日",
         "同一清单连续第3次顺延强制触发Ben三选一(clear/split/drop)"
       ],
-      "produces_events": ["kp.activated_taught", "kp.checklist_deferred"],
-      "consumes_events": ["kp.checklist_pulled", "kp.gate_overridden", "session.opened"],
+      "produces_events": [
+        "kp.activated_taught",
+        "kp.checklist_deferred"
+      ],
+      "consumes_events": [
+        "kp.checklist_pulled",
+        "kp.gate_overridden",
+        "session.opened"
+      ],
       "exit_evidence": [
         {
           "key": "kp_taught_and_checklist_ok",
@@ -103,7 +183,13 @@
           "required_event_type": "kp.activated_taught",
           "cross_checkable": false,
           "optional": false,
-          "description": "清单全部勾完或合法顺延(defer_until<=today+30d)且KP落盘为已讲解"
+          "description": "清单全部勾完或合法顺延(defer_until<=today+30d)且KP落盘为已讲解",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "kp.activated_taught",
+            "field": "kp_id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -112,11 +198,50 @@
         "terminal_target": "handoff:session:L5"
       },
       "branches": [
-        {"when": "defer_3rd_choice == 'split'", "to": "K2", "kind": "loop"},
-        {"when": "defer_3rd_choice == 'drop'", "to": "K7", "kind": "branch"},
-        {"when": "taught_activated", "to": "K4", "kind": "main"}
+        {
+          "when": "defer_3rd_choice == 'split'",
+          "to": "K2",
+          "kind": "loop",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "kp.checklist_deferred",
+            "field": "defer_choice",
+            "cmp": "==",
+            "value": "split"
+          }
+        },
+        {
+          "when": "defer_3rd_choice == 'drop'",
+          "to": "K7",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "kp.checklist_deferred",
+            "field": "defer_choice",
+            "cmp": "==",
+            "value": "drop"
+          }
+        },
+        {
+          "when": "taught_activated",
+          "to": "K4",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "kp.activated_taught",
+            "field": "status",
+            "cmp": "==",
+            "value": "已讲解"
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "K4",
@@ -130,8 +255,16 @@
         "每次attempt同步映射喂进KP FSRS记账卡（错->1、提示对->2、独立对->3，封顶14天）",
         "练习暴露卡壳自动发交接单到流4 S1入池"
       ],
-      "produces_events": ["attempt.logged", "mistake.logged", "kp.review_state_upserted", "handoff.created"],
-      "consumes_events": ["kp.activated_taught", "session.unit_executed"],
+      "produces_events": [
+        "attempt.logged",
+        "mistake.logged",
+        "kp.review_state_upserted",
+        "handoff.created"
+      ],
+      "consumes_events": [
+        "kp.activated_taught",
+        "session.unit_executed"
+      ],
       "exit_evidence": [
         {
           "key": "two_independent_correct_attempts",
@@ -139,7 +272,27 @@
           "required_event_type": "attempt.logged",
           "cross_checkable": false,
           "optional": false,
-          "description": ">=2次独立无提示(hint_level==0)正确作答带非空verdict且无未关闭关联卡点"
+          "description": ">=2次独立无提示(hint_level==0)正确作答带非空verdict且无未关闭关联卡点",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_count_where",
+                "event_type": "attempt.logged",
+                "where": {
+                  "result": "right",
+                  "hint_level": 0
+                },
+                "nonempty_fields": [
+                  "verdict"
+                ],
+                "min_count": 2
+              },
+              {
+                "op": "no_open_linked_stuck"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -148,10 +301,44 @@
         "terminal_target": "handoff:weekly:W2"
       },
       "branches": [
-        {"when": "stuck_exposed", "to": "handoff:stuck:S1", "kind": "branch"},
-        {"when": "ready_for_blind_judge", "to": "K5", "kind": "main"}
+        {
+          "when": "stuck_exposed",
+          "to": "handoff:stuck:S1",
+          "kind": "branch"
+        },
+        {
+          "when": "ready_for_blind_judge",
+          "to": "K5",
+          "kind": "main",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_count_where",
+                "event_type": "attempt.logged",
+                "where": {
+                  "result": "right",
+                  "hint_level": 0
+                },
+                "nonempty_fields": [
+                  "verdict"
+                ],
+                "min_count": 2
+              },
+              {
+                "op": "no_open_linked_stuck"
+              }
+            ]
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "K5",
@@ -165,8 +352,15 @@
         "代码级剔除讲解过程、主观判断与任何即时自评字段",
         "核验四条：无提示回忆/解释条件/独立应用/区分易混"
       ],
-      "produces_events": ["blind_judge.passed", "blind_judge.failed", "blind_judge.unjudged"],
-      "consumes_events": ["attempt.logged", "weekly.tasks_dispatched"],
+      "produces_events": [
+        "blind_judge.passed",
+        "blind_judge.failed",
+        "blind_judge.unjudged"
+      ],
+      "consumes_events": [
+        "attempt.logged",
+        "weekly.tasks_dispatched"
+      ],
       "exit_evidence": [
         {
           "key": "blind_judge_4_rubrics_passed",
@@ -174,7 +368,36 @@
           "required_event_type": "blind_judge.passed",
           "cross_checkable": false,
           "optional": false,
-          "description": "独立盲判回执含4条pass记录、judge_session_id及输入无即时自评断言"
+          "description": "独立盲判回执含4条pass记录、judge_session_id及输入无即时自评断言",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "blind_judge.passed",
+                "field": "judge_session_id",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "blind_judge.passed",
+                "field": "no_instant_self_eval_asserted",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "all_keys_true",
+                "event_type": "blind_judge.passed",
+                "field": "rubrics",
+                "keys": [
+                  "unprompted_recall",
+                  "explain_conditions",
+                  "independent_apply",
+                  "distinguish_confusables"
+                ]
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -183,10 +406,28 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "blind_judge_failed", "to": "K4", "kind": "loop"},
-        {"when": "blind_judge_passed", "to": "K6", "kind": "main"}
+        {
+          "when": "blind_judge_failed",
+          "to": "K4",
+          "kind": "loop"
+        },
+        {
+          "when": "blind_judge_passed",
+          "to": "K6",
+          "kind": "main",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "blind_judge.passed"
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "K6",
@@ -199,8 +440,15 @@
         "晋升已掌握（计入毕业数，开放进格3混题池）",
         "随延迟复测与章节轮巡抽测保持；复测评1(Again)降级退回K4"
       ],
-      "produces_events": ["kp.mastered", "kp.review_logged", "kp.demoted_to_review"],
-      "consumes_events": ["blind_judge.passed", "clock.tick"],
+      "produces_events": [
+        "kp.mastered",
+        "kp.review_logged",
+        "kp.demoted_to_review"
+      ],
+      "consumes_events": [
+        "blind_judge.passed",
+        "clock.tick"
+      ],
       "exit_evidence": [
         {
           "key": "delayed_review_pass",
@@ -208,7 +456,14 @@
           "required_event_type": "kp.review_logged",
           "cross_checkable": false,
           "optional": false,
-          "description": "延迟复测通过事件(rating>=3)"
+          "description": "延迟复测通过事件(rating>=3)",
+          "predicate": {
+            "op": "field_in_range",
+            "event_type": "kp.review_logged",
+            "field": "rating",
+            "min": 1,
+            "max": 4
+          }
         }
       ],
       "timeout": {
@@ -217,11 +472,43 @@
         "terminal_target": "handoff:session:L1"
       },
       "branches": [
-        {"when": "review_rating == 1", "to": "K4", "kind": "loop"},
-        {"when": "archived_by_ben", "to": "K7", "kind": "branch"},
-        {"when": "maintained", "to": "END", "kind": "main"}
+        {
+          "when": "review_rating == 1",
+          "to": "K4",
+          "kind": "loop",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "kp.review_logged",
+            "field": "rating",
+            "cmp": "==",
+            "value": 1
+          }
+        },
+        {
+          "when": "archived_by_ben",
+          "to": "K7",
+          "kind": "branch"
+        },
+        {
+          "when": "maintained",
+          "to": "END",
+          "kind": "main",
+          "predicate": {
+            "op": "field_in_range",
+            "event_type": "kp.review_logged",
+            "field": "rating",
+            "min": 2,
+            "max": 4
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "K7",
@@ -235,8 +522,14 @@
         "硬拦截此后一切attempt/review/mastery/rename写入",
         "解冻须经kp.unarchived按日志恢复原状态"
       ],
-      "produces_events": ["kp.archive_logged", "kp.unarchived"],
-      "consumes_events": ["ben.approved", "kp.checklist_deferred"],
+      "produces_events": [
+        "kp.archive_logged",
+        "kp.unarchived"
+      ],
+      "consumes_events": [
+        "ben.approved",
+        "kp.checklist_deferred"
+      ],
       "exit_evidence": [
         {
           "key": "archive_log_written",
@@ -244,7 +537,24 @@
           "required_event_type": "kp.archive_logged",
           "cross_checkable": false,
           "optional": false,
-          "description": "归档日志写入且后续写操作硬拦截生效"
+          "description": "归档日志写入且后续写操作硬拦截生效",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "kp.archive_logged",
+                "field": "prev_status",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "kp.archive_logged",
+                "field": "action",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -253,10 +563,24 @@
         "terminal_target": "none"
       },
       "branches": [
-        {"when": "unarchived", "to": "K4", "kind": "loop"},
-        {"when": "frozen", "to": "END", "kind": "main"}
+        {
+          "when": "unarchived",
+          "to": "K4",
+          "kind": "loop"
+        },
+        {
+          "when": "frozen",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 1.0, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 1.0,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }

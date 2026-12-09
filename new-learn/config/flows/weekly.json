@@ -3,7 +3,11 @@
   "name": "周计划流",
   "block": "learning",
   "version": 1,
-  "entry_stations": ["W1", "W2", "W6"],
+  "entry_stations": [
+    "W1",
+    "W2",
+    "W6"
+  ],
   "stations": [
     {
       "station_id": "W1",
@@ -18,8 +22,16 @@
         "预留calibration_delta（延迟校准差值攒够>=200对再启用喂数）与score_event_refs（成绩调整由W5人工拍）",
         "单词近7天裸答率满足温度计条件时按提问规格发if-then确认单请Ben确认"
       ],
-      "produces_events": ["weekly.quota_recomputed"],
-      "consumes_events": ["clock.tick", "vocab.graded", "kp.review_state_upserted", "calibration.delta_recorded", "weekly.score_recorded"],
+      "produces_events": [
+        "weekly.quota_recomputed"
+      ],
+      "consumes_events": [
+        "clock.tick",
+        "vocab.graded",
+        "kp.review_state_upserted",
+        "calibration.delta_recorded",
+        "weekly.score_recorded"
+      ],
       "exit_evidence": [
         {
           "key": "quota_suggestion_persisted",
@@ -27,7 +39,25 @@
           "required_event_type": "weekly.quota_recomputed",
           "cross_checkable": false,
           "optional": false,
-          "description": "建议事件含输入参数快照、不确定度上下界、预留字段结构完整"
+          "description": "建议事件含输入参数快照、不确定度上下界、预留字段结构完整",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "weekly.quota_recomputed",
+                "field": "day",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "weekly.quota_recomputed",
+                "field": "remaining_days",
+                "cmp": ">=",
+                "value": 1
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -36,10 +66,24 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "thermometer_confirmed_rule_change", "to": "handoff:rules:R1", "kind": "branch"},
-        {"when": "quota_ready", "to": "W2", "kind": "main"}
+        {
+          "when": "thermometer_confirmed_rule_change",
+          "to": "handoff:rules:R1",
+          "kind": "branch"
+        },
+        {
+          "when": "quota_ready",
+          "to": "W2",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "W2",
@@ -53,8 +97,16 @@
         "若单词冷测或大作文整篇限时>28天未做，强制生成硬待办单（关联流7作文素材60则）",
         "老KP练习中满7天存在候选且已掌握为0时强制锁定1个最老KP派进流3 K5盲判"
       ],
-      "produces_events": ["weekly.tasks_dispatched", "handoff.created"],
-      "consumes_events": ["weekly.quota_recomputed", "weekly.review_recorded", "clock.tick", "material.calendar_updated"],
+      "produces_events": [
+        "weekly.tasks_dispatched",
+        "handoff.created"
+      ],
+      "consumes_events": [
+        "weekly.quota_recomputed",
+        "weekly.review_recorded",
+        "clock.tick",
+        "material.calendar_updated"
+      ],
       "exit_evidence": [
         {
           "key": "weekly_handoffs_dispatched",
@@ -62,7 +114,25 @@
           "required_event_type": "weekly.tasks_dispatched",
           "cross_checkable": false,
           "optional": false,
-          "description": "本周交接单全部落盘且摊分不超过3场（禁单场爆掉）"
+          "description": "本周交接单全部落盘且摊分不超过3场（禁单场爆掉）",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "field_in_range",
+                "event_type": "weekly.tasks_dispatched",
+                "field": "session_slot_count",
+                "min": 1,
+                "max": 3
+              },
+              {
+                "op": "len_gte",
+                "event_type": "weekly.tasks_dispatched",
+                "field": "handoff_ids",
+                "min_len": 1
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -71,10 +141,24 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "force_old_kp_blind_judge", "to": "handoff:kp:K5", "kind": "branch"},
-        {"when": "dispatched_to_week", "to": "W3", "kind": "main"}
+        {
+          "when": "force_old_kp_blind_judge",
+          "to": "handoff:kp:K5",
+          "kind": "branch"
+        },
+        {
+          "when": "dispatched_to_week",
+          "to": "W3",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "W3",
@@ -87,8 +171,14 @@
         "追踪周定额完成度、卡点入池量、单词到期存量走势与各站WIP堆积",
         "单周卡点<3条或单词到期存量连升2周 -> 写入本周验腿异常清单"
       ],
-      "produces_events": ["weekly.midweek_tracked"],
-      "consumes_events": ["weekly.tasks_dispatched", "watch.swept", "session.summary_archived"],
+      "produces_events": [
+        "weekly.midweek_tracked"
+      ],
+      "consumes_events": [
+        "weekly.tasks_dispatched",
+        "watch.swept",
+        "session.summary_archived"
+      ],
       "exit_evidence": [
         {
           "key": "midweek_progress_projected",
@@ -96,7 +186,13 @@
           "required_event_type": "weekly.midweek_tracked",
           "cross_checkable": false,
           "optional": false,
-          "description": "当日周中进度与WIP投影事件落盘"
+          "description": "当日周中进度与WIP投影事件落盘",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "weekly.midweek_tracked",
+            "field": "week_id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -105,9 +201,19 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "end_of_week_reached", "to": "W4", "kind": "main"}
+        {
+          "when": "end_of_week_reached",
+          "to": "W4",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "W4",
@@ -120,8 +226,14 @@
         "只查有账面出处的硬结果指标（冷测/延迟回测/毕业KP与销账卡点/卡点余量/语文基础盘/英计定额/词到期走势/盲判覆盖/睡眠异常）",
         "哪科数字最差，下周W2摊派主攻自动向该科倾斜"
       ],
-      "produces_events": ["weekly.leg_checked"],
-      "consumes_events": ["weekly.midweek_tracked", "clock.tick", "session.summary_archived"],
+      "produces_events": [
+        "weekly.leg_checked"
+      ],
+      "consumes_events": [
+        "weekly.midweek_tracked",
+        "clock.tick",
+        "session.summary_archived"
+      ],
       "exit_evidence": [
         {
           "key": "leg_check_sql_bound",
@@ -129,7 +241,13 @@
           "required_event_type": "weekly.leg_checked",
           "cross_checkable": false,
           "optional": false,
-          "description": "全部指标均绑定真实事件查询SQL（无来源指标拒显）"
+          "description": "全部指标均绑定真实事件查询SQL（无来源指标拒显）",
+          "predicate": {
+            "op": "len_gte",
+            "event_type": "weekly.leg_checked",
+            "field": "metrics",
+            "min_len": 1
+          }
         }
       ],
       "timeout": {
@@ -138,10 +256,24 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "biweekly_cycle_due", "to": "W5", "kind": "branch"},
-        {"when": "next_week_cycle", "to": "W2", "kind": "loop"}
+        {
+          "when": "biweekly_cycle_due",
+          "to": "W5",
+          "kind": "branch"
+        },
+        {
+          "when": "next_week_cycle",
+          "to": "W2",
+          "kind": "loop"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "W5",
@@ -156,8 +288,17 @@
         "每条通过的调整单必须转为流1规矩提案或流5硬待办交接单（绝不只写嘴上排进下周）",
         "目标日期累计顺延>=7天强制触发配比重排单"
       ],
-      "produces_events": ["weekly.review_recorded", "handoff.created"],
-      "consumes_events": ["weekly.leg_checked", "weekly.score_recorded", "watch.duty_report", "material.dormant_flagged", "clock.tick"],
+      "produces_events": [
+        "weekly.review_recorded",
+        "handoff.created"
+      ],
+      "consumes_events": [
+        "weekly.leg_checked",
+        "weekly.score_recorded",
+        "watch.duty_report",
+        "material.dormant_flagged",
+        "clock.tick"
+      ],
       "exit_evidence": [
         {
           "key": "biweekly_review_and_action_handoffs",
@@ -165,7 +306,14 @@
           "required_event_type": "weekly.review_recorded",
           "cross_checkable": false,
           "optional": false,
-          "description": "复盘事件落盘且通过项均转为流1提案或流5硬待办交接单"
+          "description": "复盘事件落盘且通过项均转为流1提案或流5硬待办交接单",
+          "predicate": {
+            "op": "field_in_range",
+            "event_type": "weekly.review_recorded",
+            "field": "adjustment_count",
+            "min": 0,
+            "max": 5
+          }
         }
       ],
       "timeout": {
@@ -174,11 +322,29 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "produces_rule_change", "to": "handoff:rules:R1", "kind": "branch"},
-        {"when": "produces_next_week_plan", "to": "W2", "kind": "loop"},
-        {"when": "review_closed", "to": "END", "kind": "main"}
+        {
+          "when": "produces_rule_change",
+          "to": "handoff:rules:R1",
+          "kind": "branch"
+        },
+        {
+          "when": "produces_next_week_plan",
+          "to": "W2",
+          "kind": "loop"
+        },
+        {
+          "when": "review_closed",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 336, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 336,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "W6",
@@ -192,8 +358,15 @@
         "成绩事件只记录落账并展示于仪表盘与半月复盘单（预留score_adjustment_ref，现阶段调整统一靠W5半月复盘人工拍）",
         "模考日与春节窗口自动写入计划内暂停同步流10免计断档"
       ],
-      "produces_events": ["weekly.score_recorded", "weekly.stage_switched"],
-      "consumes_events": ["ben.input", "clock.tick", "material.calendar_updated"],
+      "produces_events": [
+        "weekly.score_recorded",
+        "weekly.stage_switched"
+      ],
+      "consumes_events": [
+        "ben.input",
+        "clock.tick",
+        "material.calendar_updated"
+      ],
       "exit_evidence": [
         {
           "key": "exam_score_and_stage_recorded",
@@ -201,7 +374,25 @@
           "required_event_type": "weekly.score_recorded",
           "cross_checkable": false,
           "optional": false,
-          "description": "各科metric与失分题型清单落盘且在展示投影可见"
+          "description": "各科metric与失分题型清单落盘且在展示投影可见",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "weekly.score_recorded",
+                "field": "scores_by_subject",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "weekly.score_recorded",
+                "field": "auto_quota_mutated",
+                "cmp": "bool",
+                "value": false
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -210,10 +401,24 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "feed_to_biweekly_review", "to": "W5", "kind": "branch"},
-        {"when": "stage_transition_complete", "to": "END", "kind": "main"}
+        {
+          "when": "feed_to_biweekly_review",
+          "to": "W5",
+          "kind": "branch"
+        },
+        {
+          "when": "stage_transition_complete",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 336, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 336,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }

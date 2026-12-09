@@ -18,7 +18,7 @@ _UPCASTERS: dict[tuple[str, int], tuple[int, UpcasterFn]] = {}
 
 # Current latest schema_ver per event_type (defaults to 1 when unlisted)
 LATEST_SCHEMA_VER: dict[str, int] = {
-    "station.passed": 2,
+    "station.passed": 3,
 }
 
 
@@ -48,6 +48,14 @@ def _upcast_station_passed_v1_to_v2(payload: dict) -> dict:
     reserved.setdefault("score_adjustment_ref", None)
     out.setdefault("poka_yoke_level", "control")
     out.setdefault("cross_checkable", False)
+    return out
+
+
+@register_upcaster("station.passed", 2, 3)
+def _upcast_station_passed_v2_to_v3(payload: dict) -> dict:
+    """v2 -> v3: add predicates_evaluated trace list for declarative Gate evaluation (Disease 1)."""
+    out = deepcopy(payload)
+    out.setdefault("predicates_evaluated", [])
     return out
 
 

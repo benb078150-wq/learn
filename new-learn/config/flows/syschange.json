@@ -3,7 +3,9 @@
   "name": "修系统流",
   "block": "service",
   "version": 1,
-  "entry_stations": ["X1"],
+  "entry_stations": [
+    "X1"
+  ],
   "stations": [
     {
       "station_id": "X1",
@@ -16,8 +18,14 @@
         "静态分析/grep跑一次影响面合同提取（列出触及的流、站点表、投影表、外部桩与调用契约）",
         "仅改参数/规矩文本不改代码则不走流11，直转流1 R1"
       ],
-      "produces_events": ["syschange.contract_extracted"],
-      "consumes_events": ["ben.approved", "handoff.created", "intake.graduated"],
+      "produces_events": [
+        "syschange.contract_extracted"
+      ],
+      "consumes_events": [
+        "ben.approved",
+        "handoff.created",
+        "intake.graduated"
+      ],
       "exit_evidence": [
         {
           "key": "impact_contract_extracted",
@@ -25,7 +33,13 @@
           "required_event_type": "syschange.contract_extracted",
           "cross_checkable": false,
           "optional": false,
-          "description": "改动立项单与影响面合同清单落盘"
+          "description": "改动立项单与影响面合同清单落盘",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "syschange.contract_extracted",
+            "field": "title",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -34,10 +48,38 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "rule_text_only_no_code", "to": "handoff:rules:R1", "kind": "branch"},
-        {"when": "code_change_scoped", "to": "X2", "kind": "main"}
+        {
+          "when": "rule_text_only_no_code",
+          "to": "handoff:rules:R1",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "syschange.contract_extracted",
+            "field": "rule_text_only",
+            "cmp": "bool",
+            "value": true
+          }
+        },
+        {
+          "when": "code_change_scoped",
+          "to": "X2",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "syschange.contract_extracted",
+            "field": "rule_text_only",
+            "cmp": "bool",
+            "value": false
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "X2",
@@ -52,8 +94,12 @@
         "事件版本纪律：严禁原地改旧事件字段，只许升schema_ver+写upcaster",
         "登记组件归属(提分/约束/运维)、预期事件与站图5项静态检查(exit 0)"
       ],
-      "produces_events": ["syschange.sandbox_built"],
-      "consumes_events": ["syschange.contract_extracted"],
+      "produces_events": [
+        "syschange.sandbox_built"
+      ],
+      "consumes_events": [
+        "syschange.contract_extracted"
+      ],
       "exit_evidence": [
         {
           "key": "sandbox_graph_and_registry_pass",
@@ -61,7 +107,26 @@
           "required_event_type": "syschange.sandbox_built",
           "cross_checkable": false,
           "optional": false,
-          "description": "防错分级、upcaster、组件与预期事件登记簿合法、check_flow_graph exit 0、零新增孤儿文件"
+          "description": "防错分级、upcaster、组件与预期事件登记簿合法、check_flow_graph exit 0、零新增孤儿文件",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.sandbox_built",
+                "field": "upcaster_version_safe",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.sandbox_built",
+                "field": "total_stations",
+                "cmp": "==",
+                "value": 69
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -70,9 +135,19 @@
         "terminal_target": "none"
       },
       "branches": [
-        {"when": "sandbox_ready_for_test", "to": "X3", "kind": "main"}
+        {
+          "when": "sandbox_ready_for_test",
+          "to": "X3",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "X3",
@@ -87,8 +162,12 @@
         "虚拟时钟加载旧账真实事件跑模拟回放+沙箱故障注入+最笨随机丢单版模拟Ben",
         "阈值类手写规格旧账合理性检查（粒度上限只到科目/题型层；实测237 attempts仅覆盖34/259 KP，KP层连展示性阈值都不许挂）"
       ],
-      "produces_events": ["syschange.tests_passed"],
-      "consumes_events": ["syschange.sandbox_built"],
+      "produces_events": [
+        "syschange.tests_passed"
+      ],
+      "consumes_events": [
+        "syschange.sandbox_built"
+      ],
       "exit_evidence": [
         {
           "key": "credentials_replay_and_rationality_pass",
@@ -96,7 +175,40 @@
           "required_event_type": "syschange.tests_passed",
           "cross_checkable": false,
           "optional": false,
-          "description": "凭证测试/老事件回放/科目题型层合理性检查/零KP阈值/自愈边界断言全过"
+          "description": "凭证测试/老事件回放/科目题型层合理性检查/零KP阈值/自愈边界断言全过",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.tests_passed",
+                "field": "credential_tests_passed",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.tests_passed",
+                "field": "upcaster_replay_ok",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.tests_passed",
+                "field": "auto_heal_boundary_ok",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.tests_passed",
+                "field": "kp_level_thresholds",
+                "cmp": "==",
+                "value": 0
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -105,10 +217,24 @@
         "terminal_target": "X2"
       },
       "branches": [
-        {"when": "any_test_failed", "to": "X2", "kind": "loop"},
-        {"when": "all_tests_passed", "to": "X4", "kind": "main"}
+        {
+          "when": "any_test_failed",
+          "to": "X2",
+          "kind": "loop"
+        },
+        {
+          "when": "all_tests_passed",
+          "to": "X4",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "X4",
@@ -121,8 +247,12 @@
         "用生产只读副本重放投影做四层数据对账（0 diff）",
         "跑一致性扫描确认规则总量只降不升、总站数只减不增(<=69)、大文件与敏感数据0命中"
       ],
-      "produces_events": ["syschange.reconciled"],
-      "consumes_events": ["syschange.tests_passed"],
+      "produces_events": [
+        "syschange.reconciled"
+      ],
+      "consumes_events": [
+        "syschange.tests_passed"
+      ],
       "exit_evidence": [
         {
           "key": "four_layer_reconcile_and_caps_pass",
@@ -130,7 +260,33 @@
           "required_event_type": "syschange.reconciled",
           "cross_checkable": false,
           "optional": false,
-          "description": "投影重建0 diff、规则与站数红线不超标、敏感/大文件扫描0命中"
+          "description": "投影重建0 diff、规则与站数红线不超标、敏感/大文件扫描0命中",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.reconciled",
+                "field": "reconcile_passed",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "field_in_range",
+                "event_type": "syschange.reconciled",
+                "field": "rule_count",
+                "min": 0,
+                "max": 19
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.reconciled",
+                "field": "hygiene_violations",
+                "cmp": "==",
+                "value": 0
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -139,10 +295,24 @@
         "terminal_target": "X2"
       },
       "branches": [
-        {"when": "reconcile_failed", "to": "X2", "kind": "loop"},
-        {"when": "reconcile_passed", "to": "X5", "kind": "main"}
+        {
+          "when": "reconcile_failed",
+          "to": "X2",
+          "kind": "loop"
+        },
+        {
+          "when": "reconcile_passed",
+          "to": "X5",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "X5",
@@ -156,8 +326,15 @@
         "上线闸硬核验（v1.2/v1.3新口径）：每个已声明能力在演练中至少尝试过并留下结果记录（成功事件，或带明确跳过/缺torch等重依赖/样本不足原因的结果记录）",
         "提交Git节点并触发流9 B1热备"
       ],
-      "produces_events": ["syschange.release_ready", "syschange.published"],
-      "consumes_events": ["syschange.reconciled", "ben.approved", "backup.hot_created"],
+      "produces_events": [
+        "syschange.release_ready",
+        "syschange.published"
+      ],
+      "consumes_events": [
+        "syschange.reconciled",
+        "ben.approved",
+        "backup.hot_created"
+      ],
       "exit_evidence": [
         {
           "key": "launch_gate_and_safe_push_pass",
@@ -165,7 +342,31 @@
           "required_event_type": "syschange.published",
           "cross_checkable": false,
           "optional": false,
-          "description": "远端无未合并提交、全部声明能力均有尝试结果记录、热备存在、远端SHA一致"
+          "description": "远端无未合并提交、全部声明能力均有尝试结果记录、热备存在、远端SHA一致",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.published",
+                "field": "git_sha",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.published",
+                "field": "backup_verified_sha",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "syschange.published",
+                "field": "capabilities_verified",
+                "cmp": ">=",
+                "value": 1
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -174,9 +375,19 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "published_to_prod", "to": "X6", "kind": "main"}
+        {
+          "when": "published_to_prod",
+          "to": "X6",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "X6",
@@ -189,8 +400,15 @@
         "观测首轮真实触发（含下次学习场次与定时任务；大切换开启头7天收紧宽限模式）",
         "若红灯触发回退：代码回退至上个Git节点，数据靠事件日志写补偿事件/按seq重放投影恢复，绝不手改数据库"
       ],
-      "produces_events": ["syschange.first_run_verified", "syschange.rolled_back"],
-      "consumes_events": ["syschange.published", "session.closed_audit", "watch.heartbeat_aggregated"],
+      "produces_events": [
+        "syschange.first_run_verified",
+        "syschange.rolled_back"
+      ],
+      "consumes_events": [
+        "syschange.published",
+        "session.closed_audit",
+        "watch.heartbeat_aggregated"
+      ],
       "exit_evidence": [
         {
           "key": "first_live_run_clean",
@@ -198,7 +416,13 @@
           "required_event_type": "syschange.first_run_verified",
           "cross_checkable": false,
           "optional": false,
-          "description": "上线后首轮真实流转凭证通过且无新增警报"
+          "description": "上线后首轮真实流转凭证通过且无新增警报",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "syschange.first_run_verified",
+            "field": "observed_event_id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -207,10 +431,24 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "red_alert_rollback", "to": "X1", "kind": "loop"},
-        {"when": "first_run_green", "to": "END", "kind": "main"}
+        {
+          "when": "red_alert_rollback",
+          "to": "X1",
+          "kind": "loop"
+        },
+        {
+          "when": "first_run_green",
+          "to": "END",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 24, "slow_window_h": 168, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 24,
+        "slow_window_h": 168,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }

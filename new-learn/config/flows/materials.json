@@ -3,7 +3,9 @@
   "name": "材料流",
   "block": "service",
   "version": 1,
-  "entry_stations": ["M1"],
+  "entry_stations": [
+    "M1"
+  ],
   "stations": [
     {
       "station_id": "M1",
@@ -16,8 +18,14 @@
         "存入规范目录，计算文件SHA256，生成材料卡（含科目/来源/入库日）",
         "当周课表图直接走M1正常入库转为当周日历事件(material.calendar_updated)供提问避让读取，不单列机制"
       ],
-      "produces_events": ["material.registered", "material.calendar_updated"],
-      "consumes_events": ["ben.input", "legacy.migrated"],
+      "produces_events": [
+        "material.registered",
+        "material.calendar_updated"
+      ],
+      "consumes_events": [
+        "ben.input",
+        "legacy.migrated"
+      ],
       "exit_evidence": [
         {
           "key": "material_hashed_and_registered",
@@ -25,7 +33,24 @@
           "required_event_type": "material.registered",
           "cross_checkable": false,
           "optional": false,
-          "description": "文件存在、SHA256落盘、无重复哈希入库"
+          "description": "文件存在、SHA256落盘、无重复哈希入库",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "material.registered",
+                "field": "sha256",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "material.registered",
+                "field": "path",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -34,9 +59,19 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "ingested_ok", "to": "M2", "kind": "main"}
+        {
+          "when": "ingested_ok",
+          "to": "M2",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "M2",
@@ -50,8 +85,12 @@
         "核查页数/图片100%提取可读（缺页未提取锁incomplete）",
         "提炼要点/逐页索引并定性角色：active_binding/stage_gated/archive_source(含exam_freq_original.csv与data/ocr/2021-2026.txt真源存档)/deprecated"
       ],
-      "produces_events": ["material.quality_verified"],
-      "consumes_events": ["material.registered"],
+      "produces_events": [
+        "material.quality_verified"
+      ],
+      "consumes_events": [
+        "material.registered"
+      ],
       "exit_evidence": [
         {
           "key": "syllabus_complete_and_role_assigned",
@@ -59,7 +98,38 @@
           "required_event_type": "material.quality_verified",
           "cross_checkable": false,
           "optional": false,
-          "description": "syllabus_checked==true、complete==true(或显式锁incomplete)、role合法、索引指针有效"
+          "description": "syllabus_checked==true、complete==true(或显式锁incomplete)、role合法、索引指针有效",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "material.quality_verified",
+                "field": "syllabus_checked",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "material.quality_verified",
+                "field": "complete",
+                "cmp": "bool",
+                "value": true
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "material.quality_verified",
+                "field": "role",
+                "cmp": "in",
+                "value": [
+                  "active_binding",
+                  "stage_gated",
+                  "archive_source",
+                  "deprecated"
+                ]
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -68,10 +138,44 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "role in ('archive_source','deprecated')", "to": "END", "kind": "branch"},
-        {"when": "role in ('active_binding','stage_gated')", "to": "M3", "kind": "main"}
+        {
+          "when": "role in ('archive_source','deprecated')",
+          "to": "END",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.quality_verified",
+            "field": "role",
+            "cmp": "in",
+            "value": [
+              "archive_source",
+              "deprecated"
+            ]
+          }
+        },
+        {
+          "when": "role in ('active_binding','stage_gated')",
+          "to": "M3",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.quality_verified",
+            "field": "role",
+            "cmp": "in",
+            "value": [
+              "active_binding",
+              "stage_gated"
+            ]
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.98, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.98,
+        "fast_window_h": 12,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "M3",
@@ -85,8 +189,12 @@
         "active_binding缺触发器直接拒收（根治建了不用源头）",
         "由事件投影自动生成最新知识库索引视图"
       ],
-      "produces_events": ["material.triggers_bound"],
-      "consumes_events": ["material.quality_verified"],
+      "produces_events": [
+        "material.triggers_bound"
+      ],
+      "consumes_events": [
+        "material.quality_verified"
+      ],
       "exit_evidence": [
         {
           "key": "nonempty_usage_triggers",
@@ -94,7 +202,25 @@
           "required_event_type": "material.triggers_bound",
           "cross_checkable": false,
           "optional": false,
-          "description": "至少绑定1个有效触发器且索引投影刷新"
+          "description": "至少绑定1个有效触发器且索引投影刷新",
+          "predicate": {
+            "op": "any",
+            "predicates": [
+              {
+                "op": "len_gte",
+                "event_type": "material.triggers_bound",
+                "field": "triggers",
+                "min_len": 1
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "material.quality_verified",
+                "field": "role",
+                "cmp": "==",
+                "value": "stage_gated"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -103,9 +229,19 @@
         "terminal_target": "handoff:watch:D2"
       },
       "branches": [
-        {"when": "triggers_bound", "to": "M4", "kind": "main"}
+        {
+          "when": "triggers_bound",
+          "to": "M4",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 12, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 12,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "M4",
@@ -118,8 +254,15 @@
         "按当日KP/格位/场次自动反查已绑定材料",
         "将材料路径与索引页码直接附在对应任务行下方（含已用过20份在轮巡/复测时二次唤出）"
       ],
-      "produces_events": ["material.routed"],
-      "consumes_events": ["material.triggers_bound", "session.opened", "kp.checklist_pulled", "weekly.tasks_dispatched"],
+      "produces_events": [
+        "material.routed"
+      ],
+      "consumes_events": [
+        "material.triggers_bound",
+        "session.opened",
+        "kp.checklist_pulled",
+        "weekly.tasks_dispatched"
+      ],
       "exit_evidence": [
         {
           "key": "material_routed_to_session",
@@ -127,7 +270,24 @@
           "required_event_type": "material.routed",
           "cross_checkable": false,
           "optional": false,
-          "description": "路由交接事件带目标场次与KP落盘"
+          "description": "路由交接事件带目标场次与KP落盘",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "material.routed",
+                "field": "session_id",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "len_gte",
+                "event_type": "material.routed",
+                "field": "matched_by",
+                "min_len": 1
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -136,9 +296,19 @@
         "terminal_target": "none"
       },
       "branches": [
-        {"when": "routed_to_target", "to": "M5", "kind": "main"}
+        {
+          "when": "routed_to_target",
+          "to": "M5",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.99, "fast_window_h": 6, "slow_window_h": 72, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.99,
+        "fast_window_h": 6,
+        "slow_window_h": 72,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "M5",
@@ -152,8 +322,14 @@
         "每日积累.md抽完自动记已抽期号防重抽",
         "路由出去但当场未取用记routed_unused供复盘"
       ],
-      "produces_events": ["material.used", "material.routed_unused"],
-      "consumes_events": ["material.routed", "session.unit_executed"],
+      "produces_events": [
+        "material.used",
+        "material.routed_unused"
+      ],
+      "consumes_events": [
+        "material.routed",
+        "session.unit_executed"
+      ],
       "exit_evidence": [
         {
           "key": "material_usage_evidenced",
@@ -161,7 +337,24 @@
           "required_event_type": "material.used",
           "cross_checkable": false,
           "optional": false,
-          "description": "material.used落盘并刷新last_used_at与use_count"
+          "description": "material.used落盘并刷新last_used_at与use_count",
+          "predicate": {
+            "op": "all",
+            "predicates": [
+              {
+                "op": "event_payload_match",
+                "event_type": "material.used",
+                "field": "session_id",
+                "cmp": "nonempty"
+              },
+              {
+                "op": "event_payload_match",
+                "event_type": "material.used",
+                "field": "sha256_8",
+                "cmp": "nonempty"
+              }
+            ]
+          }
         }
       ],
       "timeout": {
@@ -170,10 +363,24 @@
         "terminal_target": "M6"
       },
       "branches": [
-        {"when": "reused_in_next_cycle", "to": "M4", "kind": "loop"},
-        {"when": "dormant_14d_audit", "to": "M6", "kind": "main"}
+        {
+          "when": "reused_in_next_cycle",
+          "to": "M4",
+          "kind": "loop"
+        },
+        {
+          "when": "dormant_14d_audit",
+          "to": "M6",
+          "kind": "main"
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 336, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 336,
+        "burn_rate_threshold": 2.0
+      }
     },
     {
       "station_id": "M6",
@@ -186,8 +393,15 @@
         "发上行单到流6/主聊天，要求Ben三选一：改绑触发器回M3 / 改标stage_gated或archive_source / 标deprecated移入过期存档",
         "连续2轮复盘未处置保持红标置顶绝不静默消失"
       ],
-      "produces_events": ["material.dormant_flagged", "material.disposition_done"],
-      "consumes_events": ["material.used", "material.routed_unused", "clock.tick"],
+      "produces_events": [
+        "material.dormant_flagged",
+        "material.disposition_done"
+      ],
+      "consumes_events": [
+        "material.used",
+        "material.routed_unused",
+        "clock.tick"
+      ],
       "exit_evidence": [
         {
           "key": "dormant_disposition_recorded",
@@ -195,7 +409,18 @@
           "required_event_type": "material.disposition_done",
           "cross_checkable": false,
           "optional": false,
-          "description": "三选一处置结果落盘"
+          "description": "三选一处置结果落盘",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.disposition_done",
+            "field": "choice",
+            "cmp": "in",
+            "value": [
+              "rebind",
+              "reclassify",
+              "deprecate"
+            ]
+          }
         }
       ],
       "timeout": {
@@ -204,10 +429,41 @@
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
-        {"when": "rebind_triggers", "to": "M3", "kind": "loop"},
-        {"when": "archived_or_deprecated", "to": "END", "kind": "main"}
+        {
+          "when": "rebind_triggers",
+          "to": "M3",
+          "kind": "loop",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.disposition_done",
+            "field": "choice",
+            "cmp": "==",
+            "value": "rebind"
+          }
+        },
+        {
+          "when": "archived_or_deprecated",
+          "to": "END",
+          "kind": "main",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.disposition_done",
+            "field": "choice",
+            "cmp": "in",
+            "value": [
+              "reclassify",
+              "deprecate"
+            ]
+          }
+        }
       ],
-      "slo_reserved": {"enabled": false, "target": 0.95, "fast_window_h": 24, "slow_window_h": 336, "burn_rate_threshold": 2.0}
+      "slo_reserved": {
+        "enabled": false,
+        "target": 0.95,
+        "fast_window_h": 24,
+        "slow_window_h": 336,
+        "burn_rate_threshold": 2.0
+      }
     }
   ]
 }
