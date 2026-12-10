@@ -182,16 +182,26 @@ def cmd_vocab_today(args) -> int:
     snap = _vocab_snapshot(day)
     if args.lock:
         store = EventStore(ctx.events_db)
-        vf = VocabFlow(store)
-        res = vf.v2_assemble_daily_queue(
-            day=day, daily_new_quota=snap["quota_base"],
-            due_fwd_words=snap["due_fwd"], due_rev_words=snap["due_rev"],
-            new_candidates=snap["new_candidates"], rev_new_candidates=snap["rev_new_candidates"],
-            nails_words=[n.split(":")[0] for n in snap["nails"]],
+        # 幂等：今日队列已锁就跳过重复装配（同一天开两场背词时，第二场
+        # 只读队列不再重锁；重锁会重复落 pick/锁事件，白白胀账）。
+        already_locked = any(
+            ev.event_type == "vocab.queue_locked"
+            for ev in store.iter_entity_events("vocab", f"queue:{day}", include_synthetic=False, upcast=False)
         )
-        rebuild_all(ctx.events_db, ctx.projections_db)
-        snap["locked"] = {"new_fwd": res["new_fwd"], "new_rev": res["new_rev"],
-                          "effective_new_cap": res["effective_new_cap"]}
+        if already_locked:
+            print(f"vocab-today --lock: {day} 队列已锁，跳过重复装配", file=sys.stderr)
+            snap["locked"] = {"already_locked": True}
+        else:
+            vf = VocabFlow(store)
+            res = vf.v2_assemble_daily_queue(
+                day=day, daily_new_quota=snap["quota_base"],
+                due_fwd_words=snap["due_fwd"], due_rev_words=snap["due_rev"],
+                new_candidates=snap["new_candidates"], rev_new_candidates=snap["rev_new_candidates"],
+                nails_words=[n.split(":")[0] for n in snap["nails"]],
+            )
+            rebuild_all(ctx.events_db, ctx.projections_db)
+            snap["locked"] = {"new_fwd": res["new_fwd"], "new_rev": res["new_rev"],
+                              "effective_new_cap": res["effective_new_cap"]}
     out = {
         "due_reviews": snap["due_fwd"],
         "new_words": snap["new_candidates"],

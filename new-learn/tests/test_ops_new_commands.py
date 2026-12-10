@@ -375,6 +375,49 @@ class TestOpsNewCommands(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("未知词", err)
 
+    def test_vocab_today_lock_is_idempotent_per_day(self) -> None:
+        """同一天重复 --lock 只锁一次：不重复落锁事件、不重复送卡进 V3。
+
+        2026-12-10 门卫拦词根因：生产从未跑 --lock，卡无站记录、评分全被
+        拒。修法是背词开场必带 --lock；同一天开两场时第二场须幂等跳过。
+        """
+        rc, _, _ = _run(["vocab-ingest", "--word", "lockword", "--tier", "7",
+                         "--meaning", "锁词"])
+        self.assertEqual(rc, 0)
+        day = ops.today_ymd()
+        rc, out, _ = _run_json(["vocab-today", "--lock"])
+        self.assertEqual(rc, 0)
+        self.assertIn("lockword", out["new_words"])
+
+        def _locks() -> int:
+            return sum(
+                1 for ev in self.store.iter_entity_events(
+                    "vocab", f"queue:{day}", include_synthetic=False, upcast=False)
+                if ev.event_type == "vocab.queue_locked"
+            )
+
+        def _v2_to_v3_stamps() -> int:
+            return sum(
+                1 for ev in self.store.iter_entity_events(
+                    "vocab", "word:lockword:fwd", include_synthetic=False, upcast=False)
+                if ev.event_type == "station.passed"
+                and ev.station_from == "V2" and ev.station_to == "V3"
+            )
+
+        self.assertEqual(_locks(), 1)
+        self.assertEqual(_v2_to_v3_stamps(), 1)
+        # 第二次 --lock：仍成功，但不重复装配
+        rc, out, err = _run_json(["vocab-today", "--lock"])
+        self.assertEqual(rc, 0)
+        self.assertIn("lockword", out["new_words"])
+        self.assertIn("已锁", err)
+        self.assertEqual(_locks(), 1)
+        self.assertEqual(_v2_to_v3_stamps(), 1)
+        # 锁过之后评分放行
+        rc, out, _ = _run_json(["vocab-grade", "--word", "lockword", "--rating", "3"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["info"]["next_station"], "V2")
+
     # ---------------------------------------------------------------- kp K5 / session L2 L6
     def test_kp_chain_to_blind_judge_and_session_l2_l6(self) -> None:
         rc, _, _ = _run(["kp-create", "--subject", "math", "--title", "测试 KP",
