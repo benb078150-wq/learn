@@ -358,7 +358,7 @@
           "kind": "verified",
           "required_event_type": "stuck.recheck_passed",
           "cross_checkable": false,
-          "optional": false,
+          "optional": true,
           "description": "入池后>=2天且rating>=3的review_events通过流水",
           "predicate": {
             "op": "all",
@@ -387,6 +387,21 @@
           "cross_checkable": false,
           "optional": true,
           "description": "[自报·越门] 无kp_id卡点关停越门说明；天生无第二来源，交叉核对不覆盖"
+        },
+        {
+          "key": "delayed_recheck_failed_recorded",
+          "kind": "verified",
+          "required_event_type": "stuck.recheck_failed",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "延迟复验未过（rating<3）回执",
+          "predicate": {
+            "op": "field_in_range",
+            "event_type": "stuck.recheck_failed",
+            "field": "rating",
+            "min": 1,
+            "max": 2
+          }
         }
       ],
       "timeout": {
@@ -398,7 +413,11 @@
         {
           "when": "rating < 3",
           "to": "S3",
-          "kind": "loop"
+          "kind": "loop",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "stuck.recheck_failed"
+          }
         },
         {
           "when": "rating >= 3",

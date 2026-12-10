@@ -138,10 +138,14 @@ class IntakeFlow:
         return rec
 
     def n2_pause_stop_loss(self, *, item_id: str, reason: str) -> EventRecord:
-        """N2 止损暂停: broken core data source immediately stops pilot (never hangs idle cron)."""
+        """N2 止损暂停: broken core data source immediately stops pilot (never hangs idle cron).
+
+        暂停也要过站到 N3（intake.json N2->N3 分支，证据 = intake.pilot_paused）——
+        否则卡停在 N2，后续 N3 复核因站序错位永远进不去。
+        """
         if not reason.strip():
             raise IntakeFlowError("N2 止损暂停必须写明原因")
-        rec, _ = self.store.append(
+        self.store.append(
             flow_id="intake",
             entity_id=item_id,
             card_id=self._card_id(item_id),
@@ -152,7 +156,13 @@ class IntakeFlow:
             evidence_kind="verified",
             payload={"item_id": item_id, "reason": reason, "idle_cron_allowed": False},
         )
-        return rec
+        return self.gate.try_advance(
+            flow_id="intake",
+            entity_id=item_id,
+            card_id=self._card_id(item_id),
+            from_station="N2",
+            to_station="N3",
+        )
 
     def n3_review(
         self,

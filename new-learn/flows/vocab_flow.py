@@ -81,6 +81,22 @@ class VocabFlow:
     def _card_id(self, word: str, direction: str = "fwd") -> str:
         return f"card_vocab_{word}_{direction}"
 
+    def _card_current_station(self, entity_id: str, card_id: str) -> str | None:
+        """该卡在该实体下的当前站：最近一条 station.passed 的去向；无记录返回 None。
+
+        只读推导（读本实体事件账）。注意：gate 是按 card_id 跨实体查最新戳记
+        （`store.latest_card_station_passed`），本 helper 只看本实体——V2 装配
+        只关心本方向实体自己的站，所以用实体口径；已在工作站的卡不硬拉，
+        只送停在 V2 或刚入 V2 的卡。
+        """
+        cur: str | None = None
+        if not self.store.db_path.exists():
+            return None
+        for ev in self.store.iter_entity_events("vocab", entity_id, include_synthetic=False, upcast=False):
+            if ev.event_type == "station.passed" and ev.card_id == card_id:
+                cur = ev.station_to or ev.station_from
+        return cur
+
     def _next_rlog_id(self) -> int:
         max_id = 0
         if self.store.db_path.exists():
@@ -232,6 +248,7 @@ class VocabFlow:
                 break
 
         pinned_nails = list(dict.fromkeys(nails_words or []))
+        picked: set[tuple[str, str]] = set()
         for kind, wlist in (
             ("due", due_fwd_words),
             ("new", locked_new),
@@ -239,10 +256,11 @@ class VocabFlow:
             ("rev_new", valid_rev_new),
         ):
             for w in wlist:
+                direction = "rev" if kind.startswith("rev") else "fwd"
                 self.store.append(
                     flow_id="vocab",
-                    entity_id=f"word:{w}",
-                    card_id=self._card_id(w, "rev" if kind.startswith("rev") else "fwd"),
+                    entity_id=f"word:{w}:{direction}",
+                    card_id=self._card_id(w, direction),
                     event_type="vocab.today_pick_recorded",
                     station_from="V2",
                     station_to="V2",
@@ -250,6 +268,29 @@ class VocabFlow:
                     evidence_kind="verified",
                     payload={"date": d, "word": w, "kind": kind},
                 )
+                picked.add((w, direction))
+
+        # Pinned nails with no pick in that direction still get a nail pick:
+        # they are worked today (session runs V6 first) and the pick is the
+        # V2 exit evidence for their V2->V6 advance.
+        for w in pinned_nails:
+            for direction in ("fwd", "rev"):
+                if (w, direction) in picked:
+                    continue
+                if not self.compute_nails_stats(w, direction)["is_nail"]:
+                    continue
+                self.store.append(
+                    flow_id="vocab",
+                    entity_id=f"word:{w}:{direction}",
+                    card_id=self._card_id(w, direction),
+                    event_type="vocab.today_pick_recorded",
+                    station_from="V2",
+                    station_to="V2",
+                    actor="script",
+                    evidence_kind="verified",
+                    payload={"date": d, "word": w, "kind": "nail"},
+                )
+                picked.add((w, direction))
 
         self.store.append(
             flow_id="vocab",
@@ -272,6 +313,44 @@ class VocabFlow:
                 "pinned_nails": pinned_nails,
             },
         )
+
+        # V2 is a per-word fan-out (vocab.json branches V6/V7/V3): advance each
+        # word's card out of V2 so V3/V6/V7 can stamp from their own stations.
+        # Cards already at a work station are left alone (guarded by current
+        # station); fresh per-direction entities start at V2 (entry station).
+        advances: list[dict] = []
+
+        def _advance(entity_id: str, card_id: str, from_station: str, to_station: str, word: str, direction: str) -> None:
+            cur = self._card_current_station(entity_id, card_id)
+            if from_station == "V2":
+                if cur is not None and cur != "V2":
+                    return
+            elif cur != from_station:
+                return
+            self.gate.try_advance(
+                flow_id="vocab", entity_id=entity_id, card_id=card_id,
+                from_station=from_station, to_station=to_station,
+            )
+            advances.append({"word": word, "direction": direction, "from": from_station, "to": to_station})
+
+        for w in list(dict.fromkeys(due_fwd_words)) + locked_new:
+            _advance(f"word:{w}:fwd", self._card_id(w, "fwd"), "V2", "V3", w, "fwd")
+        for w in list(dict.fromkeys(due_rev_words)) + valid_rev_new:
+            _advance(f"word:{w}:rev", self._card_id(w, "rev"), "V2", "V7", w, "rev")
+        for w in pinned_nails:
+            for direction in ("fwd", "rev"):
+                if not self.compute_nails_stats(w, direction)["is_nail"]:
+                    continue
+                ent = f"word:{w}:{direction}"
+                cid = self._card_id(w, direction)
+                cur = self._card_current_station(ent, cid)
+                if cur is None or cur == "V2":
+                    _advance(ent, cid, "V2", "V6", w, direction)
+                elif direction == "fwd" and cur == "V3":
+                    _advance(ent, cid, "V3", "V6", w, direction)
+                elif direction == "rev" and cur == "V7":
+                    _advance(ent, cid, "V7", "V6", w, direction)
+
         return {
             "date": d,
             "due_load": due_load,
@@ -281,6 +360,7 @@ class VocabFlow:
             "due_rev": due_rev_words,
             "new_rev": valid_rev_new,
             "pinned_nails": pinned_nails,
+            "card_advances": advances,
         }
 
     def v3_grade_forward(
@@ -359,15 +439,20 @@ class VocabFlow:
         # Determine next station per V3 branch rules
         nails = self.compute_nails_stats(word, "fwd")
         missing_he = (not (st.get("hook") or "").strip()) or (not (st.get("example") or "").strip())
-        if nails["is_nail"]:
+        if nails["is_nail"] or nails["ready_to_graduate"]:
+            # is_nail stays True through the whole nail episode (fail count only
+            # resets on 2 consecutive rating==3); ready_to_graduate catches the
+            # grade that completes the streak so V6 can confirm graduation.
             to_st = "V6"
         elif rating == 1:
             to_st = "V4"
         elif rating == 2 and missing_he:
             to_st = "V5"
-        elif int(st["tier"]) == 1 and rating >= 3 and int(st.get("rev_introduced") or 0) == 0:
-            to_st = "V7"
         else:
+            # Rev-eligible tier-1 words return to the pool (V2): reverse admission
+            # is V2 queue routing (rev_new -> V7 on the REV card). The old V3->V7
+            # routing stranded the FWD card at the rev station, where no later
+            # fwd grade could ever stamp from again.
             to_st = "V2"
 
         passed = self.gate.try_advance(
@@ -522,7 +607,21 @@ class VocabFlow:
                 to_station="V2",
             )
         except GateRejectedError:
-            return None, {**stats, "graduated": False}
+            # Not graduated: return the card to the grading pool (V6->V3) so the
+            # word can be re-graded and keep building its streak. Without this
+            # return the card strands at V6 and no later V3 grade can stamp.
+            # (Gate rejection here is the expected not-yet-graduated outcome.)
+            try:
+                self.gate.try_advance(
+                    flow_id="vocab",
+                    entity_id=f"word:{word}:{direction}",
+                    card_id=self._card_id(word, direction),
+                    from_station="V6",
+                    to_station="V3",
+                )
+            except GateRejectedError:
+                return None, {**stats, "graduated": False, "next_station": "V6"}
+            return None, {**stats, "graduated": False, "next_station": "V3"}
 
         self.store.append(
             flow_id="vocab",
@@ -613,7 +712,7 @@ class VocabFlow:
         )
 
         nails = self.compute_nails_stats(word, "rev")
-        if nails["is_nail"]:
+        if nails["is_nail"] or nails["ready_to_graduate"]:
             to_st = "V6"
         elif rating == 1:
             to_st = "V4"

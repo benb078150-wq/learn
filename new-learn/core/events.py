@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS events (
   schema_ver     INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_events_flow_entity ON events(flow_id, entity_id, seq);
+CREATE INDEX IF NOT EXISTS idx_events_flow_card    ON events(flow_id, card_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_type_ts     ON events(event_type, ts);
 CREATE INDEX IF NOT EXISTS idx_events_synthetic   ON events(is_synthetic, seq);
 """
@@ -446,6 +447,38 @@ class EventStore:
             if not include_synthetic:
                 out = [e for e in out if not e.is_synthetic]
             return out
+        finally:
+            ro.close()
+
+    def latest_card_station_passed(
+        self,
+        flow_id: str,
+        card_id: str,
+        *,
+        include_synthetic: bool = True,
+    ) -> EventRecord | None:
+        """该卡最近一条 `station.passed`（按 seq 倒序取 1 条，走 idx_events_flow_card）。
+
+        卡是站状态的单位（`proj_cards` 以 card_id 为键）：同一卡的过站记录可能
+        分属不同 entity（如 vocab 的 `word:{w}` 与 `word:{w}:fwd`），故站推导必须
+        按卡查、不能只按 entity 查。无记录返回 None（卡不存在）。
+        """
+        if not self.db_path.exists():
+            return None
+        ro = self._connect_ro()
+        try:
+            sql = (
+                "SELECT * FROM events WHERE flow_id = ? AND card_id = ? "
+                "AND event_type = 'station.passed'"
+            )
+            params: list = [flow_id, card_id]
+            if not include_synthetic:
+                sql += " AND is_synthetic = 0"
+            sql += " ORDER BY seq DESC LIMIT 1"
+            row = ro.execute(sql, params).fetchone()
+            if row is None:
+                return None
+            return self._row_to_record(row, upcast=True)
         finally:
             ro.close()
 

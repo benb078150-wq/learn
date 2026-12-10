@@ -64,6 +64,89 @@ class TestPredicatesAndGateParity(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def _walk_card_to_station(self, flow_id: str, target: str, entity_id: str, card_id: str) -> None:
+        """把一张卡按顺序走到 target 站（2026-12-10 当前站校验后，中间站直调 gate 须先走卡）。
+
+        只补走卡所需的前置凭证，不碰用例自身的事件。vocab 走到 V6 时补的 3 条
+        rating=1 只影响尾部计数前的旧段，V6 的 consecutive_tail_count 只看尾部，
+        用例自身的 grade 仍决定结果。
+        """
+        def ev(et: str, payload: dict) -> None:
+            self.store.append(
+                flow_id=flow_id, entity_id=entity_id, card_id=card_id,
+                event_type=et, actor="script", evidence_kind="verified", payload=payload,
+            )
+
+        def adv(f: str, t: str, **kw) -> None:
+            self.gate.try_advance(
+                flow_id=flow_id, entity_id=entity_id, card_id=card_id,
+                from_station=f, to_station=t, **kw,
+            )
+
+        if flow_id == "kp":
+            if target in ("K2", "K3", "K4"):
+                ev("kp.upserted", {"subject": "math", "title": "walk"})
+                ev("kp.review_state_upserted", {"kp_id": entity_id})
+                adv("K1", "K2")
+            if target in ("K3", "K4"):
+                ev("kp.checklist_pulled", {"items": ["a"]})
+                adv("K2", "K3")
+            if target == "K4":
+                ev("kp.activated_taught", {"kp_id": entity_id, "status": "已讲解"})
+                adv("K3", "K4")
+        elif flow_id == "vocab":
+            if target in ("V2", "V3", "V6"):
+                ev("vocab.word_upserted", {"tier": 1, "meaning": "x", "fsrs_card": {"s": 1.0}})
+                adv("V1", "V2")
+            if target in ("V3", "V6"):
+                ev("vocab.queue_locked", {"date": "2026-12-09"})
+                ev("vocab.today_pick_recorded", {"date": "2026-12-09", "kind": "due"})
+                adv("V2", "V3")
+            if target == "V6":
+                for _ in range(3):
+                    ev("vocab.graded", {"direction": "fwd", "review_rating": 1})
+                adv("V3", "V6")
+        elif flow_id == "stuck":
+            if target in ("S2", "S3", "S4", "S5"):
+                ev("stuck.upserted", {"id": entity_id, "title": "t", "subject": "math",
+                                       "created_at": "2026-12-09T20:00:00+08:00"})
+                adv("S1", "S2")
+            if target in ("S3", "S4", "S5"):
+                ev("stuck.triaged", {"id": entity_id, "age_days": 1})
+                adv("S2", "S3")
+            if target in ("S4", "S5"):
+                ev("stuck.deep_done", {"variant_verdict": "ok", "recheck_at": "2026-12-11"})
+                adv("S3", "S4", provided_self_reports={"oral_retell_and_contrast": {"note": "walk"}})
+            if target == "S5":
+                ev("stuck.recheck_due", {"recheck_at": "2026-12-11"})
+                adv("S4", "S5")
+        elif flow_id == "rules":
+            if target in ("R2", "R3"):
+                ev("rule.proposed", {"target_flow": "vocab", "reason": "t", "session_style_only": False})
+                adv("R1", "R2")
+            if target == "R3":
+                ev("rule.quality_reviewed", {"syllabus_in_scope": True, "conflict_check": "pass",
+                                             "single_source_ok": True, "passed": True})
+                adv("R2", "R3")
+        elif flow_id == "materials":
+            if target in ("M2", "M3"):
+                ev("material.registered", {"sha256": "x" * 64, "path": "/x"})
+                adv("M1", "M2")
+            if target == "M3":
+                ev("material.quality_verified", {"syllabus_checked": True, "complete": True, "role": "active_binding"})
+                adv("M2", "M3")
+        elif flow_id == "session":
+            if target in ("L2", "L3", "L4"):
+                ev("session.opened", {"session_type": "evening", "reread_stamp": "已重读 @v1/12345678",
+                                      "opening_brief_stamped": True})
+                adv("L1", "L2")
+            if target in ("L3", "L4"):
+                ev("session.mindmap_checked", {"session_id": entity_id})
+                adv("L2", "L3")
+            if target == "L4":
+                ev("session.unit_executed", {"session_id": entity_id})
+                adv("L3", "L4")
+
     def test_all_13_whitelisted_predicate_operators_and_schema_validation(self) -> None:
         self.assertEqual(len(SUPPORTED_PREDICATE_OPS), 13)
 
@@ -211,6 +294,7 @@ class TestPredicatesAndGateParity(unittest.TestCase):
     def test_direct_gate_blocks_spoofing_without_flow_engines(self) -> None:
         """Calling TransitionGate.try_advance() directly MUST enforce all JSON predicates."""
         # 1. KP K4 -> K5: 1 attempt blocked, hinted attempt blocked, open linked stuck blocked!
+        self._walk_card_to_station("kp", "K4", "kp_spoof", "c_kp")
         self.store.append(
             flow_id="kp", entity_id="kp_spoof", card_id="c_kp", event_type="attempt.logged",
             actor="ben", evidence_kind="verified",
@@ -252,6 +336,7 @@ class TestPredicatesAndGateParity(unittest.TestCase):
         self.assertEqual(k4_pass.station_to, "K5")
 
         # 2. Vocab V6 -> V2: [3, 2, 3] blocked by Gate directly; [3, 2, 3, 3] passes!
+        self._walk_card_to_station("vocab", "V6", "word:nailx:fwd", "c_vx")
         self.store.append(
             flow_id="vocab", entity_id="word:nailx:fwd", card_id="c_vx", event_type="vocab.nail_session_logged",
             actor="model", evidence_kind="verified",
@@ -275,6 +360,7 @@ class TestPredicatesAndGateParity(unittest.TestCase):
         self.assertEqual(v6_pass.station_to, "V2")
 
         # 3. Session L4 -> L5: leaking instant_self_eval into draft_prefilled is blocked directly by Gate!
+        self._walk_card_to_station("session", "L4", "ses_leak", "c_ses")
         self.store.append(
             flow_id="session", entity_id="ses_leak", card_id="c_ses", event_type="session.draft_prefilled",
             actor="script", evidence_kind="verified",
@@ -284,6 +370,7 @@ class TestPredicatesAndGateParity(unittest.TestCase):
             self.gate.try_advance(flow_id="session", entity_id="ses_leak", card_id="c_ses", from_station="L4", to_station="L5")
 
         # 4. Rules R3 -> R4: rule_count=20 > 19 blocked directly by Gate!
+        self._walk_card_to_station("rules", "R3", "p_over", "c_r")
         self.store.append(
             flow_id="rules", entity_id="p_over", card_id="c_r", event_type="rule.compiled_and_verified",
             actor="script", evidence_kind="verified",
@@ -428,6 +515,9 @@ class TestPredicatesAndGateParity(unittest.TestCase):
         for name, fid, f_st, t_st, evs, legacy_expected in cases:
             with self.subTest(case=name):
                 ent_id = evs[0][1]
+                # 先把卡走到 from 站，再补用例事件、再调 gate：否则新校验会以站序错位
+                # 拒绝，parity 测到的就不是 predicate 而是站序。
+                self._walk_card_to_station(fid, f_st, ent_id, f"card_{ent_id}")
                 for ef, ee, et, pl, ts in evs:
                     self.store.append(
                         flow_id=ef, entity_id=ee, card_id=f"card_{ee}", event_type=et,

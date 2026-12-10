@@ -173,6 +173,28 @@ class TestBatch2Step0And1(unittest.TestCase):
         self.assertNotIn("exp_sync_dashboard_hourly", steady_missing_ids)
         self.assertIn("exp_sync_dashboard_hourly", first7_missing_ids)
 
+    def test_expected_events_cold_start_not_yet_due(self) -> None:
+        # 冷启动规则（2026-12-10）：切换点 2026-12-09T21:26+08:00（config/runtime.json）。
+        # 空账本上，切换后 13 小时（2026-12-10 10:20）：从未出现过的长周期项
+        # 首个截止期未到 -> not_yet_due，不报 missing；短周期项已过首个周期 -> 仍报 missing。
+        early_now = datetime(2026, 12, 10, 10, 20, tzinfo=TZ_SHANGHAI)
+        rep = check_expected_events(self.store, now=early_now, first_7_days=True)
+        missing_ids = {m["id"] for m in rep["missing"]}
+        not_yet_due_ids = {m["id"] for m in rep["not_yet_due"]}
+        self.assertIn("exp_biweekly_review", not_yet_due_ids)
+        self.assertIn("exp_monthly_announced_drill", not_yet_due_ids)
+        self.assertIn("exp_weekly_duty_report", not_yet_due_ids)
+        self.assertNotIn("exp_biweekly_review", missing_ids)
+        self.assertNotIn("exp_monthly_announced_drill", missing_ids)
+        self.assertIn("exp_sync_dashboard_hourly", missing_ids)
+        # 切换点起 53 天后仍未出现：长周期项也报 missing（不是永久豁免）。
+        late_now = datetime(2027, 2, 1, 10, 20, tzinfo=TZ_SHANGHAI)
+        rep_late = check_expected_events(self.store, now=late_now, first_7_days=False)
+        late_missing = {m["id"] for m in rep_late["missing"]}
+        self.assertIn("exp_biweekly_review", late_missing)
+        self.assertIn("exp_monthly_announced_drill", late_missing)
+        self.assertEqual(rep_late["not_yet_due"], [])
+
     def test_contract_extraction_on_new_learn_code(self) -> None:
         rep = extract_contracts(PACKAGE_ROOT / "core", include_legacy_destroy_list=True)
         self.assertGreaterEqual(rep["python_files_scanned"], 10)

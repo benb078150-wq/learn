@@ -125,7 +125,7 @@
           "kind": "verified",
           "required_event_type": "intake.pilot_output",
           "cross_checkable": false,
-          "optional": false,
+          "optional": true,
           "description": "试跑期内产生>=1条符合履职清单的真实产出事件",
           "predicate": {
             "op": "all",
@@ -144,6 +144,20 @@
               }
             ]
           }
+        },
+        {
+          "key": "pilot_paused_recorded",
+          "kind": "verified",
+          "required_event_type": "intake.pilot_paused",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "止损暂停回执含原因",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "intake.pilot_paused",
+            "field": "reason",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -155,7 +169,20 @@
         {
           "when": "pilot_paused_or_deadline_reached",
           "to": "N3",
-          "kind": "main"
+          "kind": "main",
+          "predicate": {
+            "op": "any",
+            "predicates": [
+              {
+                "op": "event_exists",
+                "event_type": "intake.pilot_output"
+              },
+              {
+                "op": "event_exists",
+                "event_type": "intake.pilot_paused"
+              }
+            ]
+          }
         }
       ],
       "slo_reserved": {

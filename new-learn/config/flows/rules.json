@@ -288,22 +288,36 @@
           "kind": "self_report",
           "required_event_type": "ben.approved",
           "cross_checkable": false,
-          "optional": false,
-          "description": "[自报·Ben确认] 本项天生无第二客观来源，交叉核对不覆盖"
+          "optional": true,
+          "description": "[自报·Ben确认] 本项天生无第二客观来源，交叉核对不覆盖；仅批准分支提供，否决分支不提供"
         },
         {
           "key": "rule_published_event",
           "kind": "verified",
           "required_event_type": "rule.published",
           "cross_checkable": false,
-          "optional": false,
-          "description": "递增rule_version与逐节SHA256发布事件落盘",
+          "optional": true,
+          "description": "递增rule_version与逐节SHA256发布事件落盘；仅批准分支有，否决分支不提供",
           "predicate": {
             "op": "event_payload_match",
             "event_type": "rule.published",
             "field": "rule_version",
             "cmp": ">=",
             "value": 1
+          }
+        },
+        {
+          "key": "rule_rejected_event",
+          "kind": "verified",
+          "required_event_type": "rule.rejected",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "Ben否决：rule.rejected 事件落盘，卡到 END；与 rule_published_event 二选一",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "rule.rejected",
+            "field": "proposal_id",
+            "cmp": "nonempty"
           }
         }
       ],

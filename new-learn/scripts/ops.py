@@ -21,6 +21,56 @@
   watch-audit                      D1 审计 + 单聚合 Healthchecks 成功心跳（canary-watch 改线入口）
   backup-verify                    B1→B2→B4→B5 全链真跑（本地裸仓真推真拉回校验）
   backup-offline-pack --out PATH   B3 离线单词包（JSON 落备份目录 + 渲染 Markdown 到 --out）
+  vocab-ingest --word W --tier N --meaning M   V1 词表入库（tier 1..7 原值保真）
+  vocab-nail-session --word W --root-breakdown T --confusable-contrast T   V6 钉子户专项拆解（须先过 V5 钩子/例句）
+  kp-blind-judge --kp ID --judge-session-id S   K5 独立盲判验收（四条掌握项 rubrics 全过才升已掌握）
+  session-mindmap --id S --minutes M [--type2-gaps JSON]   L2 前置默图与目录抽问（type-2 缺口自动交接去卡点 S1）
+  session-archive-summary --id S [--day D]   L6 真数摘要归档（5 行真数 + 触发同步 Y1）
+  watch-drill --drill-id D --fault-kind K --steady-state-hypothesis H [--announced]   D6 月度演习（生产须 --announced；沙箱可用 STUDY_ENV=sandbox 跑未预告演习）
+  weekly-dispatch --week-id W --session-slots JSON --mastered-kp-count N   W2 周定额与月度两件派单（场次 1..3）
+  weekly-midweek --week-id W --weekly-stuck-added N --vocab-due-rising-weeks N   W3 周中跟踪与站流量预警
+  weekly-leg-check --week-id W --metrics JSON [--biweekly-due]   W4 每周验腿（每项指标须有 source_query）
+  weekly-review --review-id R --adjustments JSON   W5 半月复盘与调整单（≤5 条，每条须落交接单到 rules.R1 或 session.L1）
+  weekly-exam-score --exam-id E --exam-name N --scores JSON   W6 模考体检与阶段切换（只记分、不自动改定额）
+  rules-propose --proposal-id P --target-flow F --reason R   R1 提案立项（规则总量只降不升）
+  rules-review --proposal-id P --conflict-check pass|fail   R2 内容质量与大纲审查
+  rules-compile --proposal-id P --current-rule-count N   R3 站点表编译与一致核验（站数 cap 69、规则 cap 19）
+  rules-decide --proposal-id P --approve|--reject --ben-note T   R4 Ben 拍板生效（批准→发交接单进 R5；拒绝→END）
+  rules-verify --proposal-id P --handoff-id H --first-evidence-event-id E   R5 专场签收与首例激活（须先有 handoff.acked）
+  rules-regression-check --proposal-id P --consecutive-failures N   R5 回归探针（连续失败 ≥2 才记 rule.regressed 并转 W5）
+  materials-register --material-id M --file PATH --subject S   M1 源头入库（文件 SHA256 查重）
+  materials-review --material-id M --role R   M2 内容质量与完整度关
+  materials-bind-triggers --material-id M --triggers JSON   M3 触发器绑定（active_binding 至少一触发器）
+  materials-route --session-id S [--kp-ids a,b] [--slot X]   M4 按需自动路由推送
+  materials-use --material-id M --session-id S   M5 取用留证与复用记账（防重抽）
+  materials-audit-dormant [--dormant-days N]   M6 沉睡审计（默认 14 天未用即标沉睡）
+  materials-dispose --material-id M --choice rebind|reclassify|deprecate   M6 三选一处置
+  materials-index                        知识库索引 markdown（事件账投影直出，只读）
+  intake-register --item-id I --name N --category C --duty-checklist a,b   N1 新件登记与大纲初筛
+  intake-pilot --item-id I --output-summary T --evidence-ref R   N2 限时试跑记产出（默认进 N3）
+  intake-pause --item-id I --reason R   N2 止损暂停（只写事件、不 gate 到 N3）
+  intake-review --item-id I --measured-outputs N --recommendation graduate|extend|retire   N3 试跑期满复核
+  intake-decide --item-id I --decision graduate|retire --ben-note T   N4 转正落流 / 冻结下架
+  syschange-open --change-id C --title T [--target-code-dir PATH]   X1 改动立项与合同提取
+  syschange-build --change-id C --poka-yoke-reviews JSON   X2 沙箱开发与防错分级（须 STUDY_ENV=sandbox）
+  syschange-verify --change-id C [--threshold-checks JSON]   X3 凭证测试、老事件回放与规格检查
+  syschange-reconcile --change-id C --reconcile-passed 0|1 --current-rule-count N --code-dir PATH   X4 数据对账与规矩增量核查
+  syschange-capability --capability-id ID --outcome succeeded|skipped_with_reason   X5 上线闸前置：能力尝试留痕（无此记录 X5 拒推）
+  syschange-launch --change-id C --git-sha SHA --backup-verified-sha SHA   X5 防覆盖发布与上线闸
+  syschange-first-run --change-id C --observed-event-id E   X6 首跑观测通过 -> END
+  syschange-rollback --change-id C --rollback-git-sha SHA --reason R   X6 事件补偿回退（写补偿事件，不手改库）
+  sync-run [--run-id R] [--daily-todo-file P --weekly-quota-file P]   Y1-Y5 同步全链：默认从 data/dashboard.json + config/weekly_quota.json 渲染两页 markdown；00:00-07:00 静默窗如实留戳 skipped_window，不假装跑通
+  stuck-open --stuck-id S --subject S --title T   S1 源头入池
+  stuck-show --stuck-id S   读一卡点当前状态（只读）
+  stuck-list                            在池卡点列表（只读）
+  stuck-triage --stuck-id S [--aging-action split|downgrade]   S2 排期与老化分诊（满 10 天须显式 split/downgrade）
+  stuck-deep-dive --stuck-id S --variant-verdict T --retell-note T --recheck-at D   S3 深拆与当晚四关验收
+  stuck-recheck-due --stuck-id S   S4 待复验静置（未到复验日只报 due_now=false，不写事件）
+  stuck-recheck --stuck-id S --rating N   S5 延迟变式复验（rating≥3 关停进 S6；<3 回 S3）
+  （S6 无单独方法：关停由 S5 评 ≥3 后在方法内走完 S6 终结到 END）
+  （Y1-Y5 不拆单站命令：必须整链跑，防 Y3 脱离 Y2 签名单跑）
+  （D5 无单独命令：聚合心跳由 watch-audit 内调 d5；handoff.acked 签收除 L1 开场自动签收外暂无 ops 入口，见接线记录）
+
 
 环境：默认 STUDY_ENV=prod、数据目录 = 本包 data/；可用 NEW_LEARN_DATA_DIR 覆盖（演练/测试）。
 失败口径：flow 拒收或取数失败一律非零退出并把原因打到 stderr，不许吞成 0/空。
@@ -54,8 +104,14 @@ from core.fsrs_adapter import retrievability  # noqa: E402
 from core.projections import rebuild_all  # noqa: E402
 from core.runtime import get_runtime  # noqa: E402
 from flows.backup_flow import BackupFlow  # noqa: E402
+from flows.intake_flow import IntakeFlow  # noqa: E402
 from flows.kp_flow import KPFlow  # noqa: E402
+from flows.materials_flow import MaterialsFlow  # noqa: E402
+from flows.rules_flow import RulesFlow  # noqa: E402
 from flows.session_flow import SessionFlow, compute_file_sha256  # noqa: E402
+from flows.stuck_flow import StuckFlow  # noqa: E402
+from flows.sync_flow import SyncFlow  # noqa: E402
+from flows.syschange_flow import SysChangeFlow  # noqa: E402
 from flows.vocab_flow import VocabFlow, brake_valve_cap  # noqa: E402
 from flows.watch_flow import WatchFlow  # noqa: E402
 from flows.weekly_flow import WeeklyFlow  # noqa: E402
@@ -364,7 +420,8 @@ def cmd_session_open(args) -> int:
     if not proto.exists():
         return fail(f"规矩文件不存在：{proto}")
     res = sf.l1_open_session(session_id=args.id, session_type=args.type, protocol_file=proto,
-                             expected_protocol_sha256=compute_file_sha256(proto))
+                             expected_protocol_sha256=compute_file_sha256(proto),
+                             pending_handoff_ids=_split_csv(args.pending_handoff_ids) or None)
     rebuild_all(ctx.events_db, ctx.projections_db)
     print(json.dumps({"opened": args.id, "reread_stamp": res.get("reread_stamp")}, ensure_ascii=False))
     return 0
@@ -491,6 +548,12 @@ def cmd_watch_audit(args) -> int:
     cond_states = compute_condition_states(ctx.events_db, ctx.projections_db)
     sil_inputs = compute_silence_inputs(ctx.events_db, ctx.projections_db)
     run_id = f"canary_{today_ymd()}"
+    # 整链重跑用新卡（gate 所有者定，2026-12-10）：当日整轮已终结（卡在 END）
+    # 时重跑须换 run_id，否则 d1 从 D1 出发会被当前站校验拒。卡在半程（D2/D5）
+    # 时不换——重跑 d1 是幂等 no-op，可直接续跑。
+    _last = store.latest_card_station_passed("watch", f"card_watch_{run_id}")
+    if _last is not None and (_last.station_to or _last.station_from) == "END":
+        run_id = f"canary_{today_ymd()}_{now_dt().strftime('%H%M%S')}"
 
     try:
         res = wf.d1_audit_and_probe(
@@ -533,6 +596,11 @@ def cmd_watch_audit(args) -> int:
         }
         for m in missing
     ]
+    # 站序链：d1 落 D2（审计干净）时须先走 d2 扫账（D2->D5），再到 d5；
+    # d1 落 D5（有缺席）时直接到 d5。跳过 d2 会让卡停在 D2，d5 从 D5 出发被
+    # 过站机以“站序错位”拒绝（绿路径反而断 heartbeat）。
+    if res.get("next_station") == "D2":
+        wf.d2_sweep_wip_and_timeouts(run_id=run_id)
     d5_res = wf.d5_govern_alerts_and_aggregate_heartbeat(
         run_id=run_id,
         alerts=alerts,
@@ -634,6 +702,12 @@ def cmd_backup_verify(args) -> int:
     store = EventStore(ctx.events_db)
     bf = BackupFlow(store, ctx)
     bid = f"bkp_{today_ymd()}"
+    # 整链重跑用新卡（gate 所有者定，2026-12-10）：当日首跑已把卡推到 END，
+    # 第二跑须换 backup_id，否则 B1 从 B1 出发会被当前站校验拒。带时间戳后缀
+    # 即产生独立包文件（events_<bid>.db），滚动保留 4 份按 mtime 取，口径不变。
+    _last = store.latest_card_station_passed("backup", f"card_backup_{bid}")
+    if _last is not None and (_last.station_to or _last.station_from) == "END":
+        bid = f"bkp_{today_ymd()}_{now_dt().strftime('%H%M%S')}"
     # B5 硬断言要求线上投影与 B1 快照边界同集：先把投影重建到当前事件集，再做热备
     rebuild_all(ctx.events_db, ctx.projections_db)
     b1 = bf.b1_online_hot_backup(backup_id=bid)
@@ -664,6 +738,655 @@ def cmd_backup_offline_pack(args) -> int:
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(json.dumps({"pack_json": str(res["path"]), "markdown": str(out),
                       "fwd_count": res["fwd_count"], "rev_count": res["rev_count"]}, ensure_ascii=False))
+    return 0
+
+
+def cmd_outbox_drain(args) -> int:
+    """读出 chat_outbox.jsonl 里未读的告警并推进水位（2026-12-10 止血新增）。
+
+    D5 告警在 prod 只追加写 data/chat_outbox.jsonl；此前没有任何生产代码读它，
+    告警发不出去。本命令是排空口：按行水位读出未读条目、打印 JSON、原子推进水位。
+    本命令不删、不改 chat_outbox.jsonl（append-only 留痕）；不直接发消息——
+    把未读告警发给 Ben 由 canary-watch 任务的收尾汇报做（它读本命令的输出）。
+    水位文件 data/chat_outbox_watermark.json；文件被截断/轮转时水位归零重读并注明。
+    """
+    ctx = _ctx()
+    outbox = ctx.data_dir / "chat_outbox.jsonl"
+    wm_path = ctx.data_dir / "chat_outbox_watermark.json"
+    if not outbox.exists():
+        print(json.dumps({"unread": [], "count": 0, "total_lines": 0,
+                          "note": "chat_outbox.jsonl 不存在"}, ensure_ascii=False))
+        return 0
+    lines = outbox.read_text(encoding="utf-8").splitlines()
+    watermark_reset = False
+    last_read = 0
+    if wm_path.exists():
+        try:
+            last_read = int(json.loads(wm_path.read_text(encoding="utf-8")).get("lines_read", 0))
+        except Exception:
+            last_read = 0
+            watermark_reset = True
+    if last_read > len(lines):
+        last_read = 0
+        watermark_reset = True
+    unread = []
+    for raw in lines[last_read:]:
+        try:
+            unread.append(json.loads(raw))
+        except Exception:
+            unread.append({"raw": raw, "unparsable": True})
+    new_wm = {"lines_read": len(lines), "drained_at": now_dt().isoformat(),
+              "unread_count": len(unread), "watermark_reset": watermark_reset}
+    tmp = wm_path.with_name(f".{wm_path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(new_wm, ensure_ascii=False, indent=1))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, wm_path)
+    print(json.dumps({"unread": unread, "count": len(unread), "total_lines": len(lines),
+                      "watermark_reset": watermark_reset}, ensure_ascii=False, indent=1))
+    return 0
+
+
+def _json_arg(text: str, name: str):
+    try:
+        return json.loads(text)
+    except Exception as exc:
+        raise ValueError(f"参数 {name} 不是合法 JSON：{exc}") from exc
+
+
+def _split_csv(text: str | None) -> list[str]:
+    return [s.strip() for s in (text or "").split(",") if s.strip()]
+
+
+def _bool01(v) -> bool:
+    return bool(int(v))
+
+
+# ---------------------------------------------------------------- vocab 新增站 V1/V6
+def cmd_vocab_ingest(args) -> int:
+    ctx = _ctx()
+    vf = VocabFlow(EventStore(ctx.events_db))
+    rec = vf.v1_ingest_word(word=args.word, tier=args.tier, meaning=args.meaning, phonetic=args.phonetic or "",
+                            exam_years_covered=args.exam_years_covered, exam_total_count=args.exam_total_count,
+                            exam_years_list=args.exam_years_list or "")
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"ingested": args.word, "tier": args.tier, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_vocab_nail_session(args) -> int:
+    ctx = _ctx()
+    vf = VocabFlow(EventStore(ctx.events_db))
+    ev, stats = vf.v6_nail_session_and_check_graduation(word=args.word, direction=args.direction,
+                                                        root_breakdown=args.root_breakdown,
+                                                        confusable_contrast=args.confusable_contrast)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"word": args.word, "direction": args.direction, "graduated": stats.get("graduated"),
+                      "stats": stats, "event_id": ev.event_id if ev else None}, ensure_ascii=False, default=str))
+    return 0
+
+
+# ---------------------------------------------------------------- kp K5
+def cmd_kp_blind_judge(args) -> int:
+    ctx = _ctx()
+    kf = KPFlow(EventStore(ctx.events_db))
+    rubrics = {"unprompted_recall": _bool01(args.rubric_unprompted_recall),
+               "explain_conditions": _bool01(args.rubric_explain_conditions),
+               "independent_apply": _bool01(args.rubric_independent_apply),
+               "distinguish_confusables": _bool01(args.rubric_distinguish_confusables)}
+    res = kf.k5_blind_judge(kp_id=args.kp, judge_session_id=args.judge_session_id or "",
+                            judge_input_payload=_json_arg(args.judge_input_payload, "--judge-input-payload"),
+                            rubrics=None if args.unavailable else rubrics, unavailable=bool(args.unavailable))
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------- session L2/L6
+def cmd_session_mindmap(args) -> int:
+    ctx = _ctx()
+    sf = SessionFlow(EventStore(ctx.events_db))
+    gaps = _json_arg(args.type2_gaps, "--type2-gaps")
+    if not isinstance(gaps, list):
+        return fail("--type2-gaps 须为 JSON 数组（每项 {subject, title}）")
+    rec = sf.l2_mindmap_check(session_id=args.id, minutes=args.minutes, type2_gaps=gaps)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"mindmap_checked": args.id, "minutes": args.minutes,
+                      "type2_gap_count": len(gaps), "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_session_archive_summary(args) -> int:
+    ctx = _ctx()
+    sf = SessionFlow(EventStore(ctx.events_db))
+    res = sf.l6_archive_summary(session_id=args.id, day=args.day)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+# ---------------------------------------------------------------- watch D6
+def cmd_watch_drill(args) -> int:
+    ctx = _ctx()
+    store = EventStore(ctx.events_db)
+    if ctx.events_db.exists():
+        rebuild_all(ctx.events_db, ctx.projections_db)
+    wf = WatchFlow(store, ctx)
+    res = wf.d6_run_drill(drill_id=args.drill_id, fault_kind=args.fault_kind,
+                          steady_state_hypothesis=args.steady_state_hypothesis, announced=bool(args.announced))
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+# ---------------------------------------------------------------- weekly W2/W3/W4/W5/W6
+def cmd_weekly_dispatch(args) -> int:
+    ctx = _ctx()
+    wk = WeeklyFlow(EventStore(ctx.events_db))
+    slots = _json_arg(args.session_slots, "--session-slots")
+    if not isinstance(slots, list):
+        return fail("--session-slots 须为 JSON 数组（每项 {due_at, tasks}）")
+    res = wk.w2_dispatch_weekly_tasks(week_id=args.week_id, session_slots=slots,
+                                      days_since_cold_test=args.days_since_cold_test,
+                                      days_since_full_essay=args.days_since_full_essay,
+                                      mastered_kp_count=args.mastered_kp_count,
+                                      oldest_practicing_kp_7d=args.oldest_practicing_kp_7d)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_weekly_midweek(args) -> int:
+    ctx = _ctx()
+    wk = WeeklyFlow(EventStore(ctx.events_db))
+    res = wk.w3_midweek_track(week_id=args.week_id, weekly_stuck_added=args.weekly_stuck_added,
+                              vocab_due_rising_weeks=args.vocab_due_rising_weeks)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_weekly_leg_check(args) -> int:
+    ctx = _ctx()
+    wk = WeeklyFlow(EventStore(ctx.events_db))
+    metrics = _json_arg(args.metrics, "--metrics")
+    if not isinstance(metrics, list):
+        return fail("--metrics 须为 JSON 数组（每项 {name, source_query, ...}）")
+    rec = wk.w4_leg_check(week_id=args.week_id, metrics_with_sources=metrics, biweekly_due=bool(args.biweekly_due))
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"leg_checked": args.week_id, "metrics_count": len(metrics), "event_id": rec.event_id},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_weekly_review(args) -> int:
+    ctx = _ctx()
+    wk = WeeklyFlow(EventStore(ctx.events_db))
+    adjustments = _json_arg(args.adjustments, "--adjustments")
+    if not isinstance(adjustments, list):
+        return fail("--adjustments 须为 JSON 数组（每项 {title, target, due_at?}，target 只许 rules.R1 或 session.L1）")
+    res = wk.w5_biweekly_review(review_id=args.review_id, adjustments=adjustments)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_weekly_exam_score(args) -> int:
+    ctx = _ctx()
+    wk = WeeklyFlow(EventStore(ctx.events_db))
+    scores = _json_arg(args.scores, "--scores")
+    if not isinstance(scores, dict) or not scores:
+        return fail("--scores 须为非空 JSON 对象（{科目: 分数}）")
+    res = wk.w6_record_exam_score(exam_id=args.exam_id, exam_name=args.exam_name,
+                                  scores_by_subject={k: float(v) for k, v in scores.items()},
+                                  weak_question_types=_split_csv(args.weak_question_types),
+                                  stage_transition=args.stage_transition)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+# ---------------------------------------------------------------- rules R1-R5
+def cmd_rules_propose(args) -> int:
+    ctx = _ctx()
+    rf = RulesFlow(EventStore(ctx.events_db))
+    rec = rf.r1_propose(proposal_id=args.proposal_id, target_flow=args.target_flow, reason=args.reason,
+                        cut_old_rule=args.cut_old_rule or "", net_rule_delta=args.net_rule_delta,
+                        session_style_only=bool(args.session_style_only))
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"proposed": args.proposal_id, "target_flow": args.target_flow,
+                      "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_rules_review(args) -> int:
+    ctx = _ctx()
+    rf = RulesFlow(EventStore(ctx.events_db))
+    rec = rf.r2_quality_review(proposal_id=args.proposal_id, syllabus_in_scope=_bool01(args.syllabus_in_scope),
+                               conflict_check=args.conflict_check, single_source_ok=_bool01(args.single_source_ok),
+                               notes=args.notes or "")
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"reviewed": args.proposal_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_rules_compile(args) -> int:
+    ctx = _ctx()
+    rf = RulesFlow(EventStore(ctx.events_db))
+    passed, _pointer_md, _hashes = rf.r3_compile_and_verify(
+        proposal_id=args.proposal_id, current_rule_count=args.current_rule_count,
+        proposed_new_stations=args.proposed_new_stations, graduated_intake_id=args.graduated_intake_id)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"compiled": args.proposal_id, "event_id": passed.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_rules_decide(args) -> int:
+    if args.approve and not (args.target_flow or "").strip():
+        return fail("rules-decide --approve 须给 --target-flow（交接单目标流）")
+    ctx = _ctx()
+    rf = RulesFlow(EventStore(ctx.events_db))
+    passed, ho = rf.r4_ben_decide(proposal_id=args.proposal_id, approved=bool(args.approve), ben_note=args.ben_note,
+                                  target_flow=args.target_flow or "", target_station=args.target_station,
+                                  section_hash=args.section_hash or "", due_at=args.due_at)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"decided": args.proposal_id, "approved": bool(args.approve),
+                      "event_id": passed.event_id if passed else None,
+                      "handoff_id": (ho.payload.get("handoff_id") if ho else None)}, ensure_ascii=False))
+    return 0
+
+
+def cmd_rules_verify(args) -> int:
+    ctx = _ctx()
+    rf = RulesFlow(EventStore(ctx.events_db))
+    rec = rf.r5_verify_activation(proposal_id=args.proposal_id, handoff_id=args.handoff_id,
+                                  first_evidence_event_id=args.first_evidence_event_id)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"activated": args.proposal_id, "handoff_id": args.handoff_id, "event_id": rec.event_id},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_rules_regression_check(args) -> int:
+    ctx = _ctx()
+    rf = RulesFlow(EventStore(ctx.events_db))
+    rec = rf.r5_record_regression_check(proposal_id=args.proposal_id, consecutive_failures=args.consecutive_failures)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"proposal_id": args.proposal_id, "consecutive_failures": args.consecutive_failures,
+                      "regressed": rec is not None, "event_id": rec.event_id if rec else None}, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------- materials M1-M6
+def cmd_materials_register(args) -> int:
+    ctx = _ctx()
+    mf = MaterialsFlow(EventStore(ctx.events_db))
+    res = mf.m1_ingest_material(material_id=args.material_id, file_path=Path(args.file),
+                                subject=args.subject, source=args.source or "ben_upload")
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_materials_review(args) -> int:
+    ctx = _ctx()
+    mf = MaterialsFlow(EventStore(ctx.events_db))
+    res = mf.m2_quality_and_completeness_gate(material_id=args.material_id,
+                                              syllabus_checked=_bool01(args.syllabus_checked),
+                                              complete=_bool01(args.complete), role=args.role,
+                                              missing_pages_note=args.missing_pages_note or "",
+                                              index_ref=args.index_ref or "")
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_materials_bind_triggers(args) -> int:
+    ctx = _ctx()
+    mf = MaterialsFlow(EventStore(ctx.events_db))
+    triggers = _json_arg(args.triggers, "--triggers")
+    if not isinstance(triggers, dict):
+        return fail("--triggers 须为 JSON 对象（键只许 kp_ids/slot/session_type/stage_from）")
+    res = mf.m3_bind_triggers(material_id=args.material_id, triggers=triggers)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+
+def cmd_materials_route(args) -> int:
+    ctx = _ctx()
+    mf = MaterialsFlow(EventStore(ctx.events_db))
+    routed = mf.m4_route_for_context(session_id=args.session_id, kp_ids=_split_csv(args.kp_ids) or None,
+                                     slot=args.slot, session_type=args.session_type, stage_active=args.stage_active)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"routed": routed, "count": len(routed)}, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_materials_use(args) -> int:
+    ctx = _ctx()
+    mf = MaterialsFlow(EventStore(ctx.events_db))
+    rec = mf.m5_record_usage(material_id=args.material_id, session_id=args.session_id,
+                             kp_id=args.kp_id or "", section=args.section or "", episode_id=args.episode_id or "")
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"used": args.material_id, "session_id": args.session_id, "event_id": rec.event_id},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_materials_audit_dormant(args) -> int:
+    ctx = _ctx()
+    mf = MaterialsFlow(EventStore(ctx.events_db))
+    dormant = mf.m6_audit_dormant_materials(dormant_days=args.dormant_days)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"dormant": dormant, "count": len(dormant)}, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_materials_dispose(args) -> int:
+    ctx = _ctx()
+    mf = MaterialsFlow(EventStore(ctx.events_db))
+    rec = mf.m6_dispose_dormant(material_id=args.material_id, choice=args.choice, new_role=args.new_role)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"disposed": args.material_id, "choice": args.choice, "event_id": rec.event_id},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_materials_index(args) -> int:
+    ctx = _ctx()
+    mf = MaterialsFlow(EventStore(ctx.events_db))
+    print(mf.render_index_markdown())
+    return 0
+
+
+# ---------------------------------------------------------------- intake N1-N4
+def cmd_intake_register(args) -> int:
+    ctx = _ctx()
+    inf = IntakeFlow(EventStore(ctx.events_db))
+    rec = inf.n1_register(item_id=args.item_id, name=args.name, category=args.category,
+                          syllabus_relevant=_bool01(args.syllabus_relevant),
+                          duty_checklist=_split_csv(args.duty_checklist),
+                          pilot_deadline_days=args.pilot_deadline_days, redirect_to=args.redirect_to)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"registered": args.item_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_intake_pilot(args) -> int:
+    ctx = _ctx()
+    inf = IntakeFlow(EventStore(ctx.events_db))
+    rec = inf.n2_record_pilot_output(item_id=args.item_id, output_summary=args.output_summary,
+                                     evidence_ref=args.evidence_ref, advance_to_review=not args.no_advance)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"pilot_output": args.item_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_intake_pause(args) -> int:
+    ctx = _ctx()
+    inf = IntakeFlow(EventStore(ctx.events_db))
+    rec = inf.n2_pause_stop_loss(item_id=args.item_id, reason=args.reason)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"paused": args.item_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_intake_review(args) -> int:
+    ctx = _ctx()
+    inf = IntakeFlow(EventStore(ctx.events_db))
+    rec = inf.n3_review(item_id=args.item_id, measured_outputs=args.measured_outputs,
+                        maintenance_cost_note=args.maintenance_cost_note, recommendation=args.recommendation)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"reviewed": args.item_id, "recommendation": args.recommendation, "event_id": rec.event_id},
+                     ensure_ascii=False))
+    return 0
+
+
+def cmd_intake_decide(args) -> int:
+    ctx = _ctx()
+    inf = IntakeFlow(EventStore(ctx.events_db))
+    passed, ho = inf.n4_ben_decide(item_id=args.item_id, decision=args.decision, ben_note=args.ben_note,
+                                   residual_entries_cleaned=bool(args.residual_entries_cleaned))
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"decided": args.item_id, "decision": args.decision,
+                      "event_id": passed.event_id if passed else None,
+                      "handoff_id": (ho.payload.get("handoff_id") if ho else None)}, ensure_ascii=False))
+    return 0
+
+
+# ---------------------------------------------------------------- syschange X1-X6
+def cmd_syschange_open(args) -> int:
+    ctx = _ctx()
+    xf = SysChangeFlow(EventStore(ctx.events_db), ctx)
+    rec = xf.x1_open_and_extract_contracts(change_id=args.change_id, title=args.title,
+                                           target_code_dir=Path(args.target_code_dir) if args.target_code_dir else None,
+                                           rule_text_only=bool(args.rule_text_only))
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"opened": args.change_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_syschange_build(args) -> int:
+    ctx = _ctx()
+    xf = SysChangeFlow(EventStore(ctx.events_db), ctx)
+    reviews = _json_arg(args.poka_yoke_reviews, "--poka-yoke-reviews")
+    if not isinstance(reviews, list):
+        return fail("--poka-yoke-reviews 须为 JSON 数组（每项 {station, level, why_not_control?}）")
+    rec = xf.x2_sandbox_build_check(change_id=args.change_id, poka_yoke_reviews=reviews,
+                                    upcaster_version_safe=_bool01(args.upcaster_version_safe),
+                                    component_registry_path=Path(args.component_registry_path) if args.component_registry_path else None)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"built": args.change_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_syschange_verify(args) -> int:
+    ctx = _ctx()
+    xf = SysChangeFlow(EventStore(ctx.events_db), ctx)
+    checks = _json_arg(args.threshold_checks, "--threshold-checks")
+    if not isinstance(checks, list):
+        return fail("--threshold-checks 须为 JSON 数组（每项 {name, granularity, historical_trigger_rate}）")
+    rec = xf.x3_verify_tests_replay_and_thresholds(change_id=args.change_id,
+                                                   credential_tests_passed=_bool01(args.credential_tests_passed),
+                                                   threshold_checks=checks)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"verified": args.change_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_syschange_reconcile(args) -> int:
+    ctx = _ctx()
+    xf = SysChangeFlow(EventStore(ctx.events_db), ctx)
+    rec = xf.x4_reconcile_and_hygiene(change_id=args.change_id, reconcile_passed=_bool01(args.reconcile_passed),
+                                      current_rule_count=args.current_rule_count, code_dir=Path(args.code_dir))
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"reconciled": args.change_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_syschange_capability(args) -> int:
+    ctx = _ctx()
+    xf = SysChangeFlow(EventStore(ctx.events_db), ctx)
+    rec = xf.record_capability_attempt(capability_id=args.capability_id, outcome=args.outcome,
+                                       reason=args.reason or "")
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"capability_attempted": args.capability_id, "outcome": args.outcome,
+                      "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_syschange_launch(args) -> int:
+    ctx = _ctx()
+    xf = SysChangeFlow(EventStore(ctx.events_db), ctx)
+    rec = xf.x5_launch_gate_and_publish(change_id=args.change_id, git_sha=args.git_sha,
+                                        remote_ahead_commits=args.remote_ahead_commits,
+                                        is_major_cutover=bool(args.major_cutover), cutover_date=args.cutover_date,
+                                        backup_verified_sha=args.backup_verified_sha)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"launched": args.change_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_syschange_first_run(args) -> int:
+    ctx = _ctx()
+    xf = SysChangeFlow(EventStore(ctx.events_db), ctx)
+    rec = xf.x6_verify_first_run(change_id=args.change_id, observed_event_id=args.observed_event_id)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"first_run_verified": args.change_id, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_syschange_rollback(args) -> int:
+    ctx = _ctx()
+    xf = SysChangeFlow(EventStore(ctx.events_db), ctx)
+    rec, counts = xf.x6_rollback_via_compensation(change_id=args.change_id, rollback_git_sha=args.rollback_git_sha,
+                                                 reason=args.reason, projections_db=ctx.projections_db)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"rolled_back": args.change_id, "compensation_counts": counts,
+                      "event_id": rec.event_id}, ensure_ascii=False, default=str))
+    return 0
+
+
+# ---------------------------------------------------------------- sync Y1-Y5
+def _render_sync_markdowns() -> tuple[str, str]:
+    """止血脚本 sync_run_once.py 的渲染口径：只排已有真实内容，不改数字。"""
+    dash_path = PACKAGE_ROOT / "data" / "dashboard.json"
+    if not dash_path.exists():
+        raise FileNotFoundError(f"dashboard.json 不存在：{dash_path}，先跑 scripts/dashboard_export_next.py 生成")
+    dash = json.loads(dash_path.read_text(encoding="utf-8"))
+    today = today_ymd()
+    todo_lines = [f"# 每日待办（{today}）", ""]
+    for t in dash.get("today_tasks", []):
+        todo_lines.append(f"- {t['name']}：{t['detail']}")
+    v = dash.get("vocab", {})
+    rev_due = v.get("rev_due", v.get("due_rev"))
+    todo_lines.append(f"- 单词到期：{v.get('due_today')} 个（正向 {v.get('due_fwd')}、反向 {rev_due}），"
+                      f"KP 到期 {dash.get('kp', {}).get('due_count')} 个")
+    daily_md = "\n".join(todo_lines) + "\n"
+    wq = json.loads((PACKAGE_ROOT / "config" / "weekly_quota.json").read_text(encoding="utf-8"))
+    quota_lines = [f"# 每周要做（{today} 所在周，定额生效日 {wq.get('effective_date')}）", ""]
+    for q in wq.get("quotas", []):
+        quota_lines.append(f"- {q['label']}（{q.get('subject')}，{q.get('per', '周')}）：{q['items']}")
+    quota_lines.append(f"- 摊法：{wq.get('spread')}")
+    weekly_md = "\n".join(quota_lines) + "\n"
+    return daily_md, weekly_md
+
+
+def cmd_sync_run(args) -> int:
+    ctx = _ctx()
+    store = EventStore(ctx.events_db)
+    if ctx.events_db.exists():
+        rebuild_all(ctx.events_db, ctx.projections_db)
+    run_id = args.run_id or f"sync_{today_ymd()}_{now_dt().strftime('%H%M%S')}"
+    if bool(args.daily_todo_file) != bool(args.weekly_quota_file):
+        return fail("sync-run：--daily-todo-file 与 --weekly-quota-file 须成对给，或都不给（走 dashboard.json 渲染）")
+    if args.daily_todo_file:
+        daily_md = Path(args.daily_todo_file).read_text(encoding="utf-8")
+        weekly_md = Path(args.weekly_quota_file).read_text(encoding="utf-8")
+        source = "files"
+    else:
+        daily_md, weekly_md = _render_sync_markdowns()
+        source = "dashboard.json+weekly_quota.json"
+    flow = SyncFlow(store, ctx)
+    r1 = flow.y1_build_snapshot(run_id=run_id, weekly_quota_markdown=weekly_md, daily_todo_markdown=daily_md)
+    if r1.get("skipped_window"):
+        rec = flow.y5_stamp_result(run_id=run_id, status="skipped_window")
+        rebuild_all(ctx.events_db, ctx.projections_db)
+        print(json.dumps({"run_id": run_id, "status": "skipped_window", "source": source,
+                          "note": "00:00-07:00 静默窗，Y1 未生成快照，已如实留戳 sync.stamped(skipped_window)",
+                          "event_id": rec.event_id}, ensure_ascii=False, indent=1))
+        return 0
+    try:
+        r2 = flow.y2_chunk_and_sign(run_id=run_id, snapshot=r1["snapshot"], notion_payload=r1["notion_payload"])
+        r3 = flow.y3_deliver(run_id=run_id, parts=r2["parts"], notion_payload=r1["notion_payload"],
+                             notion_hashes=r2["notion_hashes"])
+        r4 = flow.y4_mechanical_verify(run_id=run_id, expected_snapshot_sha256=r2["snapshot_sha256"],
+                                       expected_notion_hashes=r2["notion_hashes"])
+        rec = flow.y5_stamp_result(run_id=run_id, status="ok")
+    except Exception:
+        try:
+            flow.y5_stamp_result(run_id=run_id, status="failed")
+            rebuild_all(ctx.events_db, ctx.projections_db)
+        except Exception:
+            pass
+        raise
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"run_id": run_id, "status": "ok", "source": source,
+                      "counts": r1["snapshot"]["counts"], "parts": len(r2["parts"]),
+                      "pushed_pages": r3["pushed_pages"], "skipped_unchanged": r3["skipped_unchanged"],
+                      "verified": r4["verified"], "event_id": rec.event_id}, ensure_ascii=False, indent=1))
+    return 0
+
+
+# ---------------------------------------------------------------- stuck S1-S6
+def cmd_stuck_open(args) -> int:
+    ctx = _ctx()
+    sf = StuckFlow(EventStore(ctx.events_db))
+    passed, info = sf.s1_ingest(stuck_id=args.stuck_id, subject=args.subject, title=args.title,
+                                kp_id=args.kp_id, detail=args.detail or "")
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"opened": args.stuck_id, "event_id": passed.event_id, "info": info}, ensure_ascii=False))
+    return 0
+
+
+def cmd_stuck_show(args) -> int:
+    ctx = _ctx()
+    sf = StuckFlow(EventStore(ctx.events_db))
+    st = sf.get_stuck_state(args.stuck_id)
+    if st is None:
+        return fail(f"未知卡点 {args.stuck_id!r}")
+    print(json.dumps(st, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_stuck_list(args) -> int:
+    ctx = _ctx()
+    sf = StuckFlow(EventStore(ctx.events_db))
+    open_list = sf.list_open_stuck()
+    print(json.dumps({"open": open_list, "count": len(open_list)}, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_stuck_triage(args) -> int:
+    ctx = _ctx()
+    sf = StuckFlow(EventStore(ctx.events_db))
+    res = sf.s2_triage(stuck_id=args.stuck_id, aging_action=args.aging_action)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_stuck_deep_dive(args) -> int:
+    ctx = _ctx()
+    sf = StuckFlow(EventStore(ctx.events_db))
+    res = sf.s3_complete_deep_dive(stuck_id=args.stuck_id, variant_attempt_right=_bool01(args.variant_right),
+                                   variant_hint_level=args.variant_hint_level,
+                                   variant_verdict=args.variant_verdict,
+                                   oral_retell_and_contrast_note=args.retell_note,
+                                   recheck_at=args.recheck_at, half_done=bool(args.half_done))
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_stuck_recheck_due(args) -> int:
+    ctx = _ctx()
+    sf = StuckFlow(EventStore(ctx.events_db))
+    res = sf.s4_check_recheck_due(stuck_id=args.stuck_id)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_stuck_recheck(args) -> int:
+    ctx = _ctx()
+    sf = StuckFlow(EventStore(ctx.events_db))
+    res = sf.s5_delayed_recheck(stuck_id=args.stuck_id, rating=args.rating,
+                                no_kp_override_reason=args.no_kp_override_reason or "")
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps(res, ensure_ascii=False, indent=1))
     return 0
 
 
@@ -699,7 +1422,8 @@ def main(argv=None) -> int:
     p.add_argument("--hint-level", type=int, default=0); p.set_defaults(fn=cmd_kp_review)
     p = sub.add_parser("session-open"); p.add_argument("--id", required=True)
     p.add_argument("--type", required=True, choices=["evening", "vocab", "exercise", "english"])
-    p.add_argument("--protocol", required=True); p.set_defaults(fn=cmd_session_open)
+    p.add_argument("--protocol", required=True); p.add_argument("--pending-handoff-ids")
+    p.set_defaults(fn=cmd_session_open)
     p = sub.add_parser("session-grid"); p.add_argument("--id", required=True); p.add_argument("--grid", required=True)
     p.add_argument("--minutes", type=float, required=True); p.set_defaults(fn=cmd_session_grid)
     p = sub.add_parser("session-close-log"); p.add_argument("--id", required=True); p.add_argument("--subject", required=True)
@@ -714,9 +1438,138 @@ def main(argv=None) -> int:
     p = sub.add_parser("watch-duty"); p.set_defaults(fn=cmd_watch_duty)
     p = sub.add_parser("watch-silence"); p.set_defaults(fn=cmd_watch_silence)
     p = sub.add_parser("watch-sweep"); p.add_argument("--day"); p.set_defaults(fn=cmd_watch_sweep)
-    p = sub.add_parser("weekly-quota"); p.add_argument("--day"); p.add_argument("--exam-date", default="2027-04-18"); p.set_defaults(fn=cmd_weekly_quota)
+    p = sub.add_parser("weekly-quota"); p.add_argument("--day"); p.add_argument("--exam-date", default="2027-03-27"); p.set_defaults(fn=cmd_weekly_quota)
+    p = sub.add_parser("vocab-ingest"); p.add_argument("--word", required=True); p.add_argument("--tier", type=int, required=True)
+    p.add_argument("--meaning", required=True); p.add_argument("--phonetic"); p.add_argument("--exam-years-covered", type=int)
+    p.add_argument("--exam-total-count", type=int); p.add_argument("--exam-years-list"); p.set_defaults(fn=cmd_vocab_ingest)
+    p = sub.add_parser("vocab-nail-session"); p.add_argument("--word", required=True)
+    p.add_argument("--direction", choices=["fwd", "rev"], default="fwd"); p.add_argument("--root-breakdown", required=True)
+    p.add_argument("--confusable-contrast", required=True); p.set_defaults(fn=cmd_vocab_nail_session)
+    p = sub.add_parser("kp-blind-judge"); p.add_argument("--kp", required=True); p.add_argument("--judge-session-id", default="")
+    p.add_argument("--judge-input-payload", default="{}"); p.add_argument("--unavailable", action="store_true")
+    p.add_argument("--rubric-unprompted-recall", type=int, choices=[0, 1], default=1)
+    p.add_argument("--rubric-explain-conditions", type=int, choices=[0, 1], default=1)
+    p.add_argument("--rubric-independent-apply", type=int, choices=[0, 1], default=1)
+    p.add_argument("--rubric-distinguish-confusables", type=int, choices=[0, 1], default=1)
+    p.set_defaults(fn=cmd_kp_blind_judge)
+    p = sub.add_parser("session-mindmap"); p.add_argument("--id", required=True); p.add_argument("--minutes", type=float, required=True)
+    p.add_argument("--type2-gaps", default="[]"); p.set_defaults(fn=cmd_session_mindmap)
+    p = sub.add_parser("session-archive-summary"); p.add_argument("--id", required=True); p.add_argument("--day")
+    p.set_defaults(fn=cmd_session_archive_summary)
+    p = sub.add_parser("watch-drill"); p.add_argument("--drill-id", required=True); p.add_argument("--fault-kind", required=True)
+    p.add_argument("--steady-state-hypothesis", required=True); p.add_argument("--announced", action="store_true")
+    p.set_defaults(fn=cmd_watch_drill)
+    p = sub.add_parser("weekly-dispatch"); p.add_argument("--week-id", required=True); p.add_argument("--session-slots", required=True)
+    p.add_argument("--days-since-cold-test", type=int); p.add_argument("--days-since-full-essay", type=int)
+    p.add_argument("--mastered-kp-count", type=int, required=True); p.add_argument("--oldest-practicing-kp-7d")
+    p.set_defaults(fn=cmd_weekly_dispatch)
+    p = sub.add_parser("weekly-midweek"); p.add_argument("--week-id", required=True)
+    p.add_argument("--weekly-stuck-added", type=int, required=True); p.add_argument("--vocab-due-rising-weeks", type=int, required=True)
+    p.set_defaults(fn=cmd_weekly_midweek)
+    p = sub.add_parser("weekly-leg-check"); p.add_argument("--week-id", required=True); p.add_argument("--metrics", required=True)
+    p.add_argument("--biweekly-due", action="store_true"); p.set_defaults(fn=cmd_weekly_leg_check)
+    p = sub.add_parser("weekly-review"); p.add_argument("--review-id", required=True); p.add_argument("--adjustments", required=True)
+    p.set_defaults(fn=cmd_weekly_review)
+    p = sub.add_parser("weekly-exam-score"); p.add_argument("--exam-id", required=True); p.add_argument("--exam-name", required=True)
+    p.add_argument("--scores", required=True); p.add_argument("--weak-question-types"); p.add_argument("--stage-transition")
+    p.set_defaults(fn=cmd_weekly_exam_score)
+    p = sub.add_parser("rules-propose"); p.add_argument("--proposal-id", required=True); p.add_argument("--target-flow", required=True)
+    p.add_argument("--reason", required=True); p.add_argument("--cut-old-rule"); p.add_argument("--net-rule-delta", type=int, default=0)
+    p.add_argument("--session-style-only", action="store_true"); p.set_defaults(fn=cmd_rules_propose)
+    p = sub.add_parser("rules-review"); p.add_argument("--proposal-id", required=True)
+    p.add_argument("--syllabus-in-scope", type=int, choices=[0, 1], default=1)
+    p.add_argument("--conflict-check", default="pass"); p.add_argument("--single-source-ok", type=int, choices=[0, 1], default=1)
+    p.add_argument("--notes"); p.set_defaults(fn=cmd_rules_review)
+    p = sub.add_parser("rules-compile"); p.add_argument("--proposal-id", required=True)
+    p.add_argument("--current-rule-count", type=int, required=True); p.add_argument("--proposed-new-stations", type=int, default=0)
+    p.add_argument("--graduated-intake-id"); p.set_defaults(fn=cmd_rules_compile)
+    p = sub.add_parser("rules-decide"); p.add_argument("--proposal-id", required=True)
+    g = p.add_mutually_exclusive_group(required=True); g.add_argument("--approve", action="store_true"); g.add_argument("--reject", action="store_true")
+    p.add_argument("--ben-note", required=True); p.add_argument("--target-flow"); p.add_argument("--target-station", default="L1")
+    p.add_argument("--section-hash"); p.add_argument("--due-at"); p.set_defaults(fn=cmd_rules_decide)
+    p = sub.add_parser("rules-verify"); p.add_argument("--proposal-id", required=True); p.add_argument("--handoff-id", required=True)
+    p.add_argument("--first-evidence-event-id", required=True); p.set_defaults(fn=cmd_rules_verify)
+    p = sub.add_parser("rules-regression-check"); p.add_argument("--proposal-id", required=True)
+    p.add_argument("--consecutive-failures", type=int, required=True); p.set_defaults(fn=cmd_rules_regression_check)
+    p = sub.add_parser("materials-register"); p.add_argument("--material-id", required=True); p.add_argument("--file", required=True)
+    p.add_argument("--subject", required=True, choices=["math", "english", "computer", "chinese"])
+    p.add_argument("--source", default="ben_upload"); p.set_defaults(fn=cmd_materials_register)
+    p = sub.add_parser("materials-review"); p.add_argument("--material-id", required=True)
+    p.add_argument("--syllabus-checked", type=int, choices=[0, 1], default=1)
+    p.add_argument("--complete", type=int, choices=[0, 1], default=1)
+    p.add_argument("--role", required=True, choices=["active_binding", "stage_gated", "archive_source", "deprecated"])
+    p.add_argument("--missing-pages-note"); p.add_argument("--index-ref"); p.set_defaults(fn=cmd_materials_review)
+    p = sub.add_parser("materials-bind-triggers"); p.add_argument("--material-id", required=True); p.add_argument("--triggers", required=True)
+    p.set_defaults(fn=cmd_materials_bind_triggers)
+    p = sub.add_parser("materials-route"); p.add_argument("--session-id", required=True); p.add_argument("--kp-ids")
+    p.add_argument("--slot"); p.add_argument("--session-type"); p.add_argument("--stage-active"); p.set_defaults(fn=cmd_materials_route)
+    p = sub.add_parser("materials-use"); p.add_argument("--material-id", required=True); p.add_argument("--session-id", required=True)
+    p.add_argument("--kp-id"); p.add_argument("--section"); p.add_argument("--episode-id"); p.set_defaults(fn=cmd_materials_use)
+    p = sub.add_parser("materials-audit-dormant"); p.add_argument("--dormant-days", type=int, default=14)
+    p.set_defaults(fn=cmd_materials_audit_dormant)
+    p = sub.add_parser("materials-dispose"); p.add_argument("--material-id", required=True)
+    p.add_argument("--choice", required=True, choices=["rebind", "reclassify", "deprecate"]); p.add_argument("--new-role")
+    p.set_defaults(fn=cmd_materials_dispose)
+    p = sub.add_parser("materials-index"); p.set_defaults(fn=cmd_materials_index)
+    p = sub.add_parser("intake-register"); p.add_argument("--item-id", required=True); p.add_argument("--name", required=True)
+    p.add_argument("--category", required=True, choices=["提分", "约束", "运维"])
+    p.add_argument("--syllabus-relevant", type=int, choices=[0, 1], default=1)
+    p.add_argument("--duty-checklist", required=True); p.add_argument("--pilot-deadline-days", type=int, default=14)
+    p.add_argument("--redirect-to"); p.set_defaults(fn=cmd_intake_register)
+    p = sub.add_parser("intake-pilot"); p.add_argument("--item-id", required=True); p.add_argument("--output-summary", required=True)
+    p.add_argument("--evidence-ref", required=True); p.add_argument("--no-advance", action="store_true")
+    p.set_defaults(fn=cmd_intake_pilot)
+    p = sub.add_parser("intake-pause"); p.add_argument("--item-id", required=True); p.add_argument("--reason", required=True)
+    p.set_defaults(fn=cmd_intake_pause)
+    p = sub.add_parser("intake-review"); p.add_argument("--item-id", required=True)
+    p.add_argument("--measured-outputs", type=int, required=True); p.add_argument("--maintenance-cost-note", required=True)
+    p.add_argument("--recommendation", required=True, choices=["graduate", "extend", "retire"]); p.set_defaults(fn=cmd_intake_review)
+    p = sub.add_parser("intake-decide"); p.add_argument("--item-id", required=True)
+    p.add_argument("--decision", required=True, choices=["graduate", "retire"]); p.add_argument("--ben-note", required=True)
+    p.add_argument("--residual-entries-cleaned", action="store_true"); p.set_defaults(fn=cmd_intake_decide)
+    p = sub.add_parser("syschange-open"); p.add_argument("--change-id", required=True); p.add_argument("--title", required=True)
+    p.add_argument("--target-code-dir"); p.add_argument("--rule-text-only", action="store_true"); p.set_defaults(fn=cmd_syschange_open)
+    p = sub.add_parser("syschange-build"); p.add_argument("--change-id", required=True)
+    p.add_argument("--poka-yoke-reviews", required=True); p.add_argument("--upcaster-version-safe", type=int, choices=[0, 1], default=1)
+    p.add_argument("--component-registry-path"); p.set_defaults(fn=cmd_syschange_build)
+    p = sub.add_parser("syschange-verify"); p.add_argument("--change-id", required=True)
+    p.add_argument("--credential-tests-passed", type=int, choices=[0, 1], default=1)
+    p.add_argument("--threshold-checks", default="[]"); p.set_defaults(fn=cmd_syschange_verify)
+    p = sub.add_parser("syschange-reconcile"); p.add_argument("--change-id", required=True)
+    p.add_argument("--reconcile-passed", type=int, choices=[0, 1], default=1)
+    p.add_argument("--current-rule-count", type=int, required=True); p.add_argument("--code-dir", required=True)
+    p.set_defaults(fn=cmd_syschange_reconcile)
+    p = sub.add_parser("syschange-capability"); p.add_argument("--capability-id", required=True)
+    p.add_argument("--outcome", required=True, choices=["succeeded", "skipped_with_reason"]); p.add_argument("--reason")
+    p.set_defaults(fn=cmd_syschange_capability)
+    p = sub.add_parser("syschange-launch"); p.add_argument("--change-id", required=True); p.add_argument("--git-sha", required=True)
+    p.add_argument("--remote-ahead-commits", type=int, default=0); p.add_argument("--major-cutover", action="store_true")
+    p.add_argument("--cutover-date"); p.add_argument("--backup-verified-sha", required=True); p.set_defaults(fn=cmd_syschange_launch)
+    p = sub.add_parser("syschange-first-run"); p.add_argument("--change-id", required=True)
+    p.add_argument("--observed-event-id", required=True); p.set_defaults(fn=cmd_syschange_first_run)
+    p = sub.add_parser("syschange-rollback"); p.add_argument("--change-id", required=True)
+    p.add_argument("--rollback-git-sha", required=True); p.add_argument("--reason", required=True)
+    p.set_defaults(fn=cmd_syschange_rollback)
+    p = sub.add_parser("sync-run"); p.add_argument("--run-id"); p.add_argument("--daily-todo-file"); p.add_argument("--weekly-quota-file")
+    p.set_defaults(fn=cmd_sync_run)
+    p = sub.add_parser("stuck-open"); p.add_argument("--stuck-id", required=True)
+    p.add_argument("--subject", required=True, choices=["math", "english", "computer", "chinese"])
+    p.add_argument("--title", required=True); p.add_argument("--kp-id"); p.add_argument("--detail"); p.set_defaults(fn=cmd_stuck_open)
+    p = sub.add_parser("stuck-show"); p.add_argument("--stuck-id", required=True); p.set_defaults(fn=cmd_stuck_show)
+    p = sub.add_parser("stuck-list"); p.set_defaults(fn=cmd_stuck_list)
+    p = sub.add_parser("stuck-triage"); p.add_argument("--stuck-id", required=True)
+    p.add_argument("--aging-action", choices=["split", "downgrade"]); p.set_defaults(fn=cmd_stuck_triage)
+    p = sub.add_parser("stuck-deep-dive"); p.add_argument("--stuck-id", required=True)
+    p.add_argument("--variant-right", type=int, choices=[0, 1], required=True)
+    p.add_argument("--variant-hint-level", type=int, required=True); p.add_argument("--variant-verdict", required=True)
+    p.add_argument("--retell-note", required=True); p.add_argument("--recheck-at", required=True)
+    p.add_argument("--half-done", action="store_true"); p.set_defaults(fn=cmd_stuck_deep_dive)
+    p = sub.add_parser("stuck-recheck-due"); p.add_argument("--stuck-id", required=True); p.set_defaults(fn=cmd_stuck_recheck_due)
+    p = sub.add_parser("stuck-recheck"); p.add_argument("--stuck-id", required=True); p.add_argument("--rating", type=int, required=True)
+    p.add_argument("--no-kp-override-reason"); p.set_defaults(fn=cmd_stuck_recheck)
     p = sub.add_parser("backup-verify"); p.set_defaults(fn=cmd_backup_verify)
     p = sub.add_parser("backup-offline-pack"); p.add_argument("--out", required=True); p.set_defaults(fn=cmd_backup_offline_pack)
+    p = sub.add_parser("outbox-drain"); p.set_defaults(fn=cmd_outbox_drain)
 
     args = ap.parse_args(argv)
     try:

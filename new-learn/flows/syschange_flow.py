@@ -20,7 +20,7 @@ import subprocess
 from pathlib import Path
 
 from core.events import EventRecord, EventStore
-from core.gate import SelfHealForbiddenError, TransitionGate
+from core.gate import GateRejectedError, SelfHealForbiddenError, TransitionGate
 from core.handoff import create_handoff
 from core.projections import rebuild_all
 from core.runtime import CONFIG_DIR, FLOWS_DIR, RuntimeContext
@@ -50,7 +50,7 @@ def scan_repo_hygiene(repo_dir: Path, *, max_file_bytes: int = 1_048_576) -> lis
     return violations
 
 
-def check_remote_not_ahead(repo_dir: Path, remote: str = "origin", branch: str = "rebuild") -> tuple[bool, int, str]:
+def check_remote_not_ahead(repo_dir: Path, remote: str = "origin", branch: str = "main") -> tuple[bool, int, str]:
     """Anti-overwrite guard: compare local HEAD vs remote ref; fails if remote has unmerged commits."""
     res = subprocess.run(
         ["git", "-C", str(repo_dir), "rev-list", "--count", f"HEAD..{remote}/{branch}"],
@@ -350,13 +350,24 @@ class SysChangeFlow:
         change_id: str,
         git_sha: str,
         remote_ahead_commits: int = 0,
+        repo_dir: Path | None = None,
+        remote: str = "origin",
+        branch: str = "main",
         is_major_cutover: bool = False,
         cutover_date: str | None = None,
         backup_verified_sha: str = "",
     ) -> EventRecord:
-        """X5 防覆盖发布与上线闸 (v1.2/v1.3: every declared capability attempted with result record)."""
-        if remote_ahead_commits > 0:
-            raise SysChangeError(f"X5 拒推：远端领先 {remote_ahead_commits} 个提交，禁止覆盖推送！")
+        """X5 防覆盖发布与上线闸 (v1.2/v1.3: every declared capability attempted with result record).
+
+        远端领先数优先实测：传 repo_dir 时真调 check_remote_not_ahead() 拿数
+        （覆盖调用方喂的 remote_ahead_commits）；不传时才沿用调用方喂的值
+        （兼容旧调用方/模拟脚本，默认 0）。
+        """
+        ahead = int(remote_ahead_commits)
+        if repo_dir is not None:
+            _ok, ahead, _detail = check_remote_not_ahead(Path(repo_dir), remote, branch)
+        if ahead > 0:
+            raise SysChangeError(f"X5 拒推：远端领先 {ahead} 个提交，禁止覆盖推送！")
 
         # v1.3 Revision Item 7: Mock-2 blackout window (2027-01-13/14)
         if is_major_cutover and cutover_date:
@@ -470,4 +481,14 @@ class SysChangeFlow:
             },
         )
         counts = rebuild_all(self.store.db_path, projections_db)
+        # 终态重开规则 (a)：卡已在 END 时 X6 -> X1 仍放行（syschange.json 声明
+        # reopen_from_end，gate 所有者定，2026-12-10）。证据不齐时直调会抛
+        # GateRejectedError——失败出声，不许静默跳过。
+        self.gate.try_advance(
+            flow_id="syschange",
+            entity_id=change_id,
+            card_id=self._card_id(change_id),
+            from_station="X6",
+            to_station="X1",
+        )
         return rec, counts

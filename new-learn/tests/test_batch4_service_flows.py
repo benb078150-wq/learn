@@ -6,11 +6,11 @@ Covers:
   active_binding hard rejection, M4 auto-routing (第11课 / 第6章), M5 usage + anti-redrawn episode,
   M6 14-day dormancy audit + 3-way disposition.
 - Flow 8 Sync (Y1-Y5): 00:00-07:00 quiet window -> Y5 skipped_window, Y2 <=8000B chunking & >8000B
-  single-line rejection, Y3 mechanical retry recovering from Notion fault + closing Problem 10
-  (both daily_todo & weekly_quota synced, unchanged SHA256 skipped), Y4 tamper detection refuses
-  auto-heal, Y5 escalation at 3 consecutive failures.
+  single-line rejection, Y3 payload-file delivery with mechanical retry recovering from a Notion
+  payload-file fault (both daily_todo & weekly_quota payload files written, unchanged SHA256
+  skipped), Y4 payload-file tamper detection refuses auto-heal, Y5 escalation at 3 consecutive failures.
 - Flow 9 Backup (B1-B5): SQLite Online Backup API + rolling keep 4, B2 rejects corrupted DB bytes,
-  B3 7-day offline vocab pack, B4 dual sandbox bare-repo push (learn-data & muse-backup) + ls-remote
+  B3 7-day offline vocab pack, B4 dual LOCAL bare-repo push (learn-data & muse-backup, NOT GitHub) + ls-remote
   SHA verification, B5 isolated temp-dir restore asserting replayed_hash == online_hash + synthetic
   probe 0 business pollution across all 19 tables.
 - Flow 10 Watch (D1-D6): 16-cron registry audit rejecting unregistered cron, conditional expected-event
@@ -133,6 +133,37 @@ class TestBatch4ServiceFlows(unittest.TestCase):
         )
         self.assertIn("mat_l11", self.materials.render_index_markdown())
 
+    def test_materials_routed_unused_marked_on_superseding_route(self) -> None:
+        # M5 produces material.routed_unused: a routing superseded by a new
+        # routing without any usage is marked unused (for M6 review) and the
+        # card returns M5->M4 so the new routing stamps a real M4->M5.
+        f = self.tmp / "ru_note.md"
+        f.write_text("# 未取用复盘材料\n", encoding="utf-8")
+        self.materials.m1_ingest_material(material_id="mat_ru", file_path=f, subject="math", now=self.day0)
+        self.materials.m2_quality_and_completeness_gate(
+            material_id="mat_ru", syllabus_checked=True, complete=True, role="active_binding", index_ref="P1", now=self.day0
+        )
+        self.materials.m3_bind_triggers(material_id="mat_ru", triggers={"kp_ids": ["kp_ru"]}, now=self.day0)
+        routed1 = self.materials.m4_route_for_context(session_id="ses_1", kp_ids=["kp_ru"], now=self.day0)
+        self.assertEqual([r["material_id"] for r in routed1], ["mat_ru"])
+        # No usage in ses_1. Routing again for ses_2 marks ses_1 unused.
+        routed2 = self.materials.m4_route_for_context(session_id="ses_2", kp_ids=["kp_ru"], now=self.day0 + timedelta(days=1))
+        self.assertEqual([r["material_id"] for r in routed2], ["mat_ru"])
+        unused = [ev for ev in self.store.iter_entity_events("materials", "mat_ru", include_synthetic=False, upcast=False)
+                  if ev.event_type == "material.routed_unused"]
+        self.assertEqual(len(unused), 1)
+        self.assertEqual(unused[0].payload["session_id"], "ses_1")
+        # Card is back out for ses_2 (M5); using it in ses_2 returns it to M4.
+        self.materials.m5_record_usage(material_id="mat_ru", session_id="ses_2", kp_id="kp_ru", now=self.day0 + timedelta(days=1))
+        # Guards: used routing cannot be marked unused; unknown session cannot;
+        # double-marking cannot.
+        with self.assertRaises(MaterialsFlowError):
+            self.materials.m5_mark_routed_unused(material_id="mat_ru", session_id="ses_2")
+        with self.assertRaises(MaterialsFlowError):
+            self.materials.m5_mark_routed_unused(material_id="mat_ru", session_id="ses_9")
+        with self.assertRaises(MaterialsFlowError):
+            self.materials.m5_mark_routed_unused(material_id="mat_ru", session_id="ses_1")
+
     def test_sync_flow_quiet_window_retry_notion_both_pages_and_y4_tamper(self) -> None:
         # Seed 1 business event & build projections
         self.store.append(
@@ -173,7 +204,7 @@ class TestBatch4ServiceFlows(unittest.TestCase):
         self.assertTrue(y4["verified"])
         self.sync.y5_stamp_result(run_id="sync_01", status="ok", now=self.day0)
 
-        # Y4 detects remote tamper and REFUSES to swallow error!
+        # Y4 detects payload-file tamper and REFUSES to swallow error!
         adapters.notion.write_page("weekly_quota", "TAMPERED_CONTENT")
         with self.assertRaises(SyncFlowError):
             self.sync.y4_mechanical_verify(
@@ -223,19 +254,19 @@ class TestBatch4ServiceFlows(unittest.TestCase):
         self.assertTrue(b5["hash_matched"])
         self.assertTrue(b5["synthetic_probe_passed"])
 
-    def test_watch_flow_16_crons_single_heartbeat_silence_sm_and_drill_rules(self) -> None:
+    def test_watch_flow_22_crons_single_heartbeat_silence_sm_and_drill_rules(self) -> None:
         sched_cfg = json.loads((CONFIG_DIR / "schedules.json").read_text(encoding="utf-8"))
-        all_16_ids = [s["id"] for s in sched_cfg["schedules"]]
-        self.assertEqual(len(all_16_ids), 16)
-        self.assertIn("weekly-muse-backup", all_16_ids)
+        all_22_ids = [s["id"] for s in sched_cfg["schedules"]]
+        self.assertEqual(len(all_22_ids), 22)
+        self.assertIn("weekly-muse-backup", all_22_ids)
 
         # D1 rejects unregistered cron!
         with self.assertRaises(WatchFlowError):
-            self.watch.d1_audit_and_probe(run_id="w_bad", observed_cron_ids=all_16_ids + ["rogue-unregistered-cron"], now=self.day0)
+            self.watch.d1_audit_and_probe(run_id="w_bad", observed_cron_ids=all_22_ids + ["rogue-unregistered-cron"], now=self.day0)
 
-        # D1 passes with all 16 crons + daily synthetic probe (0 leakage across all 19 business tables)
-        d1 = self.watch.d1_audit_and_probe(run_id="w_01", observed_cron_ids=all_16_ids, now=self.day0)
-        self.assertEqual(d1["registered_crons"], 16)
+        # D1 passes with all 22 crons + daily synthetic probe (0 leakage across all 19 business tables)
+        d1 = self.watch.d1_audit_and_probe(run_id="w_01", observed_cron_ids=all_22_ids, now=self.day0)
+        self.assertEqual(d1["registered_crons"], 22)
         self.assertTrue(d1["synthetic_probe_ok"])
         self.assertIn("exp_cond_fsrs_param_fit", d1["expected_report"]["skipped_condition_unmet"])
 

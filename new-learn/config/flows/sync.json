@@ -147,15 +147,15 @@
     },
     {
       "station_id": "Y3",
-      "name": "外部投递",
+      "name": "载荷文件层投递",
       "auto_heal": true,
       "poka_yoke_level": "control",
       "is_terminal": false,
-      "entry_condition": "Y2放行（若Notion远端哈希一致免重复推）",
+      "entry_condition": "Y2放行（若载荷文件哈希一致免重复写）",
       "actions": [
-        "仪表盘逐段调syncDashboardPart + syncDashboardCommit（沙箱指本地桩）",
-        "Notion推每日待办+若周定额哈希变化则自动推每周要做定额段（打通问题十最后一公里）",
-        "网络超时指数退避重试2次(10s->30s)或断点续推失败段"
+        "仪表盘快照写 data/dashboard_remote.json（载荷文件；沙箱指 stubs/dashboard_remote.json）",
+        "Notion 每日待办与每周要做定额段写 data/notion_payloads/ 下两页载荷文件（哈希一致的页免重复写）；真实空间/Notion 推送走 dashboard-sync/daily-todo-refresh cron 路线，本流不直连外部 API",
+        "Notion 载荷文件写失败（AdapterFaultError）重试 2 次；仍失败转 Y5 报警"
       ],
       "produces_events": [
         "sync.delivered"
@@ -165,12 +165,12 @@
       ],
       "exit_evidence": [
         {
-          "key": "remote_api_delivered",
+          "key": "payload_files_written",
           "kind": "verified",
           "required_event_type": "sync.delivered",
           "cross_checkable": false,
           "optional": false,
-          "description": "每段与远端API（或沙箱桩）返回成功",
+          "description": "仪表盘快照已写 dashboard_remote.json，两页 Notion 载荷已写 notion_payloads/（载荷文件层投递，不直连外部 API）",
           "predicate": {
             "op": "event_payload_match",
             "event_type": "sync.delivered",
@@ -207,15 +207,15 @@
     },
     {
       "station_id": "Y4",
-      "name": "机械核对验真",
+      "name": "载荷文件级核对",
       "auto_heal": false,
       "poka_yoke_level": "control",
       "is_terminal": false,
-      "entry_condition": "Y3投递完成",
+      "entry_condition": "Y3 载荷文件层投递完成",
       "actions": [
-        "调getDashboard拉回远端实时快照做全字段逐项机械比对（0 diff）",
-        "拉回Notion两页目标块核对远端SHA256==本地SHA256",
-        "严禁自愈吞错，严禁肉眼核对"
+        "重读 Y3 刚写的 dashboard_remote.json，比对 SHA 与快照 SHA 一致",
+        "重读 notion_payloads/ 两页载荷文件，核对 SHA256==预期 SHA256",
+        "核对的是本流刚写的载荷文件，不是外部空间/Notion；严禁自愈吞错，严禁肉眼核对"
       ],
       "produces_events": [
         "sync.verified",
@@ -226,12 +226,12 @@
       ],
       "exit_evidence": [
         {
-          "key": "mechanical_zero_diff",
+          "key": "payload_files_sha_matched",
           "kind": "verified",
           "required_event_type": "sync.verified",
           "cross_checkable": false,
           "optional": false,
-          "description": "仪表盘0 diff且Notion两页哈希100%一致",
+          "description": "载荷文件 SHA 全对上：dashboard_remote.json 与快照一致、notion_payloads/ 两页与预期一致（核的是本流刚写的载荷文件，不是外部空间）",
           "predicate": {
             "op": "event_payload_match",
             "event_type": "sync.verified",

@@ -561,6 +561,11 @@ class KPFlow:
                 evidence_kind="verified",
                 payload={"kp_id": kp_id, "judge_session_id": judge_session_id, "failed_rubrics": failed_keys},
             )
+            # Fail loops back to K4 through the gate (kp.json K5->K4 branch,
+            # evidence = blind_judge.failed); only then hand the stuck point off.
+            self.gate.try_advance(
+                flow_id="kp", entity_id=kp_id, card_id=self._card_id(kp_id), from_station="K5", to_station="K4"
+            )
             create_handoff(
                 self.store,
                 from_flow="kp",
@@ -683,11 +688,16 @@ class KPFlow:
         return {"kp_id": kp_id, "demoted": False, "next_station": "END"}
 
     def k7_archive(self, *, kp_id: str, reason: str, now: datetime | None = None) -> EventRecord:
-        """K7 归档冻结: only valid path into 已归档."""
+        """K7 归档冻结: only valid path into 已归档.
+
+        归档是状态冻结 overlay，不是学习流转，故不移卡：卡留在原学习站，
+        解冻后原地续学。旧 K7->END 过站调用已移除——卡从不在 K7（新 gate
+        会以站序错位拒掉），且 END 为终态、移过去解冻就回不来了。
+        """
         st = self._assert_not_archived(kp_id, "archive")
         cur = now or now_dt()
         aid = self._next_int_id("kp.archive_logged")
-        self.store.append(
+        rec, _ = self.store.append(
             flow_id="kp",
             entity_id=kp_id,
             card_id=self._card_id(kp_id),
@@ -712,9 +722,7 @@ class KPFlow:
             evidence_kind="verified",
             payload=updated,
         )
-        return self.gate.try_advance(
-            flow_id="kp", entity_id=kp_id, card_id=self._card_id(kp_id), from_station="K7", to_station="END"
-        )
+        return rec
 
     def k7_unarchive(self, *, kp_id: str, now: datetime | None = None) -> EventRecord:
         """K7 解冻: restores exact prev_status from archive_log."""

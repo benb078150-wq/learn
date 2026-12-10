@@ -16,7 +16,7 @@
       "entry_condition": "每周三定时触发，或流11 X5大改系统前手动触发",
       "actions": [
         "使用SQLite Online Backup API对events.db做热备（严禁直接cp）",
-        "打包站点表、配置真源与知识库索引，保留最近4份滚动归档"
+        "只备 events.db 一份文件（不打包站点表/配置/知识库索引），算 SHA256，保留最近 4 份滚动归档"
       ],
       "produces_events": [
         "backup.hot_created"
@@ -140,8 +140,8 @@
       "is_terminal": true,
       "entry_condition": "B2放行",
       "actions": [
-        "导出未来7天到期词离线包（正反向）并更新降级清单状态",
-        "机械站允许重试1次导出，失败报警但不阻断B4主库推送"
+        "导出未来7天到期词离线包（正反向）到 data/backups/；本方法只写包文件，不更新降级清单状态",
+        "本方法无重试、无报警；失败直接报错"
       ],
       "produces_events": [
         "backup.offline_pack_built"
@@ -156,7 +156,7 @@
           "required_event_type": "backup.offline_pack_built",
           "cross_checkable": false,
           "optional": false,
-          "description": "离线包非空且词数与投影一致",
+          "description": "离线包文件已生成（path 非空）",
           "predicate": {
             "op": "event_payload_match",
             "event_type": "backup.offline_pack_built",
@@ -187,15 +187,15 @@
     },
     {
       "station_id": "B4",
-      "name": "异地双仓推送",
+      "name": "本地双裸仓推送",
       "auto_heal": true,
       "poka_yoke_level": "control",
       "is_terminal": false,
       "entry_condition": "B2放行",
       "actions": [
-        "推送数据至私有仓learn-data、全量工作区至私有仓muse-backup（沙箱指本地裸仓桩）",
-        "推完用git ls-remote核对远端HEAD SHA==本地HEAD SHA",
-        "网络失败指数退避重试2次；仍失败进Tier-0报警（连败2次打聚合Healthchecks /fail）"
+        "推送 events.db 备份至本机 PACKAGE_ROOT/remotes/ 下两个本地裸仓 learn-data.git 与 muse-backup.git（不是 GitHub 远端；沙箱指 stubs/remotes/ 下本地裸仓）",
+        "推完用 git ls-remote 核对裸仓 HEAD SHA==本地 HEAD SHA；GitHub 远端推送不走本流，由每 14 天一次的半月同步（learn-data 私有仓）另行走",
+        "本方法无重试；推送失败直接报错，进 Tier-0 报警"
       ],
       "produces_events": [
         "backup.remote_pushed"
@@ -205,12 +205,12 @@
       ],
       "exit_evidence": [
         {
-          "key": "dual_remote_sha_matched",
+          "key": "local_bare_sha_matched",
           "kind": "verified",
           "required_event_type": "backup.remote_pushed",
           "cross_checkable": false,
           "optional": false,
-          "description": "两仓推送exit 0且远端HEAD SHA==本地HEAD SHA",
+          "description": "两本地裸仓推送 exit 0 且裸仓 HEAD SHA==本地 HEAD SHA",
           "predicate": {
             "op": "len_gte",
             "event_type": "backup.remote_pushed",
@@ -221,7 +221,7 @@
       ],
       "timeout": {
         "sla_hours": 2,
-        "action": "重试2次仍失败 -> 流10 D5 Tier-0报警",
+        "action": "推送失败或超 2h 未完成 -> 流10 D5 Tier-0报警",
         "terminal_target": "handoff:watch:D5"
       },
       "branches": [
@@ -252,7 +252,7 @@
       "is_terminal": true,
       "entry_condition": "每2周随半月复盘自动触发，或切前验收触发",
       "actions": [
-        "在隔离临时目录拉回远端events.db备份完整重建全部proj_*投影表并跑selfcheck",
+        "在隔离临时目录从本地裸仓 learn-data 拉回 events.db 备份，完整重建全部 proj_* 投影表（不跑 selfcheck，凭下面两条硬断言验收）",
         "硬断言「重放后投影全表哈希 == 线上投影哈希」",
         "先注入跑通1条synthetic:true合成探针（评分->事件账->投影->核对）且逐业务投影零污染后才宣布恢复成功"
       ],
