@@ -152,9 +152,12 @@ class SyncFlow:
             "daily_todo": hashlib.sha256(notion_payload["daily_todo"].encode("utf-8")).hexdigest(),
             "weekly_quota": hashlib.sha256(notion_payload["weekly_quota"].encode("utf-8")).hexdigest(),
         }
-        # Atomic staging under sandbox/data dir
-        parts_dir = self.ctx.data_dir / "dashboard_parts"
-        tmp_dir = self.ctx.data_dir / f".dashboard_parts_tmp_{run_id}"
+        # Atomic staging under sandbox/data dir.
+        # 根治 2026-12-10 碰撞：SyncFlow 切段用独立目录 data/sync_parts/，
+        # 不再与 dashboard_export_next.py 共用 data/dashboard_parts/
+        # （旧目录会被 Y2 的 rmtree+rename 清空导出段 p0..p4）。
+        parts_dir = self.ctx.data_dir / "sync_parts"
+        tmp_dir = self.ctx.data_dir / f".sync_parts_tmp_{run_id}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         for idx, body in enumerate(parts):
             (tmp_dir / f"part_{idx:03d}.txt").write_text(body, encoding="utf-8")
