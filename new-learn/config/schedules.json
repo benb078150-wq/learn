@@ -192,28 +192,6 @@
       "tier": 1
     },
     {
-      "id": "antigravity-delusional-watch",
-      "cron": "interval@20m",
-      "group": "non_study",
-      "owner_flow": "watch",
-      "owner_station": "D1",
-      "status": "active",
-      "max_age_hours": 26,
-      "tier": 2,
-      "note": "使命已结束待 Ben 定去留（2026-12-10 核：调度器侧仍为启用；停用/删除须 Ben 明说）。入册以防 D1 漏登记。"
-    },
-    {
-      "id": "antigravity-draft-watch",
-      "cron": "interval@20m",
-      "group": "non_study",
-      "owner_flow": "watch",
-      "owner_station": "D1",
-      "status": "active",
-      "max_age_hours": 26,
-      "tier": 2,
-      "note": "使命已结束待 Ben 定去留（2026-12-10 核：调度器侧仍为启用；停用/删除须 Ben 明说）。入册以防 D1 漏登记。"
-    },
-    {
       "id": "watch-duty-weekly",
       "cron": "30 7 * * 3",
       "group": "study",
