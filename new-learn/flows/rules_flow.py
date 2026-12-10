@@ -275,8 +275,15 @@ class RulesFlow:
                 evidence_kind="self_report",
                 payload={"proposal_id": proposal_id, "note": ben_note, "cross_checkable": False},
             )
-            # Record decision without bumping rule_version
-            return self.store.get_by_seq(self.store.count()), None
+            # Record decision without bumping rule_version; card really reaches END via Gate.
+            passed = self.gate.try_advance(
+                flow_id="rules",
+                entity_id=proposal_id,
+                card_id=self._card_id(proposal_id),
+                from_station="R4",
+                to_station="END",
+            )
+            return passed, None
 
         new_ver = self._next_rule_version()
         self.store.append(
@@ -406,5 +413,14 @@ class RulesFlow:
                 "proposal_id": proposal_id,
                 "remediation_action": f"规矩 {proposal_id} 连续 {consecutive_failures} 次探针破功，转半月复盘处置",
             },
+        )
+        # 终态重开规则 (a)：卡已在 END 时 R5 -> handoff:weekly:W5 仍放行（gate 所有者定，
+        # 2026-12-10）。证据不齐时直调会抛 GateRejectedError——失败出声，不许静默跳过。
+        self.gate.try_advance(
+            flow_id="rules",
+            entity_id=proposal_id,
+            card_id=self._card_id(proposal_id),
+            from_station="R5",
+            to_station="handoff:weekly:W5",
         )
         return rec

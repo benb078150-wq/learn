@@ -3,10 +3,15 @@
 - Y1 (auto_heal=True): Pure projection snapshot build (dashboard + Notion daily_todo & weekly_quota);
   00:00-07:00 quiet window branches to Y5 (`skipped_window`).
 - Y2 (auto_heal=True): Atomic <=8000B UTF-8 chunking (rejects single line >8000B) + Notion SHA256.
-- Y3 (auto_heal=True): Mechanical delivery with up to 2 retries on AdapterFaultError; delivers
-  dashboard parts + BOTH Notion `daily_todo` and `weekly_quota` (closes Problem 10 last mile!).
-- Y4 (auto_heal=False): Strict mechanical verification (0 diff on dashboard + 100% SHA256 match
-  on both Notion pages); NEVER swallows mismatch or falls back to eyeball check.
+- Y3 (auto_heal=True): Payload-file delivery (载荷文件层投递) with up to 2 retries on
+  AdapterFaultError; writes the dashboard snapshot to `data/dashboard_remote.json` and BOTH
+  Notion pages (`daily_todo`, `weekly_quota`) as payload files under `data/notion_payloads/`.
+  The real push to the 复习空间 / Notion goes through the dashboard-sync / daily-todo-refresh
+  cron route — this flow never calls an external API.
+- Y4 (auto_heal=False): Payload-file verification (载荷文件级核对): re-reads the payload files
+  Y3 just wrote (dashboard_remote.json SHA vs snapshot SHA; notion_payloads/*.json SHA vs
+  expected). It verifies the files this flow wrote, NOT the external space / Notion.
+  NEVER swallows mismatch or falls back to eyeball check.
 - Y5 (auto_heal=False): Stamps `sync.stamped` (ok/skipped_window/failed); escalates to watch.D5
   after 3 consecutive failures.
 """
@@ -30,7 +35,7 @@ MAX_PART_BYTES = 8000
 
 
 class SyncFlowError(RuntimeError):
-    """Raised when sync chunking, delivery, or mechanical verification fails."""
+    """Raised when sync chunking, payload-file delivery, or payload-file verification fails."""
 
 
 def split_into_parts(text: str, max_bytes: int = MAX_PART_BYTES) -> list[str]:
@@ -188,7 +193,10 @@ class SyncFlow:
         max_retries: int = 2,
         now: datetime | None = None,
     ) -> dict:
-        """Y3 外部投递 (auto_heal=True): mechanical retry <=2x; pushes dashboard + BOTH Notion pages."""
+        """Y3 载荷文件层投递 (auto_heal=True): mechanical retry <=2x; writes the dashboard snapshot
+        to dashboard_remote.json + BOTH Notion pages as payload files under notion_payloads/.
+        The real space/Notion push stays on the dashboard-sync/daily-todo-refresh cron route;
+        this flow makes no external API call."""
         cur = now or now_dt()
         # Step 6 接线（2026-12-09）：prod 投递 = 载荷文件层（仪表盘拼装文件写 data/，
         # Notion 两页走 NotionAdapter 的 payload 文件）；真实空间/Notion 推送仍走
@@ -263,7 +271,9 @@ class SyncFlow:
         expected_notion_hashes: dict[str, str],
         now: datetime | None = None,
     ) -> dict:
-        """Y4 机械核对验真 (auto_heal=False): ZERO diff dashboard + 100% SHA256 match on both Notion pages."""
+        """Y4 载荷文件级核对 (auto_heal=False): re-reads the payload files Y3 just wrote —
+        dashboard_remote.json SHA == snapshot SHA and both notion_payloads/*.json SHA == expected.
+        Verifies the files this flow wrote, not the external space/Notion; NEVER swallows mismatch."""
         cur = now or now_dt()
         diffs: list[str] = []
 
@@ -295,7 +305,7 @@ class SyncFlow:
                 ts=cur.isoformat(),
                 payload={"run_id": run_id, "diffs": diffs},
             )
-            raise SyncFlowError(f"Y4 机械核对不通过（禁止自愈吞错）: {diffs}")
+            raise SyncFlowError(f"Y4 载荷文件级核对不通过（禁止自愈吞错）: {diffs}")
 
         self.store.append(
             flow_id="sync",

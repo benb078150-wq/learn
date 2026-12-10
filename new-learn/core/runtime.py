@@ -41,6 +41,12 @@ class RuntimeContext:
         return self.env == "sandbox"
 
 
+FORBIDDEN_PROD_DATA_DIRS_IN_SANDBOX = (
+    "/workspace/learn-system/data",  # 旧活系统
+    "/workspace/learn-system-next/data",  # 新活系统（prod）
+)
+
+
 def _assert_sandbox_clean(data_dir: Path) -> None:
     for key in FORBIDDEN_PROD_ENV_IN_SANDBOX:
         val = os.environ.get(key, "").strip()
@@ -51,7 +57,7 @@ def _assert_sandbox_clean(data_dir: Path) -> None:
             )
             sys.exit(2)
     resolved = str(data_dir.resolve()).replace("\\", "/").lower()
-    if "/workspace/learn-system/data" in resolved:
+    if any(forbidden in resolved for forbidden in FORBIDDEN_PROD_DATA_DIRS_IN_SANDBOX):
         print(
             f"[严重失败] STUDY_ENV=sandbox 禁止指向活系统数据目录: {data_dir}",
             file=sys.stderr,

@@ -415,12 +415,26 @@
           "kind": "verified",
           "required_event_type": "syschange.first_run_verified",
           "cross_checkable": false,
-          "optional": false,
-          "description": "上线后首轮真实流转凭证通过且无新增警报",
+          "optional": true,
+          "description": "上线后首轮真实流转凭证通过且无新增警报；仅首跑通过分支有，回滚分支不提供",
           "predicate": {
             "op": "event_payload_match",
             "event_type": "syschange.first_run_verified",
             "field": "observed_event_id",
+            "cmp": "nonempty"
+          }
+        },
+        {
+          "key": "rollback_recorded",
+          "kind": "verified",
+          "required_event_type": "syschange.rolled_back",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "事件补偿回滚落盘，卡回 X1；与 first_live_run_clean 二选一",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "syschange.rolled_back",
+            "field": "rollback_git_sha",
             "cmp": "nonempty"
           }
         }
@@ -434,7 +448,8 @@
         {
           "when": "red_alert_rollback",
           "to": "X1",
-          "kind": "loop"
+          "kind": "loop",
+          "reopen_from_end": true
         },
         {
           "when": "first_run_green",

@@ -201,7 +201,7 @@
           "kind": "verified",
           "required_event_type": "material.triggers_bound",
           "cross_checkable": false,
-          "optional": false,
+          "optional": true,
           "description": "至少绑定1个有效触发器且索引投影刷新",
           "predicate": {
             "op": "any",
@@ -221,6 +221,21 @@
               }
             ]
           }
+        },
+        {
+          "key": "dormant_flagged_recorded",
+          "kind": "verified",
+          "required_event_type": "material.dormant_flagged",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "沉睡审计标记（闲置>=14天）",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.dormant_flagged",
+            "field": "idle_days",
+            "cmp": ">=",
+            "value": 14
+          }
         }
       ],
       "timeout": {
@@ -232,7 +247,20 @@
         {
           "when": "triggers_bound",
           "to": "M4",
-          "kind": "main"
+          "kind": "main",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "material.triggers_bound"
+          }
+        },
+        {
+          "when": "dormant_14d_audit",
+          "to": "M6",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "material.dormant_flagged"
+          }
         }
       ],
       "slo_reserved": {
@@ -269,7 +297,7 @@
           "kind": "verified",
           "required_event_type": "material.routed",
           "cross_checkable": false,
-          "optional": false,
+          "optional": true,
           "description": "路由交接事件带目标场次与KP落盘",
           "predicate": {
             "op": "all",
@@ -288,6 +316,21 @@
               }
             ]
           }
+        },
+        {
+          "key": "dormant_flagged_recorded",
+          "kind": "verified",
+          "required_event_type": "material.dormant_flagged",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "沉睡审计标记（闲置>=14天）",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.dormant_flagged",
+            "field": "idle_days",
+            "cmp": ">=",
+            "value": 14
+          }
         }
       ],
       "timeout": {
@@ -299,7 +342,20 @@
         {
           "when": "routed_to_target",
           "to": "M5",
-          "kind": "main"
+          "kind": "main",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "material.routed"
+          }
+        },
+        {
+          "when": "dormant_14d_audit",
+          "to": "M6",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "material.dormant_flagged"
+          }
         }
       ],
       "slo_reserved": {
@@ -336,7 +392,7 @@
           "kind": "verified",
           "required_event_type": "material.used",
           "cross_checkable": false,
-          "optional": false,
+          "optional": true,
           "description": "material.used落盘并刷新last_used_at与use_count",
           "predicate": {
             "op": "all",
@@ -355,6 +411,35 @@
               }
             ]
           }
+        },
+        {
+          "key": "dormant_flagged_recorded",
+          "kind": "verified",
+          "required_event_type": "material.dormant_flagged",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "沉睡审计标记（闲置>=14天）",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.dormant_flagged",
+            "field": "idle_days",
+            "cmp": ">=",
+            "value": 14
+          }
+        },
+        {
+          "key": "routed_unused_recorded",
+          "kind": "verified",
+          "required_event_type": "material.routed_unused",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "路由出去但当场未取用已记账（供复盘）",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "material.routed_unused",
+            "field": "session_id",
+            "cmp": "nonempty"
+          }
         }
       ],
       "timeout": {
@@ -366,12 +451,29 @@
         {
           "when": "reused_in_next_cycle",
           "to": "M4",
-          "kind": "loop"
+          "kind": "loop",
+          "predicate": {
+            "op": "any",
+            "predicates": [
+              {
+                "op": "event_exists",
+                "event_type": "material.used"
+              },
+              {
+                "op": "event_exists",
+                "event_type": "material.routed_unused"
+              }
+            ]
+          }
         },
         {
           "when": "dormant_14d_audit",
           "to": "M6",
-          "kind": "main"
+          "kind": "main",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "material.dormant_flagged"
+          }
         }
       ],
       "slo_reserved": {

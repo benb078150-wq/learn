@@ -56,6 +56,44 @@ class MaterialsFlow:
     def _card_id(self, material_id: str) -> str:
         return f"card_mat_{material_id}"
 
+    def _card_current_station(self, entity_id: str, card_id: str) -> str | None:
+        """该卡在该实体下的当前站：最近一条 station.passed 的去向；无记录返回 None。"""
+        cur: str | None = None
+        if not self.store.db_path.exists():
+            return None
+        for ev in self.store.iter_entity_events("materials", entity_id, include_synthetic=False, upcast=False):
+            if ev.event_type == "station.passed" and ev.card_id == card_id:
+                cur = ev.station_to or ev.station_from
+        return cur
+
+    def _latest_unused_routing_session(self, material_id: str, *, exclude_session_id: str | None = None) -> str | None:
+        """最近一次“路由出去但未取用”的场次：有 material.routed、无对应
+        material.used、且未记过 material.routed_unused。无则返回 None。
+
+        按路由顺序取最近一条；每轮 m4 取代时都会标记前一条（归纳成立），
+        故正常只会有一条待标记（老数据多条时只标最近一条，其余可从
+        事件账的 routed-without-used 推导）。
+        """
+        routed: list[str] = []
+        used: set[str] = set()
+        marked: set[str] = set()
+        if not self.store.db_path.exists():
+            return None
+        for ev in self.store.iter_entity_events("materials", material_id, include_synthetic=False, upcast=False):
+            sid = (ev.payload or {}).get("session_id")
+            if ev.event_type == "material.routed" and sid:
+                routed.append(sid)
+            elif ev.event_type == "material.used" and sid:
+                used.add(sid)
+            elif ev.event_type == "material.routed_unused" and sid:
+                marked.add(sid)
+        for sid in reversed(routed):
+            if sid == exclude_session_id:
+                continue
+            if sid not in used and sid not in marked:
+                return sid
+        return None
+
     def _load_materials_state(self) -> dict[str, dict]:
         mats: dict[str, dict] = {}
         if not self.store.db_path.exists():
@@ -300,6 +338,17 @@ class MaterialsFlow:
 
             if matched_by:
                 mid = m["material_id"]
+                # Superseded routing: the material was routed for an earlier
+                # session and never used there. Mark it routed_unused (M5
+                # action: "路由出去但当场未取用记routed_unused供复盘") and return
+                # the card M5->M4 first, so this new routing stamps a real
+                # M4->M5 transition instead of idempotent-replaying on M5.
+                # Only when the card is still waiting at M5; any other card
+                # position is left for this routing's own gate to judge loudly.
+                if self._card_current_station(mid, self._card_id(mid)) == "M5":
+                    prev = self._latest_unused_routing_session(mid, exclude_session_id=session_id)
+                    if prev is not None:
+                        self.m5_mark_routed_unused(material_id=mid, session_id=prev, now=cur)
                 self.store.append(
                     flow_id="materials",
                     entity_id=mid,
@@ -366,6 +415,70 @@ class MaterialsFlow:
             flow_id="materials", entity_id=material_id, card_id=self._card_id(material_id), from_station="M5", to_station="M4"
         )
 
+    def m5_mark_routed_unused(
+        self, *, material_id: str, session_id: str, now: datetime | None = None
+    ) -> EventRecord:
+        """M5 路由未取用记账：某场次路由出去的材料当场没被取用，记一笔供复盘。
+
+        只许标记最近一次路由（卡正在 M5 等取用证的那一次）：已取用的不能
+        记、已记过的不能重记、更早的路由（卡已属于后一次路由）不能记。
+        记完卡回 M4（待下次路由）；M6 复盘消费此事件。
+        """
+        mats = self._load_materials_state()
+        m = mats.get(material_id)
+        if m is None:
+            raise MaterialsFlowError(f"M5 拒收：未知材料 {material_id!r}")
+        if not (session_id or "").strip():
+            raise MaterialsFlowError("M5 拒收：记未取用必须指明 session_id")
+        routed_ev = None
+        used = False
+        marked = False
+        latest_routed: str | None = None
+        for ev in self.store.iter_entity_events("materials", material_id, include_synthetic=False, upcast=False):
+            sid = (ev.payload or {}).get("session_id")
+            if ev.event_type == "material.routed":
+                latest_routed = sid
+                if sid == session_id:
+                    routed_ev = ev
+            elif ev.event_type == "material.used" and sid == session_id:
+                used = True
+            elif ev.event_type == "material.routed_unused" and sid == session_id:
+                marked = True
+        if routed_ev is None:
+            raise MaterialsFlowError(f"M5 拒收 ({material_id})：未被路由给场次 {session_id!r}，无从记未取用")
+        if used:
+            raise MaterialsFlowError(f"M5 拒收 ({material_id})：场次 {session_id!r} 已取用，不能记未取用")
+        if marked:
+            raise MaterialsFlowError(f"M5 拒收 ({material_id})：场次 {session_id!r} 已记过未取用")
+        if latest_routed != session_id:
+            raise MaterialsFlowError(
+                f"M5 拒收 ({material_id})：只能标记最近一次路由（最近是场次 {latest_routed!r}，不是 {session_id!r}）"
+            )
+        if self._card_current_station(material_id, self._card_id(material_id)) != "M5":
+            raise MaterialsFlowError(f"M5 拒收 ({material_id})：卡不在 M5（不在等取用证的状态）")
+        cur = now or now_dt()
+        self.store.append(
+            flow_id="materials",
+            entity_id=material_id,
+            card_id=self._card_id(material_id),
+            event_type="material.routed_unused",
+            station_from="M5",
+            station_to="M4",
+            actor="script",
+            evidence_kind="verified",
+            ts=cur.isoformat(),
+            payload={
+                "material_id": material_id,
+                "session_id": session_id,
+                "matched_by": (routed_ev.payload or {}).get("matched_by", []),
+                "path": (routed_ev.payload or {}).get("path", m["path"]),
+                "index_ref": (routed_ev.payload or {}).get("index_ref", m.get("index_ref", "")),
+            },
+        )
+        return self.gate.try_advance(
+            flow_id="materials", entity_id=material_id, card_id=self._card_id(material_id), from_station="M5", to_station="M4"
+        )
+
     def m6_audit_dormant_materials(self, *, now: datetime | None = None, dormant_days: int = 14) -> list[dict]:
         """M6 沉睡审计: flags active_binding + complete materials with >=14d zero material.used."""
         cur = now or now_dt()
@@ -390,7 +503,38 @@ class MaterialsFlow:
                     ts=cur.isoformat(),
                     payload={"material_id": mid, "idle_days": round(idle_days, 1)},
                 )
-                dormant.append({"material_id": mid, "idle_days": round(idle_days, 1), "path": m["path"]})
+                # Audit moves the card to M6 (materials.json M3/M4/M5->M6 branches,
+                # evidence = material.dormant_flagged) so m6_dispose can stamp from
+                # M6. A rejected move is recorded per-material, not fatal to the
+                # whole audit. (Known edge: a triggerless material left an empty
+                # triggers_bound event by a failed M3; its M3->M6 predicate then
+                # evaluates that orphan and refuses — flagged but not moved.)
+                cur_station = self._card_current_station(mid, self._card_id(mid))
+                moved = False
+                move_note = ""
+                if cur_station in ("M3", "M4", "M5"):
+                    try:
+                        self.gate.try_advance(
+                            flow_id="materials", entity_id=mid, card_id=self._card_id(mid),
+                            from_station=cur_station, to_station="M6",
+                        )
+                        moved = True
+                    except GateRejectedError as exc:
+                        move_note = str(exc)[:120]
+                elif cur_station == "M6":
+                    moved = True
+                    move_note = "already at M6"
+                else:
+                    move_note = f"card at {cur_station}, no M6 branch"
+                dormant.append(
+                    {
+                        "material_id": mid,
+                        "idle_days": round(idle_days, 1),
+                        "path": m["path"],
+                        "card_moved": moved,
+                        "move_note": move_note,
+                    }
+                )
         return dormant
 
     def m6_dispose_dormant(self, *, material_id: str, choice: str, new_role: str | None = None, now: datetime | None = None) -> EventRecord:

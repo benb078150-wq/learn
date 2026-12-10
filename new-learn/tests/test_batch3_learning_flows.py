@@ -60,6 +60,13 @@ class TestBatch3LearningFlows(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def _card_station(self, flow: str, entity: str, card: str) -> str | None:
+        cur = None
+        for ev in self.store.iter_entity_events(flow, entity, include_synthetic=False, upcast=False):
+            if ev.event_type == "station.passed" and ev.card_id == card:
+                cur = ev.station_to or ev.station_from
+        return cur
+
     def test_vocab_flow_tiers_1_to_7_relearn_quality_nails_and_reverse_gate(self) -> None:
         # V1: tiers 1..7 all accepted as raw data; tier 0 or 8 rejected
         self.vocab.v1_ingest_word(word="until", tier=1, meaning="直到", now=self.day0)
@@ -81,6 +88,11 @@ class TestBatch3LearningFlows(unittest.TestCase):
             rev_new_candidates=["until", "culture", "obscure"],  # culture(tier2) & obscure(tier7) MUST be excluded!
         )
         self.assertEqual(q["new_rev"], ["until"])
+        # V2 fan-out gates each word's card out of V2 (per-direction entities)
+        self.assertEqual(
+            {(a["word"], a["direction"], a["to"]) for a in q["card_advances"]},
+            {("until", "fwd", "V3"), ("culture", "fwd", "V3"), ("until", "rev", "V7")},
+        )
 
         # V3 clue cap <=2
         with self.assertRaises(VocabFlowError):
@@ -115,22 +127,62 @@ class TestBatch3LearningFlows(unittest.TestCase):
         self.assertEqual(ev_v5.station_to, "V2")
 
         # Trigger V6 nails (2 more rating==1 -> total 3 rating==1)
+        # Production rhythm: each grading day starts with a V2 assembly, and a
+        # nail is worked (V6) before its grade so the card is back at V3.
+        def assemble(day: str, nails: list | None = None) -> dict:
+            return self.vocab.v2_assemble_daily_queue(
+                day=day, daily_new_quota=20, due_fwd_words=["until"], due_rev_words=[],
+                new_candidates=[], rev_new_candidates=[], nails_words=nails or [],
+            )
+
+        def nail_session() -> tuple:
+            return self.vocab.v6_nail_session_and_check_graduation(
+                word="until", root_breakdown="un+til", confusable_contrast="until vs till"
+            )
+
+        assemble("2026-12-10")
         self.vocab.v3_grade_forward(word="until", rating=1, now=self.day0 + timedelta(days=1))
+        ev_v4d1 = self.vocab.v4_complete_relearn(word="until", relearn_rating=3, now=self.day0 + timedelta(days=1))
+        self.assertEqual(ev_v4d1.station_to, "V2")
+        assemble("2026-12-11")
         _, res3 = self.vocab.v3_grade_forward(word="until", rating=1, now=self.day0 + timedelta(days=2))
         self.assertTrue(res3["is_nail"])
         self.assertEqual(res3["next_station"], "V6")
 
+        # V6 not yet graduated (no 3-streak): card returns V6->V3 for re-grading
+        ev_ng0, st_ng0 = nail_session()
+        self.assertIsNone(ev_ng0)
+        self.assertFalse(st_ng0["graduated"])
+        self.assertEqual(st_ng0["next_station"], "V3")
+
         # V6 exit requires consecutive 2x rating==3; rating 2 breaks streak!
+        assemble("2026-12-12", nails=["until"])
+        ev_ng1, st_ng1 = nail_session()
+        self.assertIsNone(ev_ng1)
+        self.assertEqual(st_ng1["next_station"], "V3")
         self.vocab.v3_grade_forward(word="until", rating=3, now=self.day0 + timedelta(days=3))
+        assemble("2026-12-13", nails=["until"])
+        ev_ng2, st_ng2 = nail_session()
+        self.assertIsNone(ev_ng2)
+        self.assertEqual(st_ng2["next_station"], "V3")
         self.vocab.v3_grade_forward(word="until", rating=2, now=self.day0 + timedelta(days=4))  # breaks streak!
         ev_not_grad, st_not = self.vocab.v6_nail_session_and_check_graduation(
             word="until", root_breakdown="un+til", confusable_contrast="until vs till"
         )
         self.assertIsNone(ev_not_grad)
         self.assertFalse(st_not["graduated"])
+        self.assertEqual(st_not["next_station"], "V3")
 
         # Two consecutive rating==3 graduates from V6 -> V2!
+        assemble("2026-12-14", nails=["until"])
+        ev_ng3, st_ng3 = nail_session()
+        self.assertIsNone(ev_ng3)
+        self.assertEqual(st_ng3["next_station"], "V3")
         self.vocab.v3_grade_forward(word="until", rating=3, now=self.day0 + timedelta(days=5))
+        assemble("2026-12-15", nails=["until"])
+        ev_ng4, st_ng4 = nail_session()
+        self.assertIsNone(ev_ng4)
+        self.assertEqual(st_ng4["next_station"], "V3")
         self.vocab.v3_grade_forward(word="until", rating=3, now=self.day0 + timedelta(days=6))
         ev_grad, st_grad = self.vocab.v6_nail_session_and_check_graduation(
             word="until", root_breakdown="un+til", confusable_contrast="until vs till"
@@ -226,6 +278,29 @@ class TestBatch3LearningFlows(unittest.TestCase):
         self.kp.k7_unarchive(kp_id="kp_lim", now=self.day0 + timedelta(days=7))
         self.assertEqual(self.kp.get_kp_state("kp_lim")["status"], "需复习")
 
+    def test_kp_blind_judge_fail_loops_back_to_k4(self) -> None:
+        # Drive a second KP to K5, then fail one rubric: K5->K4 through the gate
+        self.kp.k1_create_kp(kp_id="kp_fail", subject="math", title="换元积分法", now=self.day0)
+        self.kp.k2_pull_block_checklist(kp_id="kp_fail", items=["三角代换", "根式代换"], source="ledger")
+        self.kp.k3_activate_taught(kp_id="kp_fail", unchecked_count=0, now=self.day0)
+        self.kp.k4_log_attempt(kp_id="kp_fail", question="q1", answer="a1", result="right", hint_level=0, verdict="独立解出", now=self.day0)
+        r2 = self.kp.k4_log_attempt(kp_id="kp_fail", question="q2", answer="a2", result="right", hint_level=0, verdict="变式独立解出", now=self.day0 + timedelta(days=1))
+        self.assertTrue(r2["advanced_to_k5"])
+        fail = self.kp.k5_blind_judge(
+            kp_id="kp_fail",
+            judge_session_id="jg_fail_01",
+            judge_input_payload={"question": "q", "answer": "a"},
+            rubrics={"unprompted_recall": True, "explain_conditions": False, "independent_apply": True, "distinguish_confusables": True},
+            now=self.day0 + timedelta(days=2),
+        )
+        self.assertEqual(fail["outcome"], "failed")
+        self.assertFalse(fail["promoted"])
+        self.assertEqual(fail["failed_rubrics"], ["explain_conditions"])
+        self.assertEqual(self._card_station("kp", "kp_fail", "card_kp_kp_fail"), "K4")
+        # Back in practice: one more independent right attempt re-enters K5
+        r3 = self.kp.k4_log_attempt(kp_id="kp_fail", question="q3", answer="a3", result="right", hint_level=0, verdict="再次独立解出", now=self.day0 + timedelta(days=3))
+        self.assertTrue(r3["advanced_to_k5"])
+
     def test_stuck_flow_aging_10d_half_done_and_2d_delay_recheck(self) -> None:
         self.stuck.s1_ingest(stuck_id="stk_01", subject="math", title="分部积分相消", kp_id="kp_int", now=self.day0)
         # S2 >=10d requires split or downgrade
@@ -262,6 +337,27 @@ class TestBatch3LearningFlows(unittest.TestCase):
         self.assertTrue(self.stuck.s4_check_recheck_due(stuck_id="stk_01", now=self.day0 + timedelta(days=2))["due_now"])
         s5_ok = self.stuck.s5_delayed_recheck(stuck_id="stk_01", rating=3, now=self.day0 + timedelta(days=2))
         self.assertTrue(s5_ok["graduated"])
+
+    def test_stuck_recheck_fail_loops_back_to_s3(self) -> None:
+        # Drive a second stuck point to S5, then fail the delayed recheck:
+        # S5->S3 through the gate, and deep-dive works again from S3.
+        self.stuck.s1_ingest(stuck_id="stk_02", subject="math", title="洛必达误用", kp_id="kp_lim", now=self.day0)
+        self.stuck.s2_triage(stuck_id="stk_02", now=self.day0 + timedelta(days=1))
+        self.stuck.s3_complete_deep_dive(
+            stuck_id="stk_02", variant_attempt_right=True, variant_hint_level=0, variant_verdict="变式独立解出",
+            oral_retell_and_contrast_note="合书复述清且区分洛必达与等价无穷小", recheck_at="2026-12-11", now=self.day0,
+        )
+        self.assertTrue(self.stuck.s4_check_recheck_due(stuck_id="stk_02", now=self.day0 + timedelta(days=2))["due_now"])
+        fail = self.stuck.s5_delayed_recheck(stuck_id="stk_02", rating=2, now=self.day0 + timedelta(days=2))
+        self.assertFalse(fail["passed"])
+        self.assertEqual(fail["next_station"], "S3")
+        self.assertEqual(self._card_station("stuck", "stk_02", "card_stuck_stk_02"), "S3")
+        self.assertEqual(self.stuck.get_stuck_state("stk_02")["status"], "open")
+        redo = self.stuck.s3_complete_deep_dive(
+            stuck_id="stk_02", variant_attempt_right=True, variant_hint_level=0, variant_verdict="二次变式独立解出",
+            oral_retell_and_contrast_note="复述清且区分", recheck_at="2026-12-14", now=self.day0 + timedelta(days=2),
+        )
+        self.assertEqual(redo["next_station"], "S4")
 
     def test_session_flow_kills_problems_3_5_11_14_and_closing_self_eval(self) -> None:
         proto = self.tmp / "protocol.md"
@@ -314,6 +410,10 @@ class TestBatch3LearningFlows(unittest.TestCase):
 
         # Problem 5 + 1 + 11 check: log a rating==1 vocab word with no relearn & no enrich, and NO session/metric yet
         self.vocab.v1_ingest_word(word="warm", tier=1, meaning="温暖的", now=self.day0)
+        self.vocab.v2_assemble_daily_queue(
+            day="2026-12-09", daily_new_quota=20, due_fwd_words=["warm"], due_rev_words=[],
+            new_candidates=[], rev_new_candidates=[],
+        )
         self.vocab.v3_grade_forward(word="warm", rating=1, now=self.day0)
         with self.assertRaises(SessionFlowError) as cm:
             self.session.l5_closing_audit(session_id="ses_01", day="2026-12-09", now=self.day0)
@@ -357,7 +457,7 @@ class TestBatch3LearningFlows(unittest.TestCase):
         # W1 back-calculation + C6 14d forecast + calibration disabled (<200 pairs)
         w1 = self.weekly.w1_recompute_quota(
             day="2026-12-09",
-            exam_date="2027-04-18",
+            exam_date="2027-03-27",
             subject_states=[
                 {"subject": "math", "exam_weight": 100, "mastery_prob": 0.4, "sample_count": 30},
                 {"subject": "english", "exam_weight": 100, "mastery_prob": 0.65, "sample_count": 120},

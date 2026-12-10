@@ -249,7 +249,12 @@ class WeeklyFlow:
                 "handoff_ids": dispatched_handoffs,
             },
         )
-        to_st = "handoff:kp:K5" if forced_blind_kp else "W3"
+        to_st = "W3"
+        # NOTE: forced blind-judge is emitted as a handoff (create_handoff above),
+        # not a card move: the weekly card must continue W2->W3 or the week's
+        # W3/W4 chain strands (the card sat at handoff:kp:K5 and W3 refused it
+        # as a station mismatch). The JSON handoff:kp:K5 branch is therefore
+        # declared but not exercised by code.
         self.gate.try_advance(
             flow_id="weekly", entity_id=week_id, card_id=self._card_id(week_id), from_station="W2", to_station=to_st
         )

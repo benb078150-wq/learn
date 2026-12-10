@@ -5,9 +5,11 @@
 - B2 (auto_heal=False): `PRAGMA integrity_check == 'ok'` + exact row count & max(seq) match;
   immediately aborts on ANY corruption (never overwrites remote with corrupt DB).
 - B3 (auto_heal=True): Exports 7-day offline due vocab pack (fwd + rev) from projections.db.
-- B4 (auto_heal=True): Pushes to BOTH sandbox bare repos (`learn-data.git` & `muse-backup.git`)
-  and verifies `git ls-remote` HEAD SHA == local HEAD SHA (fixes Problem 9!).
-- B5 (auto_heal=False): Pulls backup into isolated temp dir, rebuilds ALL `proj_*` tables,
+- B4 (auto_heal=True): Pushes to BOTH LOCAL bare repos under `PACKAGE_ROOT/remotes/`
+  (`learn-data.git` & `muse-backup.git`) and verifies `git ls-remote` HEAD SHA == local HEAD
+  SHA. This is a local bare-repo push, NOT a GitHub remote push; the GitHub push is done
+  separately by the biweekly sync (learn-data private repo, every 14 days), not by this flow.
+- B5 (auto_heal=False): Pulls backup from the LOCAL bare repo learn-data into an isolated temp dir, rebuilds ALL `proj_*` tables,
   HARD ASSERTS `replayed_global_sha256 == online_global_sha256`, injects 1 `synthetic: true`
   end-to-end probe AND asserts `verify_synthetic_isolation() == []` across all 19 business tables
   BEFORE stamping `backup.restore_verified`!
@@ -195,11 +197,12 @@ class BackupFlow:
         return {"path": pack_path, "fwd_count": len(fwd_due), "rev_count": len(rev_due)}
 
     def b4_push_dual_sandbox_remotes(self, *, backup_id: str, backup_path: Path, now: datetime | None = None) -> dict:
-        """B4 异地双仓推送 (auto_heal=True): pushes to BOTH bare repos & verifies git ls-remote SHA.
+        """B4 本地双裸仓推送 (auto_heal=True): pushes to BOTH local bare repos under
+        PACKAGE_ROOT/remotes/ & verifies git ls-remote SHA.
 
         Step 6 接线（2026-12-09）：prod 的双仓 = 本地裸仓（PACKAGE_ROOT/remotes，
         GitRemoteAdapter prod 根），与 sandbox 同一代码路径；GitHub 远端推送不走本流，
-        由 weekly-backup / github-upload 连接器承担。
+        由每 14 天一次的半月同步（learn-data 私有仓）另行走，不在本流。
         """
         cur = now or now_dt()
         remotes_verified: dict[str, str] = {}
@@ -252,7 +255,7 @@ class BackupFlow:
         online_projections_db: Path,
         now: datetime | None = None,
     ) -> dict:
-        """B5 周期真恢复演练 (Mandatory Gate #8): pull from bare remote -> rebuild -> assert hash == online -> run synthetic probe -> assert 0 business pollution!
+        """B5 周期真恢复演练 (Mandatory Gate #8): pull from the local bare repo learn-data -> rebuild -> assert hash == online -> run synthetic probe -> assert 0 business pollution!
 
         Step 6 接线（2026-12-09）：prod 拉取源 = 本地裸仓 learn-data（B4 推送目标），只读 clone。
         """

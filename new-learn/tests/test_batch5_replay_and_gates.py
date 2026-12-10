@@ -36,9 +36,10 @@ class TestBatch5ReplayAndGates(unittest.TestCase):
         self.assertTrue(res["kp_level_threshold_rejected"])
         self.assertEqual(res["synthetic_isolation_violations"], [])
 
-    def test_all_8_mandatory_launch_gates(self) -> None:
+    def test_all_9_mandatory_launch_gates(self) -> None:
+        # 脚本已是 9 门（Gate 9 接线检查后加），旧名“8 门”与断言 8 均已过期。
         res = run_all_mandatory_gates()
-        self.assertEqual(res["mandatory_gates_count"], 8)
+        self.assertEqual(res["mandatory_gates_count"], 9)
         self.assertTrue(res["all_passed"], f"Mandatory gates failed: {res}")
 
     def test_e2e_live_rehearsal_legacy_vs_new_parity(self) -> None:

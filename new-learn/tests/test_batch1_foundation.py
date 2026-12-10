@@ -169,6 +169,41 @@ class TestBatch1Foundation(unittest.TestCase):
         self.assertEqual(passed.event_type, "station.passed")
         self.assertEqual(passed.station_to, "R2")
 
+        # Walk the card to R4 first (2026-12-10 当前站校验后，R4 直调须先走卡)
+        self.store.append(
+            flow_id="rules",
+            entity_id="rule_001",
+            card_id="card_rule_001",
+            event_type="rule.quality_reviewed",
+            actor="script",
+            evidence_kind="verified",
+            payload={"syllabus_in_scope": True, "conflict_check": "pass",
+                     "single_source_ok": True, "passed": True},
+        )
+        gate.try_advance(
+            flow_id="rules",
+            entity_id="rule_001",
+            card_id="card_rule_001",
+            from_station="R2",
+            to_station="R3",
+        )
+        self.store.append(
+            flow_id="rules",
+            entity_id="rule_001",
+            card_id="card_rule_001",
+            event_type="rule.compiled_and_verified",
+            actor="script",
+            evidence_kind="verified",
+            payload={"rule_count": 5, "section_hash": "abc123"},
+        )
+        gate.try_advance(
+            flow_id="rules",
+            entity_id="rule_001",
+            card_id="card_rule_001",
+            from_station="R3",
+            to_station="R4",
+        )
+
         # Self-report transition on R4 with Ben confirm (cross_checkable == False)
         self.store.append(
             flow_id="rules",

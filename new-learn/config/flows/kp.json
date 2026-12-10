@@ -257,7 +257,6 @@
       ],
       "produces_events": [
         "attempt.logged",
-        "mistake.logged",
         "kp.review_state_upserted",
         "handoff.created"
       ],
@@ -367,7 +366,7 @@
           "kind": "verified",
           "required_event_type": "blind_judge.passed",
           "cross_checkable": false,
-          "optional": false,
+          "optional": true,
           "description": "独立盲判回执含4条pass记录、judge_session_id及输入无即时自评断言",
           "predicate": {
             "op": "all",
@@ -398,6 +397,20 @@
               }
             ]
           }
+        },
+        {
+          "key": "blind_judge_failed_recorded",
+          "kind": "verified",
+          "required_event_type": "blind_judge.failed",
+          "cross_checkable": false,
+          "optional": true,
+          "description": "盲判未过回执含未过 rubric 清单",
+          "predicate": {
+            "op": "len_gte",
+            "event_type": "blind_judge.failed",
+            "field": "failed_rubrics",
+            "min_len": 1
+          }
         }
       ],
       "timeout": {
@@ -409,7 +422,11 @@
         {
           "when": "blind_judge_failed",
           "to": "K4",
-          "kind": "loop"
+          "kind": "loop",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "blind_judge.failed"
+          }
         },
         {
           "when": "blind_judge_passed",

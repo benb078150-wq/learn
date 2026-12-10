@@ -34,6 +34,54 @@ class TransitionGate:
         self.flows = load_all_flows(flows_dir)
         self._healers: dict[tuple[str, str], Callable] = {}
 
+    def _entry_stations(self, flow: dict) -> list[str]:
+        """该流允许新建卡的入口站：取 JSON 声明的 `entry_stations`。
+
+        多入口是声明行为（watch D1/D3/D4/D6、weekly W1/W2/W6、vocab V1/V2
+        各自用独立 card_id 从不同入口开新卡）；字段缺失时退回站表第一站。
+        """
+        entries = flow.get("entry_stations") or []
+        if entries:
+            return list(entries)
+        stations = flow.get("stations", [])
+        return [stations[0]["station_id"]] if stations else []
+
+    def _check_current_station(
+        self,
+        *,
+        flow_id: str,
+        card_id: str,
+        from_station: str,
+        to_station: str,
+        entry_stations: list[str],
+        current_station: str | None,
+        reopen_from_end: bool = False,
+    ) -> None:
+        """当前站校验：卡不存在只许从入口站新建；在站只许从当前站出发；
+        END 为终态，只许重开到两类去向——`handoff:*` 伪站（跨流路由），或流 JSON
+        里以 `reopen_from_end: true` 声明的重开站（如 X6→X1 回滚）。
+        """
+        if current_station is None:
+            if from_station not in entry_stations:
+                raise GateRejectedError(
+                    f"无卡新建被拒：{flow_id} 卡 {card_id} 尚无过站记录（新卡），"
+                    f"只能从入口站 {sorted(entry_stations)} 进入，调用想从 {from_station} 进入（-> {to_station}）"
+                )
+            return
+        if current_station == "END":
+            if to_station.startswith("handoff:") or reopen_from_end:
+                return
+            raise GateRejectedError(
+                f"卡已终结：{flow_id} 卡 {card_id} 已在 END（终态），任何再推进都被拒绝"
+                f"（调用想从 {from_station} -> {to_station}；终态只许重开到 handoff:* "
+                f"伪站或 JSON 声明的重开站）"
+            )
+        if current_station != from_station:
+            raise GateRejectedError(
+                f"站序错位：{flow_id} 卡 {card_id} 当前在 {current_station}，"
+                f"调用想从 {from_station} 出发（-> {to_station}）"
+            )
+
     def register_auto_healer(self, flow_id: str, station_id: str, fn: Callable) -> None:
         """Physically forbid registering self-healers on any auto_heal=false station."""
         if flow_id not in self.flows:
@@ -59,7 +107,7 @@ class TransitionGate:
             by_type.setdefault(ev.event_type, []).append(ev)
         return by_type
 
-    def try_advance(
+    def _validate_transition(
         self,
         *,
         flow_id: str,
@@ -69,9 +117,17 @@ class TransitionGate:
         to_station: str,
         provided_self_reports: dict[str, dict] | None = None,
         synthetic: bool = False,
-        source_tag: str = "gate",
-    ) -> EventRecord:
-        """Verify all exit_evidence & declarative JSON predicates and stamp `station.passed` (schema_ver=3)."""
+    ) -> dict:
+        """只读校验（`try_advance` 与 `precheck` 共享，同一输入同过同拒）。
+
+        顺序：流/站存在 → auto_heal 红线 → 分支声明 → 当前站校验 →
+        exit_evidence 凭证与 predicate → 分支 predicate。
+        当前站校验含两条例外：① 幂等重入——卡最新一枚戳记恰好是本次转移
+        （from->to）时跳过站序拒绝，仍跑完全部校验，通过后调用方不写新戳；
+        ② 终态重开——卡在 END 时只许去 `handoff:*` 伪站，或流 JSON 以
+        `reopen_from_end: true` 声明的重开站，其余一律拒绝。
+        全程不写事件、不改卡状态；不通过时抛 `GateRejectedError`。
+        """
         if flow_id not in self.flows:
             raise GateRejectedError(f"未知流: {flow_id}")
         flow = self.flows[flow_id]
@@ -88,6 +144,44 @@ class TransitionGate:
 
         ev_by_type = self._collect_entity_event_types(flow_id, entity_id, include_synthetic=synthetic)
         provided_self_reports = provided_self_reports or {}
+
+        # 当前站校验：只认 from，不认 to（伪站 handoff:* 与 END 只作去向，不影响本校验）。
+        # 卡当前站按卡查（与 proj_cards 同源同键）：同一卡的过站记录可能分属不同
+        # entity（如 vocab 的 `word:{w}` 与 `word:{w}:fwd`），只按 entity 查会漏戳记。
+        entry_stations = self._entry_stations(flow)
+        last_stamp = self.store.latest_card_station_passed(
+            flow_id, card_id, include_synthetic=synthetic
+        )
+        current_station = (
+            (last_stamp.station_to or last_stamp.station_from)
+            if last_stamp is not None
+            else None
+        )
+        # 幂等重入：卡最新一枚戳记恰好是本次转移（from->to）时，仍跑完全部校验
+        # （分支、凭证、predicate 一个不少），通过后不写新戳、返回已有戳记。
+        # 只认“最新戳记 == 本次转移”——卡在 to 站但不是经 from 走过来的
+        # （如词卡在 V2 却调 V5->V2），仍是站序错位，必须出声拒绝，不能静默放过。
+        # 自环（from == to，如 V5->V5）不走重入：每次循环迭代都是一次真实转移，必须落戳。
+        idempotent_replay = (
+            last_stamp is not None
+            and from_station != to_station
+            and last_stamp.station_from == from_station
+            and last_stamp.station_to == to_station
+        )
+        if not idempotent_replay:
+            reopen_from_end = any(
+                b.get("to") == to_station and bool(b.get("reopen_from_end"))
+                for b in matching_branches
+            )
+            self._check_current_station(
+                flow_id=flow_id,
+                card_id=card_id,
+                from_station=from_station,
+                to_station=to_station,
+                entry_stations=entry_stations,
+                current_station=current_station,
+                reopen_from_end=reopen_from_end,
+            )
 
         # Lazy cross-entity event loader (only invoked when a predicate needs it, e.g. no_open_linked_stuck)
         _all_events_cache: list[EventRecord] | None = None
@@ -223,6 +317,100 @@ class TransitionGate:
             raise GateRejectedError(
                 f"过站被拒 ({flow_id}.{from_station} -> {to_station})，{' | '.join(parts)}"
             )
+
+        return {
+            "flow": flow,
+            "station": st,
+            "entry_stations": entry_stations,
+            "current_station": current_station,
+            "evidence_refs": evidence_refs,
+            "predicates_evaluated": predicates_evaluated,
+            "pending_self_reports": pending_self_reports,
+            "used_self_report": used_self_report,
+            "any_cross_checkable": any_cross_checkable,
+            "idempotent_replay": idempotent_replay,
+            "existing_stamp": last_stamp if idempotent_replay else None,
+        }
+
+    def precheck(
+        self,
+        *,
+        flow_id: str,
+        entity_id: str,
+        card_id: str,
+        from_station: str,
+        to_station: str,
+        provided_self_reports: dict[str, dict] | None = None,
+        synthetic: bool = False,
+    ) -> dict:
+        """Dry-run：与 `try_advance` 跑完全相同的校验（分支声明、证据事件、
+        predicate、当前站），但不写 `station.passed`、不写自报证据事件、不改卡状态。
+
+        用途：流方法先 precheck、通过后再写证据事件、最后 try_advance——
+        这样 gate 拒绝时不会留下可复用的证据事件。
+        通过返回校验摘要（含 `idempotent_replay`：卡已在目标站时为 True，
+        此时 `try_advance` 也不会写新戳）；不通过与 `try_advance` 一样抛 `GateRejectedError`。
+        """
+        ctx = self._validate_transition(
+            flow_id=flow_id,
+            entity_id=entity_id,
+            card_id=card_id,
+            from_station=from_station,
+            to_station=to_station,
+            provided_self_reports=provided_self_reports,
+            synthetic=synthetic,
+        )
+        return {
+            "allowed": True,
+            "flow_id": flow_id,
+            "entity_id": entity_id,
+            "card_id": card_id,
+            "from_station": from_station,
+            "to_station": to_station,
+            "current_station": ctx["current_station"],
+            "entry_stations": ctx["entry_stations"],
+            "evidence_refs": ctx["evidence_refs"],
+            "predicates_evaluated": ctx["predicates_evaluated"],
+            "pending_self_reports": [req["key"] for req, _ in ctx["pending_self_reports"]],
+            "idempotent_replay": ctx["idempotent_replay"],
+            "existing_stamp_id": (
+                ctx["existing_stamp"].event_id if ctx["existing_stamp"] is not None else None
+            ),
+        }
+
+    def try_advance(
+        self,
+        *,
+        flow_id: str,
+        entity_id: str,
+        card_id: str,
+        from_station: str,
+        to_station: str,
+        provided_self_reports: dict[str, dict] | None = None,
+        synthetic: bool = False,
+        source_tag: str = "gate",
+    ) -> EventRecord:
+        """Verify all exit_evidence & declarative JSON predicates and stamp `station.passed` (schema_ver=3).
+
+        幂等重入：卡最新一枚戳记恰好是本次转移时，校验照常跑，通过后不写新戳、返回已有戳记。
+        """
+        ctx = self._validate_transition(
+            flow_id=flow_id,
+            entity_id=entity_id,
+            card_id=card_id,
+            from_station=from_station,
+            to_station=to_station,
+            provided_self_reports=provided_self_reports,
+            synthetic=synthetic,
+        )
+        if ctx["idempotent_replay"]:
+            return ctx["existing_stamp"]
+        st = ctx["station"]
+        evidence_refs = ctx["evidence_refs"]
+        predicates_evaluated = ctx["predicates_evaluated"]
+        pending_self_reports = ctx["pending_self_reports"]
+        used_self_report = ctx["used_self_report"]
+        any_cross_checkable = ctx["any_cross_checkable"]
 
         # Pass 2: persist newly supplied self-report evidence events only after all checks passed
         for req, sr in pending_self_reports:

@@ -8,6 +8,11 @@ Enforces v1.3 prompt & watch specifications:
 - If-then phrase style (implementation intention).
 - Expected events: splits `unconditional_periodic` vs `conditional_triggered`; NEVER marks
   absent when trigger condition is unmet; supports tightened first-7-days grace period.
+  Cold-start rule (2026-12-10): an unconditional event type NEVER seen is NOT missing
+  until its first full period+grace has elapsed since the switch
+  (`config/runtime.json` switch_record.switched_at) — a biweekly review cannot be
+  "missing" one day after the switch. Such items are reported as `not_yet_due`,
+  never as `missing`.
 """
 from __future__ import annotations
 
@@ -29,6 +34,20 @@ def _parse_iso(ts: str) -> datetime:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=TZ_SHANGHAI)
     return dt.astimezone(TZ_SHANGHAI)
+
+
+def switch_time() -> datetime | None:
+    """新系统切换点（config/runtime.json switch_record.switched_at）；读不到返回 None。
+
+    冷启动判据的锚点：D3/W4/W5/D6 这类新流在旧系统里不存在，其首个截止期
+    从切换点起算，不从迁移来的旧事件账起算。
+    """
+    try:
+        cfg = json.loads((CONFIG_DIR / "runtime.json").read_text(encoding="utf-8"))
+        raw = (cfg.get("switch_record") or {}).get("switched_at")
+        return _parse_iso(raw) if raw else None
+    except Exception:
+        return None
 
 
 def is_valid_if_then_prompt(text: str) -> bool:
@@ -119,6 +138,8 @@ def check_expected_events(
     missing: list[dict] = []
     skipped_unmet: list[str] = []
     healthy: list[str] = []
+    not_yet_due: list[dict] = []
+    switched_at = switch_time()
 
     for item in cfg.get("expected_events", []):
         eid = item["id"]
@@ -134,6 +155,21 @@ def check_expected_events(
         last_ts = latest_by_type.get(etype)
 
         if last_ts is None:
+            # 从未出现过：只有在切换点起已满一个完整周期+宽限，才算缺席；
+            # 否则是首个截止期还没到（冷启动），记 not_yet_due，不报 missing。
+            if switched_at is not None:
+                age_since_switch_h = round((cur_now - switched_at).total_seconds() / 3600.0, 2)
+                if age_since_switch_h < max_age_h:
+                    not_yet_due.append(
+                        {
+                            "id": eid,
+                            "event_type": etype,
+                            "producer": f"{item['producer_flow']}.{item['producer_station']}",
+                            "age_since_switch_hours": age_since_switch_h,
+                            "first_due_in_hours": round(max_age_h - age_since_switch_h, 2),
+                        }
+                    )
+                    continue
             age_h = None
             is_missing = True
         else:
@@ -159,6 +195,7 @@ def check_expected_events(
         "first_7_days": first_7_days,
         "healthy_count": len(healthy),
         "skipped_condition_unmet": skipped_unmet,
+        "not_yet_due": not_yet_due,
         "missing": missing,
         "all_ok": len(missing) == 0,
     }
@@ -271,22 +308,9 @@ def sweep_cards_and_handoffs(
         finally:
             con.close()
 
-    store.append(
-        flow_id="watch",
-        entity_id="watch_sweep",
-        card_id="card_watch_d2",
-        event_type="watch.swept",
-        station_from="D2",
-        station_to="D2",
-        actor="clock",
-        evidence_kind="verified",
-        payload={
-            "wip_snapshot": wip_metrics,
-            "overdue_card_count": len(overdue_cards),
-            "overdue_handoff_count": len(overdue_handoffs),
-            "prompts_sent_today": sent_counter,
-        },
-    )
+    # NOTE: watch.swept is written exactly once, by the caller (flows/watch_flow.py
+    # d2_sweep_wip_and_timeouts), which owns the run_id evidence the D2 gate checks.
+    # This helper must NOT write it too (was double-writing: one here, one in the flow).
     return {
         "wip_metrics": wip_metrics,
         "overdue_cards": overdue_cards,

@@ -84,6 +84,14 @@ class WatchFlow:
         unregistered = sorted(set(observed_cron_ids) - registered_ids)
         if unregistered:
             raise WatchFlowError(f"D1 拒放行：发现未入册的定时任务（补齐问题九防漏登记）: {unregistered}")
+        # 反向核对（2026-12-10 新增，只报告不拒放行）：在册 active 但调度器侧
+        # 没出现的任务（被悄悄删了/停了）。已过 one_shot_date 的一次性任务豁免。
+        active_registered = {s["id"] for s in sched_cfg.get("schedules", []) if s.get("status") == "active"}
+        today_str = cur.strftime("%Y-%m-%d")
+        for s in sched_cfg.get("schedules", []):
+            if s.get("status") == "active" and s.get("one_shot_date") and s["one_shot_date"] < today_str:
+                active_registered.discard(s["id"])
+        registered_but_not_observed = sorted(active_registered - set(observed_cron_ids))
 
         exp_report = check_expected_events(
             self.store,
@@ -157,6 +165,7 @@ class WatchFlow:
                 "run_id": run_id,
                 "registered_crons": len(registered_ids),
                 "unregistered_crons": 0,
+                "registered_but_not_observed": registered_but_not_observed,
                 "missing_expected_count": len(exp_report["missing"]),
                 "skipped_condition_unmet": exp_report["skipped_condition_unmet"],
                 "synthetic_probe_ok": probe_ok,
@@ -169,6 +178,7 @@ class WatchFlow:
         return {
             "run_id": run_id,
             "registered_crons": len(registered_ids),
+            "registered_but_not_observed": registered_but_not_observed,
             "expected_report": exp_report,
             "synthetic_probe_ok": probe_ok,
             "next_station": to_st,

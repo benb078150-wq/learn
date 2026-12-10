@@ -116,6 +116,12 @@ def run_simulation(*, work_dir: Path, seed: int = 20261209) -> dict:
                 session.l1_open_session(
                     session_id=sid, session_type="vocab", protocol_file=proto, expected_protocol_sha256=proto_sha, now=cur
                 )
+                # 生产节律：每天先 V2 装配（fan-out 把词卡送出 V2），再评级。
+                # 2026-12-10 当前站校验后，不装配则 V3 直调以站序错位被拒。
+                vocab.v2_assemble_daily_queue(
+                    day=d_str, daily_new_quota=20, due_fwd_words=["until"], due_rev_words=[],
+                    new_candidates=[], rev_new_candidates=[],
+                )
                 vocab.v3_grade_forward(word="until", rating=3, now=cur)
                 session.l3_record_units(session_id=sid, grid_entries=[{"grid": "grid5", "minutes": 15.0}], now=cur)
                 session.l4_prefill_and_log_closing(

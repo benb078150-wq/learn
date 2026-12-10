@@ -109,11 +109,25 @@
           "kind": "verified",
           "required_event_type": "vocab.queue_locked",
           "cross_checkable": false,
-          "optional": false,
+          "optional": true,
           "description": "锁定事件落盘、互斥无双计、新词数<=min(quota,valve)",
           "predicate": {
             "op": "event_payload_match",
             "event_type": "vocab.queue_locked",
+            "field": "date",
+            "cmp": "nonempty"
+          }
+        },
+        {
+          "key": "word_picked_for_today",
+          "kind": "verified",
+          "required_event_type": "vocab.today_pick_recorded",
+          "cross_checkable": false,
+          "optional": false,
+          "description": "该词当日已锁定进队列（due/new/rev_due/rev_new/nail 任一 pick，逐词过站凭证）",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.today_pick_recorded",
             "field": "date",
             "cmp": "nonempty"
           }
@@ -208,13 +222,25 @@
           "to": "V6",
           "kind": "branch",
           "predicate": {
-            "op": "count_since_last_reset",
-            "event_type": "vocab.graded",
-            "field": "review_rating",
-            "count_value": 1,
-            "reset_value": 3,
-            "reset_consecutive": 2,
-            "min_count": 3
+            "op": "any",
+            "predicates": [
+              {
+                "op": "count_since_last_reset",
+                "event_type": "vocab.graded",
+                "field": "review_rating",
+                "count_value": 1,
+                "reset_value": 3,
+                "reset_consecutive": 2,
+                "min_count": 3
+              },
+              {
+                "op": "consecutive_tail_count",
+                "event_type": "vocab.graded",
+                "field": "review_rating",
+                "value": 3,
+                "min_count": 2
+              }
+            ]
           }
         },
         {
@@ -476,21 +502,6 @@
               }
             ]
           }
-        },
-        {
-          "key": "double_bare_pass",
-          "kind": "verified",
-          "required_event_type": "vocab.graded",
-          "cross_checkable": false,
-          "optional": false,
-          "description": "连续两次无提示裸答评3（中途评1/2清零连胜）",
-          "predicate": {
-            "op": "consecutive_tail_count",
-            "event_type": "vocab.graded",
-            "field": "review_rating",
-            "value": 3,
-            "min_count": 2
-          }
         }
       ],
       "timeout": {
@@ -515,6 +526,15 @@
           "when": "else",
           "to": "V6",
           "kind": "loop"
+        },
+        {
+          "when": "session_done_not_graduated_return_to_grading",
+          "to": "V3",
+          "kind": "loop",
+          "predicate": {
+            "op": "event_exists",
+            "event_type": "vocab.nail_session_logged"
+          }
         }
       ],
       "slo_reserved": {
@@ -592,13 +612,25 @@
           "to": "V6",
           "kind": "branch",
           "predicate": {
-            "op": "count_since_last_reset",
-            "event_type": "vocab.graded",
-            "field": "review_rating",
-            "count_value": 1,
-            "reset_value": 3,
-            "reset_consecutive": 2,
-            "min_count": 3
+            "op": "any",
+            "predicates": [
+              {
+                "op": "count_since_last_reset",
+                "event_type": "vocab.graded",
+                "field": "review_rating",
+                "count_value": 1,
+                "reset_value": 3,
+                "reset_consecutive": 2,
+                "min_count": 3
+              },
+              {
+                "op": "consecutive_tail_count",
+                "event_type": "vocab.graded",
+                "field": "review_rating",
+                "value": 3,
+                "min_count": 2
+              }
+            ]
           }
         },
         {

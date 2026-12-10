@@ -44,6 +44,16 @@ class StuckFlow:
     def _card_id(self, stuck_id: str) -> str:
         return f"card_stuck_{stuck_id}"
 
+    def _card_current_station(self, entity_id: str, card_id: str) -> str | None:
+        """该卡在该实体下的当前站：最近一条 station.passed 的去向；无记录返回 None。"""
+        cur: str | None = None
+        if not self.store.db_path.exists():
+            return None
+        for ev in self.store.iter_entity_events("stuck", entity_id, include_synthetic=False, upcast=False):
+            if ev.event_type == "station.passed" and ev.card_id == card_id:
+                cur = ev.station_to or ev.station_from
+        return cur
+
     def get_stuck_state(self, stuck_id: str) -> dict | None:
         st: dict | None = None
         if not self.store.db_path.exists():
@@ -313,6 +323,13 @@ class StuckFlow:
         days_since_created = (cur.date() - _parse_date(st["created_at"])).days
 
         if rating < 3:
+            # Guard BEFORE any write: the fail path clears recheck_at, so a
+            # gate rejection after writing would strand the point (status open,
+            # recheck_at lost, card still at S4). Refuse early, write nothing.
+            if self._card_current_station(stuck_id, self._card_id(stuck_id)) != "S5":
+                raise StuckFlowError(
+                    f"S5 拒收：卡点 {stuck_id} 当前不在 S5（复验未到期，先等 S4 到期）"
+                )
             self.store.append(
                 flow_id="stuck",
                 entity_id=stuck_id,
@@ -338,6 +355,14 @@ class StuckFlow:
                 evidence_kind="verified",
                 payload=updated,
             )
+            # Fail loops back to S3 through the gate (stuck.json S5->S3 branch,
+            # evidence = stuck.recheck_failed); rejection surfaces as StuckFlowError.
+            try:
+                self.gate.try_advance(
+                    flow_id="stuck", entity_id=stuck_id, card_id=self._card_id(stuck_id), from_station="S5", to_station="S3"
+                )
+            except GateRejectedError as exc:
+                raise StuckFlowError(f"S5 复验失败回 S3 被拒 ({stuck_id})：{exc}") from exc
             return {"stuck_id": stuck_id, "passed": False, "next_station": "S3"}
 
         if not st.get("kp_id") and not (no_kp_override_reason or "").strip():

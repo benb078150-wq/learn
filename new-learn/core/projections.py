@@ -722,6 +722,107 @@ def _apply_event(con: sqlite3.Connection, ev: EventRecord) -> None:
             "INSERT OR REPLACE INTO proj_material_uses (use_id, material_id, session_id, kp_id, ts) VALUES (?, ?, ?, ?, ?)",
             (ev.event_id, p["material_id"], p.get("session_id") or "", p.get("kp_id") or "", ev.ts),
         )
+    elif et == "owe.recorded":
+        # proj_owes: single driving event. No owe-cleared/expired event exists
+        # anywhere in the codebase; expiry is enforced by the reader
+        # (ops brief filters `expires_at > now`). `substep` has no event
+        # field and stays ''.
+        con.execute(
+            """
+            INSERT OR REPLACE INTO proj_owes
+              (owe_key, day, check_name, reason, note, substep, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                p["owe_key"],
+                p["day"],
+                p["check_name"],
+                p["reason"],
+                p.get("note") or "",
+                p.get("substep") or "",
+                p["expires_at"],
+            ),
+        )
+    elif et in ("session.opened", "session.closed_audit") and p.get("rest_or_power_save"):
+        # proj_rest_days: NO dedicated rest-day marking event exists in the
+        # codebase (no `rest_day.marked` producer). The only rest signals in
+        # the event log are the session rest flags, so the projection derives
+        # from them: L1 `session.opened` with rest_or_power_save="rest" /
+        # "power_save", and L5 `session.closed_audit` with
+        # rest_or_power_save=True (`ops session-close-check --rest`).
+        # `weekly.stage_switched` pause/rest windows are NOT duplicated here:
+        # evaluators already read those directly from events.db.
+        mode = str(p.get("rest_or_power_save"))
+        con.execute(
+            "INSERT OR REPLACE INTO proj_rest_days (day, note, marked_at) VALUES (?, ?, ?)",
+            (p.get("day") or ev.ts[:10], f"rest_or_power_save={mode}", ev.ts),
+        )
+    elif et == "kp.checklist_pulled":
+        # proj_checklists: driven by K2 `kp.checklist_pulled` (+ K3 deferral
+        # below). SCHEMA MISMATCH (kept, not silently renamed): the table's
+        # PK column is named `filename` but no checklist event carries a
+        # filename and no code reads this table; the row key is the kp_id.
+        # `subject` is looked up from proj_kps when already projected,
+        # else ''. A fresh pull resets the deferral state.
+        items = [str(x) for x in (p.get("items") or [])]
+        subj_row = con.execute("SELECT subject FROM proj_kps WHERE kp_id = ?", (p["kp_id"],)).fetchone()
+        con.execute(
+            """
+            INSERT OR REPLACE INTO proj_checklists
+              (filename, day, subject, kps_json, total, unchecked,
+               defer_until, defer_count, defer_choice)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, 0, NULL)
+            """,
+            (
+                p["kp_id"],
+                ev.ts[:10],
+                subj_row[0] if subj_row else "",
+                json.dumps([p["kp_id"]], ensure_ascii=False),
+                len(items),
+                len(items),
+            ),
+        )
+    elif et == "kp.checklist_deferred":
+        # K3 deferral: update the pulled row; insert a stub row if the pull
+        # event is absent (defensive — replay order normally guarantees it).
+        cur = con.execute(
+            "SELECT total FROM proj_checklists WHERE filename = ?", (p["kp_id"],)
+        ).fetchone()
+        if cur is None:
+            unc = int(p.get("unchecked_count") or 0)
+            con.execute(
+                """
+                INSERT INTO proj_checklists
+                  (filename, day, subject, kps_json, total, unchecked,
+                   defer_until, defer_count, defer_choice)
+                VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    p["kp_id"],
+                    ev.ts[:10],
+                    json.dumps([p["kp_id"]], ensure_ascii=False),
+                    unc,
+                    unc,
+                    p.get("defer_until"),
+                    int(p.get("defer_count") or 0),
+                    p.get("defer_choice"),
+                ),
+            )
+        else:
+            con.execute(
+                """
+                UPDATE proj_checklists
+                   SET unchecked = ?, defer_until = ?, defer_count = ?, defer_choice = ?
+                 WHERE filename = ?
+                """,
+                (
+                    int(p.get("unchecked_count") or 0),
+                    p.get("defer_until"),
+                    int(p.get("defer_count") or 0),
+                    p.get("defer_choice"),
+                    p["kp_id"],
+                ),
+            )
     elif et == "calibration.delta_recorded":
         con.execute(
             """
