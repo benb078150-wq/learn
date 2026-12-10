@@ -223,10 +223,18 @@ class TestEvaluatorsAndOpsWiring(unittest.TestCase):
 
     def test_ops_watch_audit_missing_expected_event_triggers_fail_ping_and_exit_1(self) -> None:
         """Mandatory Batch 1 acceptance test: artificially missing expected event MUST send ok=False (POST /fail) & exit 1!"""
-        # Seed only 1 event so all unconditional expected events (e.g., sync.stamped, backup.remote_pushed) are missing!
+        # Seed only 1 business event + 1 STALE sync.stamped, so the sync expected event is genuinely missing:
+        # 2026-12-10 sync cadence is twice-daily (period 12h, first-7d max age 16h), so a stamp from
+        # 2026-12-09 00:00 is >16h old at any run time on/after 2026-12-10 and must fail deterministically
+        # (absence alone is NOT missing inside the cold-start window).
         self.store.append(
             flow_id="vocab", entity_id="word:seed", card_id="card_seed", event_type="vocab.word_upserted",
             actor="script", evidence_kind="verified", payload={"word": "seed", "tier": 1, "meaning": "种子"},
+        )
+        self.store.append(
+            flow_id="sync", entity_id="sync_stale", card_id="card_sync_stale", event_type="sync.stamped",
+            actor="script", evidence_kind="verified", ts="2026-12-09T00:00:00+08:00",
+            payload={"status": "ok"},
         )
         rebuild_all(self.events_db, self.proj_db)
 

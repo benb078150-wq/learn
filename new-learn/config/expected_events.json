@@ -15,11 +15,11 @@
       "consumer_flow": "watch",
       "consumer_station": "D1",
       "category": "unconditional_periodic",
-      "trigger_condition": "always (07:00-23:59每小时；00:00-07:00合法静默窗留skipped_window戳)",
-      "period_hours": 1,
+      "trigger_condition": "always (06:00与19:00各一次；00:00-06:00合法静默窗留skipped_window戳)",
+      "period_hours": 12,
       "grace_hours": 9,
       "first_7d_grace_hours": 4,
-      "cadence_note": "仪表盘每小时同步与Notion每日刷新统一由Y5留戳"
+      "cadence_note": "仪表盘一日两次同步（06:00/19:00）与Notion每日刷新统一由Y5留戳；2026-12-10 由每小时改为一日两次（省 token，Ben 批），id 沿用旧名防断链"
     },
     {
       "id": "exp_daily_closing_audit",
