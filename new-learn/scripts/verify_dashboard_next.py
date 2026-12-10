@@ -6,7 +6,7 @@
 本地导出默认读新系统 data/dashboard.json（仍可用环境变量 DASHBOARD_LOCAL 覆盖）。
 
 用法：
-  python3 scripts/verify_dashboard_next.py <getDashboard 输出存成的 JSON 文件>
+  /home/hatch/workspace/venvs/learn-prod/bin/python scripts/verify_dashboard_next.py <getDashboard 输出存成的 JSON 文件>
 文件格式：getDashboard 动作返回的 JSON（顶层含 snapshot，或直接就是 snapshot）。
 比对项：generated_at、kp.total、kp.status_counts、kp.due_count、四科 by_subject
 条数与明细、mock_exam、vocab/stuck/weekly/target/mistakes 五段全字段比对。

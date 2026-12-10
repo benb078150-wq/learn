@@ -89,6 +89,16 @@ RULES = [
     # 判题门流程原文只在 exercise-session 技能（2026-12-01 建门时定，单一出处）；
     # 其他规则文件再出现「判题门」就是复述回潮
     ("判题门流程复述（单一出处违规）", re.compile(r"判题门"), {str(EXERCISE_MD)}),
+    # 生产解释器 2026-12-10 迁入 ~/workspace venv；旧口径「/usr/bin/python3 是生产
+    # 解释器」再出现即报（历史叙述已改写，不含此串）
+    ("生产解释器旧口径 /usr/bin/python3", re.compile(
+        r"生产解释器（/usr/bin/python3）|必须用 /usr/bin/python3"), None),
+    # 学习系统脚本一律用生产解释器（venv）跑；裸 python3 调 learn-system-next
+    # 脚本是旧口径（2026-12-10 迁移）。只抓本系统脚本名，别的技能自家脚本不入。
+    ("裸 python3 调学习系统脚本", re.compile(
+        r"python3 ~/workspace/learn-system-next/scripts/"
+        r"|python3 scripts/(ops|check_fsrs_prod|check_flow_graph|dashboard_export_next|"
+        r"verify_dashboard_next|canary_next|judge_gate_next)\b"), None),
 ]
 
 CANONICAL_PRIORITY = "计算机＞英语＞数学＞语文"

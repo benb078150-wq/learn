@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """代码 vs JSON 接线检查 (Code-vs-JSON wiring check).
 
-用法: python3 scripts/check_wiring.py [--root DIR] [--json]
+用法: /home/hatch/workspace/venvs/learn-prod/bin/python scripts/check_wiring.py [--root DIR] [--json]
   无参时以本包根目录为准；FAIL 时非零退出。
 
 分工（与 check_flow_graph.py 的区别，必须同时读）:
