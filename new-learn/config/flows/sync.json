@@ -13,7 +13,7 @@
       "auto_heal": true,
       "poka_yoke_level": "control",
       "is_terminal": false,
-      "entry_condition": "每小时定时(07:00-23:59)、每日07:18 Notion定时、或流5 L6收尾触发",
+      "entry_condition": "每日06:00/19:00定时、每日07:18 Notion定时、或流5 L6收尾触发",
       "actions": [
         "从事件投影直接构造dashboard_snapshot（含workflow_health与各站流量）和notion_payload（每日待办+周定额段）",
         "纯投影读、零正则抠中文；机械站允许重放投影1次"
@@ -271,7 +271,7 @@
       "auto_heal": false,
       "poka_yoke_level": "control",
       "is_terminal": true,
-      "entry_condition": "Y4通过/失败，或Y1合法静默窗(00:00-07:00)跳过",
+      "entry_condition": "Y4通过/失败，或Y1合法静默窗(00:00-06:00)跳过",
       "actions": [
         "成功或静默窗(skipped_window)写流10绿戳",
         "失败写警报单（连续3次失败升聚合Healthchecks /fail）"

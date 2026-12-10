@@ -149,8 +149,8 @@ class TestBatch2Step0And1(unittest.TestCase):
 
     def test_expected_events_conditional_skip_and_first_7_days_tightening(self) -> None:
         base_now = datetime(2026, 12, 10, 12, 0, tzinfo=TZ_SHANGHAI)
-        # Emit sync.stamped 6 hours ago (within steady grace 1+9=10h, OUTSIDE first-7d grace 1+4=5h!)
-        six_h_ago = (base_now - timedelta(hours=6)).isoformat()
+        # Emit sync.stamped 18 hours ago (within steady grace 12+9=21h, OUTSIDE first-7d grace 12+4=16h!)
+        eighteen_h_ago = (base_now - timedelta(hours=18)).isoformat()
         self.store.append(
             flow_id="sync",
             entity_id="sync_hourly",
@@ -158,7 +158,7 @@ class TestBatch2Step0And1(unittest.TestCase):
             event_type="sync.stamped",
             actor="script",
             evidence_kind="verified",
-            ts=six_h_ago,
+            ts=eighteen_h_ago,
             payload={"status": "ok"},
         )
         rep_steady = check_expected_events(self.store, now=base_now, first_7_days=False)
@@ -176,7 +176,8 @@ class TestBatch2Step0And1(unittest.TestCase):
     def test_expected_events_cold_start_not_yet_due(self) -> None:
         # 冷启动规则（2026-12-10）：切换点 2026-12-09T21:26+08:00（config/runtime.json）。
         # 空账本上，切换后 13 小时（2026-12-10 10:20）：从未出现过的长周期项
-        # 首个截止期未到 -> not_yet_due，不报 missing；短周期项已过首个周期 -> 仍报 missing。
+        # 首个截止期未到 -> not_yet_due，不报 missing；同步事件 2026-12-10 改为一日两次
+        # （周期 12h＋头7天宽限 4h=16h），13 小时未到首个截止期 -> 同样 not_yet_due。
         early_now = datetime(2026, 12, 10, 10, 20, tzinfo=TZ_SHANGHAI)
         rep = check_expected_events(self.store, now=early_now, first_7_days=True)
         missing_ids = {m["id"] for m in rep["missing"]}
@@ -186,7 +187,8 @@ class TestBatch2Step0And1(unittest.TestCase):
         self.assertIn("exp_weekly_duty_report", not_yet_due_ids)
         self.assertNotIn("exp_biweekly_review", missing_ids)
         self.assertNotIn("exp_monthly_announced_drill", missing_ids)
-        self.assertIn("exp_sync_dashboard_hourly", missing_ids)
+        self.assertIn("exp_sync_dashboard_hourly", not_yet_due_ids)
+        self.assertNotIn("exp_sync_dashboard_hourly", missing_ids)
         # 切换点起 53 天后仍未出现：长周期项也报 missing（不是永久豁免）。
         late_now = datetime(2027, 2, 1, 10, 20, tzinfo=TZ_SHANGHAI)
         rep_late = check_expected_events(self.store, now=late_now, first_7_days=False)

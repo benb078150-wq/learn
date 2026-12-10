@@ -1,7 +1,7 @@
 """Flow 8: Sync Flow (同步流 Y1-Y5) — Blueprint v1.3.
 
 - Y1 (auto_heal=True): Pure projection snapshot build (dashboard + Notion daily_todo & weekly_quota);
-  00:00-07:00 quiet window branches to Y5 (`skipped_window`).
+  00:00-06:00 quiet window branches to Y5 (`skipped_window`).
 - Y2 (auto_heal=True): Atomic <=8000B UTF-8 chunking (rejects single line >8000B) + Notion SHA256.
 - Y3 (auto_heal=True): Payload-file delivery (载荷文件层投递) with up to 2 retries on
   AdapterFaultError; writes the dashboard snapshot to `data/dashboard_remote.json` and BOTH
@@ -85,9 +85,9 @@ class SyncFlow:
         daily_todo_markdown: str,
         now: datetime | None = None,
     ) -> dict:
-        """Y1 投影生成快照 (auto_heal=True): pure projection read; 00:00-07:00 quiet window -> Y5."""
+        """Y1 投影生成快照 (auto_heal=True): pure projection read; 00:00-06:00 quiet window -> Y5."""
         cur = now or now_dt()
-        if 0 <= cur.hour < 7:
+        if 0 <= cur.hour < 6:
             self.store.append(
                 flow_id="sync",
                 entity_id=run_id,

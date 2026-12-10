@@ -59,7 +59,7 @@
   syschange-launch --change-id C --git-sha SHA --backup-verified-sha SHA   X5 防覆盖发布与上线闸
   syschange-first-run --change-id C --observed-event-id E   X6 首跑观测通过 -> END
   syschange-rollback --change-id C --rollback-git-sha SHA --reason R   X6 事件补偿回退（写补偿事件，不手改库）
-  sync-run [--run-id R] [--daily-todo-file P --weekly-quota-file P]   Y1-Y5 同步全链：默认从 data/dashboard.json + config/weekly_quota.json 渲染两页 markdown；00:00-07:00 静默窗如实留戳 skipped_window，不假装跑通
+  sync-run [--run-id R] [--daily-todo-file P --weekly-quota-file P]   Y1-Y5 同步全链：默认从 data/dashboard.json + config/weekly_quota.json 渲染两页 markdown；00:00-06:00 静默窗如实留戳 skipped_window，不假装跑通
   stuck-open --stuck-id S --subject S --title T   S1 源头入池
   stuck-show --stuck-id S   读一卡点当前状态（只读）
   stuck-list                            在池卡点列表（只读）
@@ -1295,7 +1295,7 @@ def cmd_sync_run(args) -> int:
         rec = flow.y5_stamp_result(run_id=run_id, status="skipped_window")
         rebuild_all(ctx.events_db, ctx.projections_db)
         print(json.dumps({"run_id": run_id, "status": "skipped_window", "source": source,
-                          "note": "00:00-07:00 静默窗，Y1 未生成快照，已如实留戳 sync.stamped(skipped_window)",
+                          "note": "00:00-06:00 静默窗，Y1 未生成快照，已如实留戳 sync.stamped(skipped_window)",
                           "event_id": rec.event_id}, ensure_ascii=False, indent=1))
         return 0
     try:

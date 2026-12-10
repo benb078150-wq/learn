@@ -1,6 +1,6 @@
 {
   "schema_version": "1.3",
-  "total_registered_crons": 21,
+  "total_registered_crons": 23,
   "policy": "19个活机定时任务100%入册；non_study分组不触发学习链Healthchecks /fail；seed-source原paused标注已过期（2026-12-10 核调度器侧为启用）；goal-8三件审阅盯守使命已结束但调度器侧仍启用，入册防漏登记，停用/删除须 Ben 明说",
   "schedules": [
     {
@@ -75,12 +75,23 @@
     },
     {
       "id": "dashboard-sync",
-      "cron": "0 * * * *",
+      "cron": "0 19 * * *",
       "group": "study",
       "owner_flow": "sync",
       "owner_station": "Y1",
       "status": "active",
-      "quiet_window": "00:00-07:00",
+      "quiet_window": "00:00-06:00",
+      "max_age_hours": 9,
+      "tier": 1
+    },
+    {
+      "id": "dashboard-sync-morning",
+      "cron": "0 6 * * *",
+      "group": "study",
+      "owner_flow": "sync",
+      "owner_station": "Y1",
+      "status": "active",
+      "quiet_window": "00:00-06:00",
       "max_age_hours": 9,
       "tier": 1
     },
@@ -93,6 +104,16 @@
       "status": "active",
       "max_age_hours": 15,
       "tier": 0
+    },
+    {
+      "id": "fsrs-prod-check",
+      "cron": "23 8 * * *",
+      "group": "study",
+      "owner_flow": "watch",
+      "owner_station": "D1",
+      "status": "active",
+      "max_age_hours": 26,
+      "tier": 1
     },
     {
       "id": "biweekly-plan-review",

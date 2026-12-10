@@ -5,7 +5,7 @@ Covers:
   M2 incomplete page lock (e.g. 名词卷第5页), archive_source exempt from M6, M3 triggerless
   active_binding hard rejection, M4 auto-routing (第11课 / 第6章), M5 usage + anti-redrawn episode,
   M6 14-day dormancy audit + 3-way disposition.
-- Flow 8 Sync (Y1-Y5): 00:00-07:00 quiet window -> Y5 skipped_window, Y2 <=8000B chunking & >8000B
+- Flow 8 Sync (Y1-Y5): 00:00-06:00 quiet window -> Y5 skipped_window, Y2 <=8000B chunking & >8000B
   single-line rejection, Y3 payload-file delivery with mechanical retry recovering from a Notion
   payload-file fault (both daily_todo & weekly_quota payload files written, unchanged SHA256
   skipped), Y4 payload-file tamper detection refuses auto-heal, Y5 escalation at 3 consecutive failures.
@@ -180,6 +180,14 @@ class TestBatch4ServiceFlows(unittest.TestCase):
         self.assertTrue(q_res["skipped_window"])
         self.sync.y5_stamp_result(run_id="sync_quiet", status="skipped_window", now=datetime(2026, 12, 10, 3, 0, tzinfo=TZ_SHANGHAI))
 
+        # 06:00 不再是静默窗（2026-12-10 一日两次后，窗口收为 00:00-06:00）：必须真建快照
+        six_res = self.sync.y1_build_snapshot(
+            run_id="sync_0600", weekly_quota_markdown="# 周定额", daily_todo_markdown="# 今日待办",
+            now=datetime(2026, 12, 10, 6, 0, tzinfo=TZ_SHANGHAI),
+        )
+        self.assertFalse(six_res["skipped_window"])
+        self.assertIn("snapshot", six_res)
+
         # Y2 single line > 8000B rejected
         with self.assertRaises(SyncFlowError):
             split_into_parts("a" * 8001, 8000)
@@ -254,19 +262,19 @@ class TestBatch4ServiceFlows(unittest.TestCase):
         self.assertTrue(b5["hash_matched"])
         self.assertTrue(b5["synthetic_probe_passed"])
 
-    def test_watch_flow_22_crons_single_heartbeat_silence_sm_and_drill_rules(self) -> None:
+    def test_watch_flow_23_crons_single_heartbeat_silence_sm_and_drill_rules(self) -> None:
         sched_cfg = json.loads((CONFIG_DIR / "schedules.json").read_text(encoding="utf-8"))
-        all_22_ids = [s["id"] for s in sched_cfg["schedules"]]
-        self.assertEqual(len(all_22_ids), 22)
-        self.assertIn("weekly-muse-backup", all_22_ids)
+        all_23_ids = [s["id"] for s in sched_cfg["schedules"]]
+        self.assertEqual(len(all_23_ids), 23)
+        self.assertIn("weekly-muse-backup", all_23_ids)
 
         # D1 rejects unregistered cron!
         with self.assertRaises(WatchFlowError):
-            self.watch.d1_audit_and_probe(run_id="w_bad", observed_cron_ids=all_22_ids + ["rogue-unregistered-cron"], now=self.day0)
+            self.watch.d1_audit_and_probe(run_id="w_bad", observed_cron_ids=all_23_ids + ["rogue-unregistered-cron"], now=self.day0)
 
-        # D1 passes with all 22 crons + daily synthetic probe (0 leakage across all 19 business tables)
-        d1 = self.watch.d1_audit_and_probe(run_id="w_01", observed_cron_ids=all_22_ids, now=self.day0)
-        self.assertEqual(d1["registered_crons"], 22)
+        # D1 passes with all 23 crons + daily synthetic probe (0 leakage across all 19 business tables)
+        d1 = self.watch.d1_audit_and_probe(run_id="w_01", observed_cron_ids=all_23_ids, now=self.day0)
+        self.assertEqual(d1["registered_crons"], 23)
         self.assertTrue(d1["synthetic_probe_ok"])
         self.assertIn("exp_cond_fsrs_param_fit", d1["expected_report"]["skipped_condition_unmet"])
 

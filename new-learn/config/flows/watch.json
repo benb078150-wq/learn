@@ -18,7 +18,7 @@
       "auto_heal": false,
       "poka_yoke_level": "control",
       "is_terminal": false,
-      "entry_condition": "外部时钟周期拉起（每小时/每晚/每12h/每周）",
+      "entry_condition": "外部时钟周期拉起（每晚/每12h/每周）",
       "actions": [
         "核对16个活机定时任务100%入册（含weekly-muse-backup、seed-source标paused、dagang 2027-02-21自动切26h）",
         "读预期事件登记簿（带trigger_condition列区分无条件周期与条件触发产出，按真实节奏设周期防稀疏事件误报；条件未满足时不判缺席；切换后头7天收紧宽限）",
