@@ -56,6 +56,11 @@ _FSRS6_DECAY = -_FSRS6_W20
 def _make_scheduler(**extra):
     """Single source for the Scheduler configuration: retention 0.9, steps off
     (see LEARNING_STEPS above), plus any per-call extra (e.g. maximum_interval)."""
+    if not HAS_PY_FSRS:
+        raise RuntimeError(
+            "py-fsrs 未安装，无法建调度器：装回 fsrs==6.3.3 再跑，"
+            "不许用手写公式替算（2026-12-10 假调度器教训）"
+        )
     kwargs = {
         "desired_retention": DEFAULT_DESIRED_RETENTION,
         "learning_steps": LEARNING_STEPS,

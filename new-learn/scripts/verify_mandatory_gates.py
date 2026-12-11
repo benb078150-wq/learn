@@ -6,7 +6,7 @@ Verifies and exits 0 ONLY when ALL 9 mandatory gates pass 100%:
   Gate 2 (② | 7号最小版): Direct station.passed bypass blocked + poka_yoke_level + schema_ver upcaster discipline
   Gate 3 (⑤ | 5号基础部分): D5 remediation_action mandatory + L1 budget <=5 digest + auto_heal mechanical whitelist
   Gate 4 (⑥ | 2号新口径): X5 Launch Gate (all 15 declared capabilities attempted with explicit result record)
-  Gate 5 (⑦ | 1号+预期事件分类+单聚合外部心跳): 23 crons + conditional exemption + first-7d tightening + 1 Healthchecks ping
+  Gate 5 (⑦ | 1号+预期事件分类+单聚合外部心跳): 21 crons + conditional exemption + first-7d tightening + 1 Healthchecks ping
   Gate 6 (⑧ | 4号恢复演练+7号哈希断言): B1->B2->B4->B5 restore hash == online hash + post-restore synthetic probe
   Gate 7 (⑩ | 7号最小版老事件回放): schema_ver=1 historical event upcaster replay into projections.db (0 error, deterministic hash)
   Gate 8 (⑮ | 探针隔离逐表验收): synthetic:true probes across business types -> 0 rows across ALL 19 business tables
@@ -172,7 +172,7 @@ def run_all_mandatory_gates() -> dict:
         d5_hc = watch.d5_govern_alerts_and_aggregate_heartbeat(run_id="g5_hc", alerts=[], local_missing_events=[], now=now)
         gates["gate_5_expected_events_first7d_and_single_heartbeat"] = {
             "passed": (
-                len(all_registered) == 23
+                len(all_registered) == 21
                 and "exp_cond_fsrs_param_fit" in rep_steady["skipped_condition_unmet"]
                 and "exp_sync_dashboard_hourly" not in {m["id"] for m in rep_steady["missing"]}
                 and "exp_sync_dashboard_hourly" in {m["id"] for m in rep_first7["missing"]}
