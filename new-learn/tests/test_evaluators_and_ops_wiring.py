@@ -221,6 +221,72 @@ class TestEvaluatorsAndOpsWiring(unittest.TestCase):
         self.assertEqual(w1["thermometer_stats"]["sample_count"], 2)
         self.assertEqual(w1["thermometer_stats"]["accuracy_7d"], 0.5)
 
+    def test_ops_watch_audit_rerun_after_midflight_card_uses_new_card(self) -> None:
+        """2026-12-15 晚：上一轮卡停在 D5（10:20 轮 d2 后中断），22:20 重跑
+        d1 不许再被站序校验拒——卡有任何过站记录就换新 run_id、整轮走新卡。
+
+        复现：先直接跑一轮 d1（预期事件缺席 → D1->D5，卡停 D5，不跑 d5），
+        再把预期事件补齐、整轮重跑；旧口径复用 run_id 会在 d1 被拒。
+        station.passed 不许绕过门卫直写，故 d1 必须真跑出来。
+        """
+        from core.runtime import get_runtime
+        from flows.watch_flow import WatchFlow
+
+        # 缺席一个预期事件，让 d1 真走到 D5。
+        self.store.append(
+            flow_id="sync", entity_id="sync_stale", card_id="card_sync_stale", event_type="sync.stamped",
+            actor="script", evidence_kind="verified", ts="2026-12-09T00:00:00+08:00",
+            payload={"status": "ok"},
+        )
+        rebuild_all(self.events_db, self.proj_db)
+        today = ops.today_ymd()
+        run_id = f"canary_{today}"
+        ctx = get_runtime(self.data_dir)
+        wf = WatchFlow(self.store, ctx)
+        d1 = wf.d1_audit_and_probe(
+            run_id=run_id, observed_cron_ids=[], first_7_days=True,
+            condition_states=compute_condition_states(self.events_db, self.proj_db),
+            run_synthetic_probe=True,
+        )
+        self.assertEqual(d1["next_station"], "D5")
+        stamp = self.store.latest_card_station_passed("watch", f"card_watch_{run_id}")
+        self.assertEqual((stamp.station_from, stamp.station_to), ("D1", "D5"))
+
+        # 补齐全部预期事件，整轮重跑应走新卡、干净通过。
+        exp_cfg = json.loads((CONFIG_DIR / "expected_events.json").read_text(encoding="utf-8"))
+        seen_types: set[str] = set()
+        for idx, item in enumerate(exp_cfg["expected_events"]):
+            et = item["event_type"]
+            if et in seen_types:
+                continue
+            seen_types.add(et)
+            pl: dict = {"status": "ok"}
+            if et == "vocab.graded":
+                pl = {"id": idx + 1, "word": "seed", "direction": "fwd", "review_time": int(datetime.now(TZ_SHANGHAI).timestamp() * 1000), "review_rating": 3}
+            elif et == "kp.review_logged":
+                pl = {"id": idx + 1, "kp_id": "kp_1", "rating": 3, "result": "right", "hint_level": 0, "created_at": datetime.now(TZ_SHANGHAI).isoformat()}
+            elif et == "metric.logged":
+                pl = {"id": idx + 1, "name": "word_cold_test", "value": 0.9, "day": datetime.now(TZ_SHANGHAI).date().isoformat(), "created_at": datetime.now(TZ_SHANGHAI).isoformat()}
+            self.store.append(
+                flow_id=item["producer_flow"],
+                entity_id=f"seed_{idx}",
+                card_id=f"card_seed_{idx}",
+                event_type=et,
+                actor="script",
+                evidence_kind="verified",
+                payload=pl,
+            )
+        rebuild_all(self.events_db, self.proj_db)
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            rc = ops.main(["watch-audit"])
+        self.assertEqual(rc, 0, f"卡在 D5 时重跑 watch-audit 不许被站序校验拒；stderr={err_buf.getvalue()}")
+        payload = json.loads(out_buf.getvalue())
+        self.assertTrue(payload["heartbeat_ok"])
+        self.assertNotEqual(payload["run_id"], run_id, "重跑必须换新 run_id、整轮走新卡")
+        self.assertTrue(payload["run_id"].startswith(run_id + "_"))
+
     def test_ops_watch_audit_missing_expected_event_triggers_fail_ping_and_exit_1(self) -> None:
         """Mandatory Batch 1 acceptance test: artificially missing expected event MUST send ok=False (POST /fail) & exit 1!"""
         # Seed only 1 business event + 1 STALE sync.stamped, so the sync expected event is genuinely missing:

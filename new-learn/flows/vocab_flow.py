@@ -81,6 +81,95 @@ class VocabFlow:
     def _card_id(self, word: str, direction: str = "fwd") -> str:
         return f"card_vocab_{word}_{direction}"
 
+    def _current_station_for_card(self, card_id: str) -> str:
+        """卡的当前站：与门卫同源（按 card_id 查最新 station.passed，不过 entity 口径）。
+
+        2026-12-11 修：评分/回炉/补例句动作不再硬编码 from_station——卡可能
+        停在 V6（钉子户置顶、评分路由送进）或 V4（待回炉），硬编码 V3/V7/V4/V5
+        会被门卫以“站序错位”拒绝（分和事件照落、戳失败）。无记录的卡先锁队列
+        （门卫原口径：新卡只许从入口站 V1/V2 进，V3/V7/V4/V5 均会被拒）。
+        """
+        stamp = self.store.latest_card_station_passed("vocab", card_id, include_synthetic=False)
+        if stamp is None:
+            raise VocabFlowError("卡无过站记录，先跑 vocab-today --lock 锁队列再评分")
+        return stamp.station_to or stamp.station_from
+
+    def _check_score_window(
+        self,
+        *,
+        seq_lo: int,
+        card_id: str,
+        own_ids: list[str],
+    ) -> None:
+        """seq 区间守卫（2026-12-15 原子性 ①⑤，v3 §5.5.3）：检查
+        seq_lo 之后、当前 max_seq 之前，同一张卡上有没有外部写入。
+
+        只认同一 card_id 上 event_type ∈ {station.passed, vocab.graded}
+        的事件（只有这两类能改变终检结论：station.passed 改站读数，
+        vocab.graded 改钉子户序列；word_upserted 不进判定，路由用的
+        missing_he 取自写分前的词态）。own_ids 是本次评分自己的事件，
+        不计入。发现外部写入即抛 GateRejectedError，信息带齐四项：
+        seq_lo、seq_hi、外部事件 event_id 清单、本次评分自己的 event_id。
+        纯读、零写账；检查点 B 发现插队时分已写，守卫拦的是戳、不是分。
+        """
+        seq_hi = self.store.max_seq()
+        own = set(own_ids)
+        external: list[str] = []
+        for ev in self.store.iter_events(since_seq=seq_lo, include_synthetic=False, upcast=False):
+            if ev.seq > seq_hi:
+                continue
+            if ev.event_id in own:
+                continue
+            if ev.card_id != card_id:
+                continue
+            if ev.event_type not in ("station.passed", "vocab.graded"):
+                continue
+            external.append(ev.event_id)
+        if external:
+            raise GateRejectedError(
+                f"评分窗口内发现外部写入：seq_lo={seq_lo} seq_hi={seq_hi} "
+                f"外部事件={external} 本次评分事件={list(own_ids)}"
+            )
+
+    def _require_on_today_manifest(self, word: str, direction: str, *, station: str, day: str) -> None:
+        """2026-12-11 单子修法：评分落分前校验该词在今天的单子上。
+
+        单子 = 当天锁队输出（vocab.today_pick_recorded，日期 == 今天），
+        与门卫 V2 谓词同源（事件，不读投影——投影由同一批事件派生）。
+        校验是单子成员关系、不是一天一次：合法重答（同一词同一天多评）
+        照常过；探针不走 v3/v7（watch_flow 直接落事件），不受影响。
+        不在 → 先落一条 vocab.grade_refused 审计事件，再大声拒收；分不落。
+        回炉（V4）不走这条校验，凭评 1 记录（见 v4_complete_relearn）。
+        """
+        entity_id = f"word:{word}:{direction}"
+        latest_date = None
+        for ev in self.store.iter_entity_events("vocab", entity_id, include_synthetic=False, upcast=False):
+            if ev.event_type == "vocab.today_pick_recorded":
+                latest_date = ev.payload.get("date")
+        if latest_date == day:
+            return
+        self.store.append(
+            flow_id="vocab",
+            entity_id=entity_id,
+            card_id=self._card_id(word, direction),
+            event_type="vocab.grade_refused",
+            station_from=station,
+            station_to=station,
+            actor="ben",
+            evidence_kind="verified",
+            payload={
+                "word": word,
+                "direction": direction,
+                "date": day,
+                "latest_pick_date": latest_date,
+                "reason": "not_on_today_manifest",
+            },
+        )
+        raise VocabFlowError(
+            f"{station} 拒收 ({word})：不在今天 {day} 的单子上"
+            f"（最新 pick 日期 {latest_date!r}），先跑 vocab-today --lock 锁队再评分"
+        )
+
     def _card_current_station(self, entity_id: str, card_id: str) -> str | None:
         """该卡在该实体下的当前站：最近一条 station.passed 的去向；无记录返回 None。
 
@@ -119,8 +208,20 @@ class VocabFlow:
                 state["example"] = p["example"]
         return state
 
-    def compute_nails_stats(self, word: str, direction: str = "fwd") -> dict:
-        """Compute nail trigger & graduation streak from vocab.graded events."""
+    def compute_nails_stats(self, word: str, direction: str = "fwd", pending_rating: int | None = None) -> dict:
+        """Compute nail trigger & graduation streak from vocab.graded events.
+
+        指针：与门卫侧分支谓词（config/flows/vocab.json V3→V6 / V7→V6
+        的 count_since_last_reset + consecutive_tail_count）是同一有限
+        状态机的两份实现；改任一侧阈值须同步改另一侧并跑等价单测
+        （2026-12-15 原子性 ①⑤，v3 §4.4；规则原文见 vocab.json，
+        此处只写指针、不复述）。
+
+        pending_rating：待写评分（尚未落盘）。传入时把它追加到已落盘
+        序列末尾再判定——与写分后门卫读到的“旧账 + 本次分”是同一张表
+        （seq 严格递增，新分一定是末尾一笔，v3 §4.4(a)）。不传时行为
+        与今天完全一致。纯函数、零写账。
+        """
         ratings: list[int] = []
         if self.store.db_path.exists():
             for ev in self.store.iter_events(include_synthetic=False, upcast=False):
@@ -130,6 +231,8 @@ class VocabFlow:
                     and ev.payload.get("direction") == direction
                 ):
                     ratings.append(int(ev.payload["review_rating"]))
+        if pending_rating is not None:
+            ratings.append(int(pending_rating))
 
         consec_3 = 0
         fail_since_grad = 0
@@ -235,17 +338,22 @@ class VocabFlow:
         locked_new = list(dict.fromkeys(new_candidates))[:allowed_new]
         locked_new_set = set(locked_new)
 
-        # V7 reverse new cards: ONLY tier==1, max 10/day, exclude words drawn as new today
+        # 2026-12-14 ⑨修法：刹车阀的负载帽同时管反向新卡。
+        # 反向新卡 = min(10, 阀给的定额)：阀给 0 则反向 0，给满则反向 10，
+        # 中档（141-180，阀给 8）则反向 8。到期队列（正向/反向）直通，不受阀管。
+        rev_new_cap = min(10, allowed_new)
+        # V7 reverse new cards: ONLY tier==1, max rev_new_cap/day, exclude words drawn as new today
         valid_rev_new: list[str] = []
         for w in dict.fromkeys(rev_new_candidates):
+            # 先判后 append：rev_new_cap 为 0（负载 >180）时一个都不许进。
+            if len(valid_rev_new) >= rev_new_cap:
+                break
             if w in locked_new_set:
                 continue
             st = self.get_word_state(w)
             if st is None or int(st.get("tier", 4)) != 1:
                 continue
             valid_rev_new.append(w)
-            if len(valid_rev_new) >= 10:
-                break
 
         pinned_nails = list(dict.fromkeys(nails_words or []))
         picked: set[tuple[str, str]] = set()
@@ -306,6 +414,7 @@ class VocabFlow:
                 "due_load": due_load,
                 "requested_new_quota": int(daily_new_quota),
                 "effective_new_cap": allowed_new,
+                "effective_rev_new_cap": rev_new_cap,
                 "due_fwd": due_fwd_words,
                 "new_fwd": locked_new,
                 "due_rev": due_rev_words,
@@ -355,6 +464,7 @@ class VocabFlow:
             "date": d,
             "due_load": due_load,
             "effective_new_cap": allowed_new,
+            "effective_rev_new_cap": rev_new_cap,
             "due_fwd": due_fwd_words,
             "new_fwd": locked_new,
             "due_rev": due_rev_words,
@@ -362,6 +472,33 @@ class VocabFlow:
             "pinned_nails": pinned_nails,
             "card_advances": advances,
         }
+
+    def v2_close_manifest(self, *, day: str | None = None) -> dict:
+        """2026-12-11 单子修法：收场去掉单子（清理）。
+
+        追加-only 账本里“去掉”只能是一条退役记录，不能删事件：
+        落一条 vocab.manifest_closed（日期=当天），表示当天单子已退役。
+        真正的过期是日期本身（评分校验与 V2 谓词只认 date == 今天），
+        本记录只作审计；评分校验不查它——否则一次误收场会让当天余下
+        的评分无路可走（同日重锁幂等跳过，没法重开单子）。
+        当天重复调用直接跳过（幂等）。
+        """
+        d = day or today_ymd()
+        for ev in self.store.iter_entity_events("vocab", f"queue:{d}", include_synthetic=False, upcast=False):
+            if ev.event_type == "vocab.manifest_closed":
+                return {"date": d, "already_closed": True}
+        self.store.append(
+            flow_id="vocab",
+            entity_id=f"queue:{d}",
+            card_id=f"card_vocab_queue_{d}",
+            event_type="vocab.manifest_closed",
+            station_from="V2",
+            station_to="V2",
+            actor="script",
+            evidence_kind="verified",
+            payload={"date": d},
+        )
+        return {"date": d, "already_closed": False}
 
     def v3_grade_forward(
         self,
@@ -388,6 +525,47 @@ class VocabFlow:
             trace_discrepancy = True
 
         cur = now or now_dt()
+        self._require_on_today_manifest(word, "fwd", station="V3", day=cur.date().isoformat())
+
+        # 2026-12-15 原子性 ①⑤（v3 §5.2）：去路先算、路由先验——写分前
+        # 只验“分支存在 + 当前站”，确定性拒收在任何事件落盘前报出。
+        seq_lo = self.store.max_seq()
+        # Determine next station per V3 branch rules (pending_rating 把待写分
+        # 计入钉子户判定，与写分后门卫读到的序列是同一张表，v3 §4.4)
+        nails = self.compute_nails_stats(word, "fwd", pending_rating=rating)
+        missing_he = (not (st.get("hook") or "").strip()) or (not (st.get("example") or "").strip())
+        cur_station = self._current_station_for_card(self._card_id(word, "fwd"))
+        if nails["is_nail"] or (nails["ready_to_graduate"] and cur_station != "V6"):
+            # is_nail stays True through the whole nail episode (fail count only
+            # resets on 2 consecutive rating==3); ready_to_graduate catches the
+            # grade that completes the streak so V6 can confirm graduation.
+            to_st = "V6"
+        elif nails["ready_to_graduate"]:
+            # 2026-12-14 ④修法：卡已在 V6 且刚连对两次 3，直接毕业去 V2，
+            # 不再回 V6 自环（否则站位滞后一拍，清零后仍挂 V6）。
+            # ready 只在本次评 3 时为真（评 1/2/4 都会断连胜），故与下
+            # 面的评 1→V4 / 评 2 缺钩→V5 分支互斥，顺序无冲突。
+            to_st = "V2"
+        elif rating == 1:
+            to_st = "V4"
+        elif rating == 2 and missing_he:
+            to_st = "V5"
+        else:
+            # Rev-eligible tier-1 words return to the pool (V2): reverse admission
+            # is V2 queue routing (rev_new -> V7 on the REV card). The old V3->V7
+            # routing stranded the FWD card at the rev station, where no later
+            # fwd grade could ever stamp from again.
+            to_st = "V2"
+        self.gate.precheck_route(
+            flow_id="vocab",
+            entity_id=f"word:{word}:fwd",
+            card_id=self._card_id(word, "fwd"),
+            from_station=cur_station,
+            to_station=to_st,
+        )
+        # 检查点 A（v3 §5.5.3）：写分前，区间内出现外部写入就拒，分还没写。
+        self._check_score_window(seq_lo=seq_lo, card_id=self._card_id(word, "fwd"), own_ids=[])
+
         new_card, new_due = review_card(
             st.get("fsrs_card", ""),
             rating,
@@ -395,7 +573,7 @@ class VocabFlow:
             pull_rating1_to_today=True,
         )
         rlog_id = self._next_rlog_id()
-        self.store.append(
+        rec_graded, _ = self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}:fwd",
             card_id=self._card_id(word, "fwd"),
@@ -424,7 +602,7 @@ class VocabFlow:
         updated["fsrs_card"] = new_card
         updated["introduced"] = 1
         updated["due"] = new_due
-        self.store.append(
+        rec_upserted, _ = self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}",
             card_id=self._card_id(word, "fwd"),
@@ -435,31 +613,19 @@ class VocabFlow:
             evidence_kind="verified",
             payload=updated,
         )
-
-        # Determine next station per V3 branch rules
-        nails = self.compute_nails_stats(word, "fwd")
-        missing_he = (not (st.get("hook") or "").strip()) or (not (st.get("example") or "").strip())
-        if nails["is_nail"] or nails["ready_to_graduate"]:
-            # is_nail stays True through the whole nail episode (fail count only
-            # resets on 2 consecutive rating==3); ready_to_graduate catches the
-            # grade that completes the streak so V6 can confirm graduation.
-            to_st = "V6"
-        elif rating == 1:
-            to_st = "V4"
-        elif rating == 2 and missing_he:
-            to_st = "V5"
-        else:
-            # Rev-eligible tier-1 words return to the pool (V2): reverse admission
-            # is V2 queue routing (rev_new -> V7 on the REV card). The old V3->V7
-            # routing stranded the FWD card at the rev station, where no later
-            # fwd grade could ever stamp from again.
-            to_st = "V2"
+        # 检查点 B（v3 §5.5.3）：写分后、终检前，区间内除本次两笔外出现
+        # 同卡 station.passed / vocab.graded 就拒，拦的是戳、不是分。
+        self._check_score_window(
+            seq_lo=seq_lo,
+            card_id=self._card_id(word, "fwd"),
+            own_ids=[rec_graded.event_id, rec_upserted.event_id],
+        )
 
         passed = self.gate.try_advance(
             flow_id="vocab",
             entity_id=f"word:{word}:fwd",
             card_id=self._card_id(word, "fwd"),
-            from_station="V3",
+            from_station=cur_station,
             to_station=to_st,
         )
         return passed, {
@@ -517,7 +683,7 @@ class VocabFlow:
             flow_id="vocab",
             entity_id=f"word:{word}:{direction}",
             card_id=self._card_id(word, direction),
-            from_station="V4",
+            from_station=self._current_station_for_card(self._card_id(word, direction)),
             to_station=to_st,
         )
 
@@ -542,6 +708,101 @@ class VocabFlow:
         updated = dict(st)
         updated["hook"] = hook.strip()
         updated["example"] = example.strip()
+        self.store.append(
+            flow_id="vocab",
+            entity_id=f"word:{word}",
+            card_id=self._card_id(word, "fwd"),
+            event_type="vocab.word_upserted",
+            station_from="V5",
+            station_to="V5",
+            actor="script",
+            evidence_kind="verified",
+            payload=updated,
+        )
+        nails = self.compute_nails_stats(word, direction)
+        to_st = "V6" if nails["is_nail"] else "V2"
+        return self.gate.try_advance(
+            flow_id="vocab",
+            entity_id=f"word:{word}:{direction}",
+            card_id=self._card_id(word, direction),
+            from_station=self._current_station_for_card(self._card_id(word, direction)),
+            to_station=to_st,
+        )
+
+    def v5_stage_hook_example(self, *, word: str, hook: str, example: str, direction: str = "fwd") -> EventRecord:
+        """V5 随编随记（2026-12-14 ⑧修法）：钩子/例句编好当场只写一条 vocab.enriched
+        进事件账，会话中途断了也不丢；收尾再补齐其余动作（见 v5_close_staged）。
+
+        与 v5_enrich_weak_word 的区别：只写 enriched，不写 word_upserted（投影
+        不消费 enriched，重建是纯成本，故不调 rebuild_all），不调门卫（卡站位
+        不动，仍留在 V4/V5）。质检与 v5 同口径，当场验、不合格当场重编。
+        payload 与 v5 的 enriched 逐字相同，事件类型与字段一字不动。
+        """
+        validate_enrich_quality(word, hook, example)
+        st = self.get_word_state(word)
+        if st is None:
+            raise VocabFlowError(f"V5 拒收：未知词 {word!r}")
+        rec, _ = self.store.append(
+            flow_id="vocab",
+            entity_id=f"word:{word}:{direction}",
+            card_id=self._card_id(word, direction),
+            event_type="vocab.enriched",
+            station_from="V5",
+            station_to="V5",
+            actor="model",
+            evidence_kind="verified",
+            payload={"word": word, "hook": hook.strip(), "example": example.strip()},
+        )
+        return rec
+
+    def v5_close_staged(self, *, word: str, direction: str = "fwd") -> EventRecord | dict:
+        """收尾补齐已随编随记的词（2026-12-14 ⑧修法）：只对已 stage 且卡仍在 V5
+        的词补它欠下的两步——写一条 word_upserted 把 hook/example 刷进投影，
+        再 gate.try_advance 从 V5 到 V6（钉子户）或 V2。
+
+        未随编随记的词不走这里，走现有 v5_enrich_weak_word（一字不动）。
+        卡不在 V5 时拒收：V4 的卡等回炉自己走（缺钩已补，v4 会改去 V2），
+        不许收尾越过回炉直接挪站。
+
+        2026-12-15 晚补：卡已随评分离开 V5（V6/V2/V4）且 hook/example 已由
+        评分时的 word_upserted 刷进词记录时，收尾无事可做——返回 skipped
+        不写事件、不挪站、不报错（此前直接拒收，12-15 晚 13 个词全报
+        “卡在 V6 不在 V5”，hooks 明明已落账）。判定须三条全满足：①该方向
+        entity 上有一次随编随记（vocab.enriched）；②其后有一次评分
+        （vocab.graded）；③当前词记录里的 hook/example 与 stage 的那份逐字相同。
+        只满足 ①③ 而无 ② 的（如走完 v5 正常路到 V2 的词）仍拒收——它没走过
+        stage+评分这条路，close 不是它的入口。
+        """
+        st = self.get_word_state(word)
+        if st is None:
+            raise VocabFlowError(f"V5 拒收：未知词 {word!r}")
+        if not (st.get("hook") or "").strip() or not (st.get("example") or "").strip():
+            raise VocabFlowError(f"V5 拒收 ({word})：未随编随记 hook/example，先走 vocab-enrich")
+        cur = self._current_station_for_card(self._card_id(word, direction))
+        if cur != "V5":
+            staged = None
+            graded_after = False
+            for ev in self.store.iter_entity_events(
+                "vocab", f"word:{word}:{direction}", include_synthetic=False, upcast=False
+            ):
+                if ev.event_type == "vocab.enriched":
+                    staged = ev
+                    graded_after = False
+                elif ev.event_type == "vocab.graded" and staged is not None:
+                    graded_after = True
+            if (
+                staged is not None
+                and graded_after
+                and (st.get("hook") or "").strip() == (staged.payload.get("hook") or "").strip()
+                and (st.get("example") or "").strip() == (staged.payload.get("example") or "").strip()
+            ):
+                return {
+                    "skipped": word,
+                    "station": cur,
+                    "reason": "hook/example 已随评分落账，卡已离开 V5，收尾不挪站",
+                }
+            raise VocabFlowError(f"V5 拒收 ({word})：卡在 {cur} 不在 V5，收尾不挪站")
+        updated = dict(st)
         self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}",
@@ -664,6 +925,32 @@ class VocabFlow:
             trace_discrepancy = True
 
         cur = now or now_dt()
+        self._require_on_today_manifest(word, "rev", station="V7", day=cur.date().isoformat())
+
+        # 2026-12-15 原子性 ①⑤（v3 §5.2）：与 v3 同款——去路先算、路由先验。
+        seq_lo = self.store.max_seq()
+        nails = self.compute_nails_stats(word, "rev", pending_rating=rating)
+        cur_station = self._current_station_for_card(self._card_id(word, "rev"))
+        if nails["is_nail"] or (nails["ready_to_graduate"] and cur_station != "V6"):
+            to_st = "V6"
+        elif nails["ready_to_graduate"]:
+            # 2026-12-14 ④修法：与 v3 同款——卡已在 V6 且刚连对两次 3，
+            # 直接毕业去 V2，不再回 V6 自环。
+            to_st = "V2"
+        elif rating == 1:
+            to_st = "V4"
+        else:
+            to_st = "V2"
+        self.gate.precheck_route(
+            flow_id="vocab",
+            entity_id=f"word:{word}:rev",
+            card_id=self._card_id(word, "rev"),
+            from_station=cur_station,
+            to_station=to_st,
+        )
+        # 检查点 A（v3 §5.5.3）：写分前，区间内出现外部写入就拒，分还没写。
+        self._check_score_window(seq_lo=seq_lo, card_id=self._card_id(word, "rev"), own_ids=[])
+
         new_rev_card, new_rev_due = review_card(
             st.get("rev_card", ""),
             rating,
@@ -671,7 +958,7 @@ class VocabFlow:
             pull_rating1_to_today=True,
         )
         rlog_id = self._next_rlog_id()
-        self.store.append(
+        rec_graded, _ = self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}:rev",
             card_id=self._card_id(word, "rev"),
@@ -699,7 +986,7 @@ class VocabFlow:
         updated["rev_card"] = new_rev_card
         updated["rev_introduced"] = 1
         updated["rev_due"] = new_rev_due
-        self.store.append(
+        rec_upserted, _ = self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}",
             card_id=self._card_id(word, "fwd"),
@@ -710,21 +997,21 @@ class VocabFlow:
             evidence_kind="verified",
             payload=updated,
         )
-
-        nails = self.compute_nails_stats(word, "rev")
-        if nails["is_nail"] or nails["ready_to_graduate"]:
-            to_st = "V6"
-        elif rating == 1:
-            to_st = "V4"
-        else:
-            to_st = "V2"
+        # 检查点 B（v3 §5.5.3）：窗口卡是 rev 卡（upserted 虽落在 fwd 卡
+        # 名下，仍列入 own_ids；守卫只认 rev 卡上的 station.passed /
+        # vocab.graded，fwd 卡的 upserted 本来就不进判定）。
+        self._check_score_window(
+            seq_lo=seq_lo,
+            card_id=self._card_id(word, "rev"),
+            own_ids=[rec_graded.event_id, rec_upserted.event_id],
+        )
 
         sr = {"rev_miss_twice_confirm": {"note": f"两次拼写已收齐 ({len(spelling_attempts_trace or [])} trace)"}} if rating < 3 else None
         passed = self.gate.try_advance(
             flow_id="vocab",
             entity_id=f"word:{word}:rev",
             card_id=self._card_id(word, "rev"),
-            from_station="V7",
+            from_station=cur_station,
             to_station=to_st,
             provided_self_reports=sr,
         )

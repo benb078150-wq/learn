@@ -10,12 +10,13 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
-from .clock import TZ_SHANGHAI
+from .clock import TZ_SHANGHAI, today_ymd
 from .events import EventRecord
 
 SUPPORTED_PREDICATE_OPS = frozenset({
     "all",
     "any",
+    "not",
     "event_exists",
     "event_payload_match",
     "event_count_where",
@@ -29,7 +30,7 @@ SUPPORTED_PREDICATE_OPS = frozenset({
     "all_keys_true",
 })
 
-VALID_CMPS = frozenset({"==", "!=", ">=", "<=", ">", "<", "in", "nonempty", "bool"})
+VALID_CMPS = frozenset({"==", "!=", ">=", "<=", ">", "<", "in", "nonempty", "bool", "today"})
 
 
 def _parse_date(val: str) -> date:
@@ -65,7 +66,7 @@ def validate_predicate_schema(pred: dict, known_event_types: set[str], *, contex
         elif known_event_types and et not in known_event_types:
             errs.append(f"[Predicate引用未知事件] {context} ({op}): {key}={et!r} 无生产者")
 
-    if op in ("all", "any"):
+    if op in ("all", "any", "not"):
         subs = pred.get("predicates")
         if not isinstance(subs, list) or not subs:
             errs.append(f"[Predicate缺子项] {context} ({op}): predicates 必须是非空数组")
@@ -150,6 +151,17 @@ def evaluate_predicate(
             details.append(msg)
         return False, f"any全部未过({'; '.join(details)})"
 
+    if op == "not":
+        # 2026-12-14 ④修法：V6→V2 需表达“已不是钉子户”（fail_since_graduation < 3，
+        # 即 count_since_last_reset 计数臂为假）。语义：全部子谓词皆假时为真。
+        details = []
+        for sub in pred["predicates"]:
+            ok, msg = evaluate_predicate(sub, ev_by_type=ev_by_type, entity_id=entity_id, all_events_loader=all_events_loader)
+            details.append(msg)
+            if ok:
+                return False, f"not失败({msg})"
+        return True, f"not通过({'; '.join(details)})"
+
     if op == "event_exists":
         et = pred["event_type"]
         hits = ev_by_type.get(et, [])
@@ -166,6 +178,13 @@ def evaluate_predicate(
         val = hits[-1].payload.get(field)
         if cmp_op == "nonempty":
             ok = _is_nonempty(val)
+        elif cmp_op == "today":
+            # 2026-12-11 单子修法：日期字段必须等于今天（Asia/Shanghai），
+            # 昨天的凭证不算数。值非法/缺失时判不过，不静默放行。
+            try:
+                ok = _parse_date(val).isoformat() == today_ymd()
+            except (ValueError, TypeError, AttributeError):
+                ok = False
         elif cmp_op == "bool":
             ok = bool(val) is bool(target)
         elif cmp_op == "==":

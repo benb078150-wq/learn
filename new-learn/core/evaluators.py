@@ -100,7 +100,7 @@ def compute_condition_states(
     *,
     now: datetime | None = None,
 ) -> dict[str, bool]:
-    """Evaluator #1: compute real boolean states for all 4 conditional_triggered expected events."""
+    """Evaluator #1: compute real boolean states for all 5 conditional_triggered expected events."""
     cur = now or now_dt()
     day = cur.date().isoformat()
     edb, pdb = Path(events_db), Path(projections_db)
@@ -131,11 +131,27 @@ def compute_condition_states(
         finally:
             pcon.close()
 
+    # 2026-12-11 单子修法：场次开着但没锁队 → 盯守报出来。
+    # 条件不用 session.opened：2026-12-11 晚实测场次开着却没有 session.opened
+    # 事件（开场没走 L1 落盘），用“今天已有背词动作”作场次开着的实测信号。
+    vocab_active_today = False
+    queue_locked_today = False
+    if edb.exists():
+        store = EventStore(edb)
+        for ev in store.iter_events(include_synthetic=False, upcast=False):
+            if ev.ts[:10] != day:
+                continue
+            if ev.event_type in ("vocab.graded", "vocab.relearn_completed"):
+                vocab_active_today = True
+            elif ev.event_type == "vocab.queue_locked" and ev.payload.get("date") == day:
+                queue_locked_today = True
+
     return {
         "exp_cond_vocab_graded": not is_pause,
         "exp_cond_kp_review_sparse": has_due_recheck_or_mastered,
         "exp_cond_monthly_two_metrics": monthly_due,
         "exp_cond_fsrs_param_fit": (vocab_log_count >= 400) and _fsrs_optimizer_deps_installed(),
+        "exp_cond_vocab_queue_locked": vocab_active_today and not queue_locked_today,
     }
 
 

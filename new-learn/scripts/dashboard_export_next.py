@@ -245,7 +245,9 @@ def main() -> int:
             "new_quota_today": eff_new_quota,
             "load_count": load_count,
             "rev_due": due_rev,
-            "rev_new": min(10, rev_new_count),
+            # 2026-12-14 ⑨修法：反向新卡展示与阀同帽 min(10, 阀给定额, 池数)，
+            # 与 V2 实际可锁数一致。
+            "rev_new": min(10, eff_new_quota, rev_new_count),
         },
         "stuck": {"open": stuck_open, "old_over_10d": stuck_old},
         "mistakes": mistakes,

@@ -117,6 +117,7 @@ class TransitionGate:
         to_station: str,
         provided_self_reports: dict[str, dict] | None = None,
         synthetic: bool = False,
+        _route_only: bool = False,
     ) -> dict:
         """只读校验（`try_advance` 与 `precheck` 共享，同一输入同过同拒）。
 
@@ -127,6 +128,12 @@ class TransitionGate:
         ② 终态重开——卡在 END 时只许去 `handoff:*` 伪站，或流 JSON 以
         `reopen_from_end: true` 声明的重开站，其余一律拒绝。
         全程不写事件、不改卡状态；不通过时抛 `GateRejectedError`。
+
+        `_route_only`（私有，默认 False，仅 `precheck_route` 可传 True）：
+        为 True 时跳过 exit_evidence 凭证校验与分支谓词求值，只验
+        “分支存在 + 当前站”。除 `precheck_route` 外，任何调用方都不许传
+        True——把跳过开关做成通用参数面等于给全系统留一扇“跳过凭证”
+        的后门（2026-12-15 原子性 ①⑤，v3 §5.2）。
         """
         if flow_id not in self.flows:
             raise GateRejectedError(f"未知流: {flow_id}")
@@ -201,7 +208,8 @@ class TransitionGate:
         any_cross_checkable = False
 
         # Pass 1: validate evidence presence and evaluate exit_evidence predicates BEFORE any writes
-        for req in st.get("exit_evidence", []):
+        # (_route_only 时整段跳过：路由预检不验凭证；见 _validate_transition docstring)
+        for req in ([] if _route_only else st.get("exit_evidence", [])):
             key = req["key"]
             kind = req["kind"]
             req_type = req["required_event_type"]
@@ -282,7 +290,12 @@ class TransitionGate:
                 })
 
         # Evaluate target branch predicate(s) declared in flows/*.json
-        branch_preds = [b.get("predicate") for b in matching_branches if b.get("predicate") is not None]
+        # (_route_only 时整段跳过：路由预检不验分支谓词)
+        branch_preds = (
+            [b.get("predicate") for b in matching_branches if b.get("predicate") is not None]
+            if not _route_only
+            else []
+        )
         if branch_preds:
             branch_ok = False
             branch_attempts: list[dict] = []
@@ -372,6 +385,45 @@ class TransitionGate:
             "evidence_refs": ctx["evidence_refs"],
             "predicates_evaluated": ctx["predicates_evaluated"],
             "pending_self_reports": [req["key"] for req, _ in ctx["pending_self_reports"]],
+            "idempotent_replay": ctx["idempotent_replay"],
+            "existing_stamp_id": (
+                ctx["existing_stamp"].event_id if ctx["existing_stamp"] is not None else None
+            ),
+        }
+
+    def precheck_route(
+        self,
+        *,
+        flow_id: str,
+        entity_id: str,
+        card_id: str,
+        from_station: str,
+        to_station: str,
+        synthetic: bool = False,
+    ) -> dict:
+        """路由预检（2026-12-15 原子性 ①⑤，v3 §5.2）：只验“分支存在 +
+        当前站”，不验 exit_evidence 凭证与分支谓词，不写任何事件。
+
+        只保证“这条边存在且卡在 from 站”，不保证写分后终检能过。
+        不接受 provided_self_reports（路由预检不验凭证，自报无处可放）。
+        返回值强制带 route_only: True，且不含 evidence_refs /
+        predicates_evaluated（这两项在路由预检里无定义，缺键本身就是
+        第二重标记）。全仓唯一传 _route_only 的调用方。
+        """
+        ctx = self._validate_transition(
+            flow_id=flow_id,
+            entity_id=entity_id,
+            card_id=card_id,
+            from_station=from_station,
+            to_station=to_station,
+            synthetic=synthetic,
+            _route_only=True,
+        )
+        return {
+            "allowed": True,
+            "route_only": True,
+            "current_station": ctx["current_station"],
+            "entry_stations": ctx["entry_stations"],
             "idempotent_replay": ctx["idempotent_replay"],
             "existing_stamp_id": (
                 ctx["existing_stamp"].event_id if ctx["existing_stamp"] is not None else None

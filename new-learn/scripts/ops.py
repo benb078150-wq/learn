@@ -12,7 +12,7 @@
   kp-due [--day D]                 KP 到期队列（FSRS 保持率分诊序，与演练对账同逻辑）
   kp-checklist --kp ID --items a,b,c    K2 拉块清单
   kp-activate --kp ID [--defer-until D --defer-count N --defer-choice clear|split|drop]   K3 讲解激活/顺延
-  session-open --id S --type T --protocol PATH   L1 开场（盘哈希现算现验）
+  session-open [--id S] --type T --protocol PATH   L1 开场（盘哈希现算现验；--id 省略时按 s_YYYYMMDDHHMMSSffffff_0001 现拼）
   session-grid --id S --grid G --minutes M       L3 五格计时落账
   session-close-log --id S --subject X --summary T --metric-name N --metric-value V   L4 收尾落账
   session-close-check [--day D] [--rest]         L5 收尾对账（缺项退出码 1；--rest 走休息日/省电绿灯）
@@ -169,7 +169,8 @@ def _vocab_snapshot(day: str) -> dict:
         "due_count": load, "load_count": load,
         "quota_base": _quota_base(), "valve_cap": cap,
         "new_candidates": new_pool[:cap],
-        "rev_new_candidates": rev_new_pool[:10],
+        # 2026-12-14 ⑨修法：反向新卡候选与阀同帽 min(10, cap)，与 V2 实际锁数一致。
+        "rev_new_candidates": rev_new_pool[:min(10, cap)],
         "rev_new_pool_count": len(rev_new_pool),
         "nails": nails,
     }
@@ -239,6 +240,34 @@ def cmd_vocab_enrich(args) -> int:
     rec = vf.v5_enrich_weak_word(word=args.word, hook=args.hook, example=args.example)
     rebuild_all(ctx.events_db, ctx.projections_db)
     print(json.dumps({"enriched": args.word, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_vocab_stage_enrich(args) -> int:
+    """2026-12-14 ⑧修法：随编随记。只写一条 vocab.enriched；投影不消费
+    enriched，故不调 rebuild_all（重建是纯成本）。"""
+    ctx = _ctx()
+    vf = VocabFlow(EventStore(ctx.events_db))
+    rec = vf.v5_stage_hook_example(word=args.word, hook=args.hook, example=args.example,
+                                   direction=getattr(args, "direction", "fwd") or "fwd")
+    print(json.dumps({"staged": args.word, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_vocab_close_staged(args) -> int:
+    """2026-12-14 ⑧修法：收尾补齐已随编随记的词。word_upserted 喂投影，故调 rebuild_all。
+
+    2026-12-15 晚补：卡已随评分离开 V5 且 hook 已落账时 v5_close_staged 返回
+    skipped dict（不写事件），这里直接报 skipped、退出 0，不调 rebuild_all。
+    """
+    ctx = _ctx()
+    vf = VocabFlow(EventStore(ctx.events_db))
+    res = vf.v5_close_staged(word=args.word, direction=getattr(args, "direction", "fwd") or "fwd")
+    if isinstance(res, dict):
+        print(json.dumps({"closed_staged": args.word, **res}, ensure_ascii=False))
+        return 0
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"closed_staged": args.word, "event_id": res.event_id}, ensure_ascii=False))
     return 0
 
 
@@ -423,17 +452,31 @@ def cmd_kp_review(args) -> int:
     return 0
 
 
+def _default_protocol_path() -> Path:
+    """2026-12-15 晚：--rest 开休息场要规矩文件，默认两条腿协议（与开场步骤同一出处）。"""
+    return Path(__file__).resolve().parent.parent.parent / "custom-skills" / "two-legs-study-protocol" / "SKILL.md"
+
+
+def _new_session_id() -> str:
+    """场次号生成（2026-12-15 晚定，连续两晚没开单的根因：--id 是自由字符串，
+    代码里无格式可循，助手以“不知道格式”跳过开场）。
+    格式 s_YYYYMMDDHHMMSSffffff_0001（20 位微秒时间戳 + _0001，与 12-04 后
+    惯例一致，如 s_20261214224500000000_0001）；卡号即 card_session_<场次号>。"""
+    return f"s_{now_dt().strftime('%Y%m%d%H%M%S%f')}_0001"
+
+
 def cmd_session_open(args) -> int:
     ctx = _ctx()
     sf = SessionFlow(EventStore(ctx.events_db))
     proto = Path(args.protocol)
     if not proto.exists():
         return fail(f"规矩文件不存在：{proto}")
-    res = sf.l1_open_session(session_id=args.id, session_type=args.type, protocol_file=proto,
+    sid = args.id or _new_session_id()
+    res = sf.l1_open_session(session_id=sid, session_type=args.type, protocol_file=proto,
                              expected_protocol_sha256=compute_file_sha256(proto),
                              pending_handoff_ids=_split_csv(args.pending_handoff_ids) or None)
     rebuild_all(ctx.events_db, ctx.projections_db)
-    print(json.dumps({"opened": args.id, "reread_stamp": res.get("reread_stamp")}, ensure_ascii=False))
+    print(json.dumps({"opened": sid, "reread_stamp": res.get("reread_stamp")}, ensure_ascii=False))
     return 0
 
 
@@ -448,11 +491,15 @@ def cmd_session_grid(args) -> int:
 
 def cmd_session_close_log(args) -> int:
     ctx = _ctx()
-    sf = SessionFlow(EventStore(ctx.events_db))
+    store = EventStore(ctx.events_db)
+    sf = SessionFlow(store)
     res = sf.l4_prefill_and_log_closing(session_id=args.id, subject=args.subject, summary=args.summary,
                                         metric_name=args.metric_name, metric_value=args.metric_value)
+    # 2026-12-11 单子修法：收场去掉当天单子（退役记录，审计用；评分校验
+    # 不查它，日期才是真正的过期——避免误收场后当天余下评分无路可走）。
+    manifest = VocabFlow(store).v2_close_manifest()
     rebuild_all(ctx.events_db, ctx.projections_db)
-    print(json.dumps({"closed_log": args.id, "draft": res.get("draft")}, ensure_ascii=False))
+    print(json.dumps({"closed_log": args.id, "draft": res.get("draft"), "manifest_closed": manifest}, ensure_ascii=False))
     return 0
 
 
@@ -462,9 +509,36 @@ def _latest_session_id(day: str) -> str | None:
     try:
         row = con.execute("SELECT id FROM proj_sessions WHERE substr(created_at,1,10)=? ORDER BY created_at DESC LIMIT 1",
                           (day,)).fetchone()
-        return row[0] if row else None
+        if row:
+            return row[0]
     finally:
         con.close()
+    # 2026-12-17 修：投影缺行时回落到活账 events.db（12-16 场次因 L4 缺失未进投影，
+    # 兜底检查据此误报“找不到场次”）。只认当日场次证据：开场（session.opened，ts 日期
+    # == day）或收尾审计（session.closed_audit，payload day == day）；休息场不计入，
+    # 休息日仍走 --rest。投影与活账都找不到，才是真的无场次。
+    econ = _ro(ctx.events_db)
+    try:
+        rows = econ.execute(
+            "SELECT entity_id, event_type, payload_json FROM events "
+            "WHERE event_type IN ('session.opened', 'session.closed_audit') AND substr(ts,1,10)=? "
+            "ORDER BY ts DESC",
+            (day,),
+        ).fetchall()
+        for r in rows:
+            try:
+                p = json.loads(r["payload_json"])
+            except Exception:
+                p = {}
+            if p.get("rest_or_power_save"):
+                continue
+            if r["event_type"] == "session.opened":
+                return r["entity_id"]
+            if r["event_type"] == "session.closed_audit" and p.get("day") == day:
+                return r["entity_id"]
+        return None
+    finally:
+        econ.close()
 
 
 def cmd_session_close_check(args) -> int:
@@ -475,10 +549,29 @@ def cmd_session_close_check(args) -> int:
     sid = args.id or _latest_session_id(day)
     if args.rest:
         sid = sid or f"rest_{day}"
+        # 2026-12-15 晚补：休息日卡是现拼的、从未开场，直接跑 L5 会被门卫以
+        # “无过站记录、只能从 L1 进”拒（与 12-14 收尾、22:20 D1 同类）。
+        # L1->L5 分支的凭证要求 session.opened（rest_or_power_save），
+        # 唯一的合法入口是先走 l1_open_session(rest) 开休息场，再跑 L5。
+        # 卡已有过站记录时不重开（幂等重入会放行 L5->L6）。
+        store = EventStore(ctx.events_db)
+        if store.latest_card_station_passed("session", f"card_session_{sid}") is None:
+            proto = Path(getattr(args, "protocol", None) or _default_protocol_path())
+            if not proto.exists():
+                return fail(f"规矩文件不存在：{proto}（--rest 须先开休息场，开场要规矩文件）")
+            sf.l1_open_session(session_id=sid, session_type="evening", protocol_file=proto,
+                               expected_protocol_sha256=compute_file_sha256(proto),
+                               rest_or_power_save="rest")
         res = sf.l5_closing_audit(session_id=sid, day=day, rest_or_power_save=True)
     else:
         if not sid:
-            return fail(f"{day} 在 proj_sessions 里找不到场次，无法收尾对账（如实为休息日用 --rest）")
+            return fail(f"{day} 在投影与活账里都找不到场次，无法收尾对账（如实为休息日用 --rest）")
+        # 2026-12-15 晚补：场次从未开场（卡无过站记录）时不许直接跑 L5——
+        # 门卫的报错（“只能从入口站 L1 进，调用想从 L5 进”）会把人往门卫 bug
+        # 上引，真相是这场根本没开单。先报清真相，缺口留给开场补，别硬关。
+        store = EventStore(ctx.events_db)
+        if store.latest_card_station_passed("session", f"card_session_{sid}") is None:
+            return fail(f"场次 {sid} 从未开场（卡无过站记录），无法收尾对账；先按开场步骤开单，或把缺口明确留出来，勿直接跑收尾")
         res = sf.l5_closing_audit(session_id=sid, day=day)
     rebuild_all(ctx.events_db, ctx.projections_db)
     print(json.dumps({"session_id": sid, "day": day, "passed": res["passed"], "gaps": res.get("gaps", [])},
@@ -489,9 +582,10 @@ def cmd_session_close_check(args) -> int:
 def cmd_session_owe(args) -> int:
     ctx = _ctx()
     sf = SessionFlow(EventStore(ctx.events_db))
-    rec = sf.l5_record_owe(day=args.day or today_ymd(), check_name=args.check, reason=args.reason, note=args.note or "")
+    words = [w.strip() for w in (args.words or "").split(",") if w.strip()]
+    rec = sf.l5_record_owe(day=args.day or today_ymd(), check_name=args.check, reason=args.reason, note=args.note or "", words=words)
     rebuild_all(ctx.events_db, ctx.projections_db)
-    print(json.dumps({"owe_recorded": args.check, "reason": args.reason, "event_id": rec.event_id}, ensure_ascii=False))
+    print(json.dumps({"owe_recorded": args.check, "reason": args.reason, "words": words, "event_id": rec.event_id}, ensure_ascii=False))
     return 0
 
 
@@ -508,8 +602,30 @@ def cmd_brief(args) -> int:
         stuck = [dict(r) for r in con.execute(
             "SELECT id, title, subject, status, recheck_at FROM proj_stuck WHERE status IN ('open','rechecking') ORDER BY created_at")]
         owes = [dict(r) for r in con.execute(
-            "SELECT owe_key, day, check_name, reason, expires_at FROM proj_owes WHERE expires_at>? ORDER BY expires_at",
+            "SELECT owe_key, day, check_name, reason, expires_at, words_json FROM proj_owes WHERE expires_at>? ORDER BY expires_at",
             (now_iso,))]
+        # 2026-12-15 晚补：B9 顺延语义要求过期 owe 顶到下一场开场清单首位，
+        # 但旧口径只查未过期 owe，过期 owe 一到点就从 brief 里消失（12-12 那笔
+        # 2026-12-15 01:22 过期后即不可见，12-13 那笔 2026-12-16 00:15 到期后同然）。
+        # 改为另列 owes_expired（已过期未销账，按 expires_at 排序），开场置顶处理；
+        # owes_active 口径不变（未过期），不破坏既有取数方。
+        owes_expired = [dict(r) for r in con.execute(
+            "SELECT owe_key, day, check_name, reason, expires_at, words_json FROM proj_owes WHERE expires_at<=? ORDER BY expires_at",
+            (now_iso,))]
+        for o in owes_expired:
+            try:
+                o["words"] = json.loads(o.pop("words_json") or "[]")
+            except (ValueError, TypeError):
+                o["words"] = []
+                o.pop("words_json", None)
+        for o in owes:
+            # 2026-12-14 ⑦修法：开场 brief 输出每条 owe 的词单（旧 owe 无词单时为空单），
+            # 供 B9 顺延人工置顶；不自动塞进 V2 队列。
+            try:
+                o["words"] = json.loads(o.pop("words_json") or "[]")
+            except (ValueError, TypeError):
+                o["words"] = []
+                o.pop("words_json", None)
         last_session = con.execute("SELECT MAX(created_at) FROM proj_sessions").fetchone()[0]
         last_vocab = con.execute("SELECT MAX(review_time) FROM proj_vocab_log").fetchone()[0]
     finally:
@@ -521,6 +637,7 @@ def cmd_brief(args) -> int:
         "kp": {"total": kp_total, "status_counts": status_counts, "due_count": len(_kp_due(day))},
         "stuck_open": stuck,
         "owes_active": owes,
+        "owes_expired": owes_expired,
         "vocab": {"due_fwd": len(snap["due_fwd"]), "due_rev": len(snap["due_rev"]),
                   "load_count": snap["load_count"], "valve_cap": snap["valve_cap"],
                   "quota_base": snap["quota_base"], "rev_new": len(snap["rev_new_candidates"]),
@@ -558,11 +675,14 @@ def cmd_watch_audit(args) -> int:
     cond_states = compute_condition_states(ctx.events_db, ctx.projections_db)
     sil_inputs = compute_silence_inputs(ctx.events_db, ctx.projections_db)
     run_id = f"canary_{today_ymd()}"
-    # 整链重跑用新卡（gate 所有者定，2026-12-10）：当日整轮已终结（卡在 END）
-    # 时重跑须换 run_id，否则 d1 从 D1 出发会被当前站校验拒。卡在半程（D2/D5）
-    # 时不换——重跑 d1 是幂等 no-op，可直接续跑。
+    # 2026-12-15 晚补：当日整轮已跑过（卡已有过站记录）时重跑必须换新卡
+    # （gate 所有者定，2026-12-10 的旧口径只在卡到 END 时换 run_id 是错的：
+    # 门卫的幂等重入只认“最新戳恰好等于本次转移”——卡在 D5 时 d1 想从 D1
+    # 出发会被站序校验拒，2026-12-15 22:20 即此例；卡在 D2 时 d1 去 D5
+    # 同样会被拒，而去向要跑完 d1 才知道。索性卡有任何过站记录就换新 run_id，
+    # 整轮走新卡；当日首跑卡无记录，不换）。
     _last = store.latest_card_station_passed("watch", f"card_watch_{run_id}")
-    if _last is not None and (_last.station_to or _last.station_from) == "END":
+    if _last is not None:
         run_id = f"canary_{today_ymd()}_{now_dt().strftime('%H%M%S')}"
 
     try:
@@ -1411,6 +1531,10 @@ def main(argv=None) -> int:
     p.add_argument("--twice-confirmed", action="store_true"); p.set_defaults(fn=cmd_vocab_grade)
     p = sub.add_parser("vocab-enrich"); p.add_argument("--word", required=True); p.add_argument("--hook", required=True)
     p.add_argument("--example", required=True); p.set_defaults(fn=cmd_vocab_enrich)
+    p = sub.add_parser("vocab-stage-enrich"); p.add_argument("--word", required=True); p.add_argument("--hook", required=True)
+    p.add_argument("--example", required=True); p.add_argument("--direction", default="fwd"); p.set_defaults(fn=cmd_vocab_stage_enrich)
+    p = sub.add_parser("vocab-close-staged"); p.add_argument("--word", required=True)
+    p.add_argument("--direction", default="fwd"); p.set_defaults(fn=cmd_vocab_close_staged)
     p = sub.add_parser("vocab-relearn"); p.add_argument("--day"); p.add_argument("--word"); p.add_argument("--rating", type=int, default=3); p.add_argument("--source-tag", default="")
     p.set_defaults(fn=cmd_vocab_relearn)
     p = sub.add_parser("vocab-nails"); p.set_defaults(fn=cmd_vocab_nails)
@@ -1430,7 +1554,7 @@ def main(argv=None) -> int:
     p.add_argument("--unarchive", action="store_true"); p.set_defaults(fn=cmd_kp_archive)
     p = sub.add_parser("kp-review"); p.add_argument("--kp", required=True); p.add_argument("--rating", type=int, required=True)
     p.add_argument("--hint-level", type=int, default=0); p.set_defaults(fn=cmd_kp_review)
-    p = sub.add_parser("session-open"); p.add_argument("--id", required=True)
+    p = sub.add_parser("session-open"); p.add_argument("--id", required=False, default=None)
     p.add_argument("--type", required=True, choices=["evening", "vocab", "exercise", "english"])
     p.add_argument("--protocol", required=True); p.add_argument("--pending-handoff-ids")
     p.set_defaults(fn=cmd_session_open)
@@ -1439,10 +1563,10 @@ def main(argv=None) -> int:
     p = sub.add_parser("session-close-log"); p.add_argument("--id", required=True); p.add_argument("--subject", required=True)
     p.add_argument("--summary", required=True); p.add_argument("--metric-name", required=True)
     p.add_argument("--metric-value", type=float, required=True); p.set_defaults(fn=cmd_session_close_log)
-    p = sub.add_parser("session-close-check"); p.add_argument("--day"); p.add_argument("--id")
-    p.add_argument("--rest", action="store_true"); p.set_defaults(fn=cmd_session_close_check)
+    p = sub.add_parser("session-close-check"); p.add_argument("--day"); p.add_argument("--id"); p.add_argument("--rest", action="store_true"); p.add_argument("--protocol", default=None); p.set_defaults(fn=cmd_session_close_check)
     p = sub.add_parser("session-owe"); p.add_argument("--check", required=True); p.add_argument("--reason", required=True)
-    p.add_argument("--day"); p.add_argument("--note"); p.set_defaults(fn=cmd_session_owe)
+    p.add_argument("--day"); p.add_argument("--note"); p.add_argument("--words", help="逗号分隔的词单，如 exercise,immediately")
+    p.set_defaults(fn=cmd_session_owe)
     p = sub.add_parser("brief"); p.set_defaults(fn=cmd_brief)
     p = sub.add_parser("watch-audit"); p.add_argument("--observed-crons-file"); p.set_defaults(fn=cmd_watch_audit)
     p = sub.add_parser("watch-duty"); p.set_defaults(fn=cmd_watch_duty)

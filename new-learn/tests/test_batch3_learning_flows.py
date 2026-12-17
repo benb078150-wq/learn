@@ -21,6 +21,7 @@ Tests positive & negative gates for:
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -35,6 +36,8 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from core.clock import TZ_SHANGHAI
 from core.events import EventStore
+from core.fsrs_adapter import new_card_json
+from core.gate import GateRejectedError
 from core.projections import rebuild_all, verify_synthetic_isolation
 from core.runtime import get_runtime
 from flows.kp_flow import KPFlow, KPFlowError
@@ -56,9 +59,28 @@ class TestBatch3LearningFlows(unittest.TestCase):
         self.session = SessionFlow(self.store)
         self.weekly = WeeklyFlow(self.store)
         self.day0 = datetime(2026, 12, 9, 20, 0, tzinfo=TZ_SHANGHAI)
+        self._saved_clock = os.environ.get("STUDY_CLOCK")
+        self._saved_clock_file = os.environ.get("STUDY_CLOCK_FILE")
 
     def tearDown(self) -> None:
+        if self._saved_clock is None:
+            os.environ.pop("STUDY_CLOCK", None)
+        else:
+            os.environ["STUDY_CLOCK"] = self._saved_clock
+        if self._saved_clock_file is None:
+            os.environ.pop("STUDY_CLOCK_FILE", None)
+        else:
+            os.environ["STUDY_CLOCK_FILE"] = self._saved_clock_file
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _set_mock_today(self, day: str) -> None:
+        """2026-12-11 单子修法：V2 谓词按真实今天验 pick 日期；多日场景测试须
+        把虚拟时钟拨到当前场景日，否则锁队 fan-out 的 V2→V3/V7/V6 会被拒。
+        只在本文件背词测试的 assemble 处调用，tearDown 恢复环境变量。"""
+        clock_file = self.tmp / "clock.json"
+        clock_file.write_text(json.dumps({"now": f"{day}T20:00:00+08:00"}), encoding="utf-8")
+        os.environ["STUDY_CLOCK"] = "mock"
+        os.environ["STUDY_CLOCK_FILE"] = str(clock_file)
 
     def _card_station(self, flow: str, entity: str, card: str) -> str | None:
         cur = None
@@ -79,6 +101,7 @@ class TestBatch3LearningFlows(unittest.TestCase):
         self.assertEqual(brake_valve_cap(140, 20), 20)
         self.assertEqual(brake_valve_cap(141, 20), 8)
         self.assertEqual(brake_valve_cap(181, 20), 0)
+        self._set_mock_today("2026-12-09")
         q = self.vocab.v2_assemble_daily_queue(
             day="2026-12-09",
             daily_new_quota=20,
@@ -130,6 +153,7 @@ class TestBatch3LearningFlows(unittest.TestCase):
         # Production rhythm: each grading day starts with a V2 assembly, and a
         # nail is worked (V6) before its grade so the card is back at V3.
         def assemble(day: str, nails: list | None = None) -> dict:
+            self._set_mock_today(day)
             return self.vocab.v2_assemble_daily_queue(
                 day=day, daily_new_quota=20, due_fwd_words=["until"], due_rev_words=[],
                 new_candidates=[], rev_new_candidates=[], nails_words=nails or [],
@@ -202,6 +226,188 @@ class TestBatch3LearningFlows(unittest.TestCase):
         )
         self.assertEqual(ev_v7.evidence_kind, "self_report")
         self.assertEqual(res_v7["rev_due_after"], "2026-12-09")  # pulled back to today!
+
+    def test_vocab_brake_valve_caps_reverse_new_cards(self) -> None:
+        # 2026-12-14 ⑨修法：反向新卡 = min(10, 阀给定额)。到期队列直通，不受阀管。
+        # 负载用同一到期词重复计数来模拟（阀只读 len(due_fwd)+len(due_rev)），
+        # 避免为测一档阀而入库 200 个词；反向候选是 10 个真实 tier-1 词。
+        words = [f"rev{i}" for i in range(10)]
+        for w in words:
+            self.vocab.v1_ingest_word(word=w, tier=1, meaning=f"{w}的含义", now=self.day0)
+        self.vocab.v1_ingest_word(word="dueword", tier=2, meaning="到期词", now=self.day0)
+
+        # 负载 150（141-180 档，阀给 8）：反向新卡最多 8 个。
+        self._set_mock_today("2026-12-09")
+        q = self.vocab.v2_assemble_daily_queue(
+            day="2026-12-09", daily_new_quota=20,
+            due_fwd_words=["dueword"] * 150, due_rev_words=[],
+            new_candidates=[], rev_new_candidates=words,
+        )
+        self.assertEqual(q["due_load"], 150)
+        self.assertEqual(q["effective_new_cap"], 8)
+        self.assertEqual(q["effective_rev_new_cap"], 8)
+        self.assertEqual(q["new_rev"], words[:8])
+
+        # 负载 200（>180 档，阀给 0）：反向新卡 0 个。
+        self._set_mock_today("2026-12-10")
+        q2 = self.vocab.v2_assemble_daily_queue(
+            day="2026-12-10", daily_new_quota=20,
+            due_fwd_words=["dueword"] * 200, due_rev_words=[],
+            new_candidates=[], rev_new_candidates=words,
+        )
+        self.assertEqual(q2["due_load"], 200)
+        self.assertEqual(q2["effective_new_cap"], 0)
+        self.assertEqual(q2["effective_rev_new_cap"], 0)
+        self.assertEqual(q2["new_rev"], [])
+
+        # 负载小（<=140 档，阀给满 20）：反向新卡仍为硬帽 10 个。
+        self._set_mock_today("2026-12-11")
+        q3 = self.vocab.v2_assemble_daily_queue(
+            day="2026-12-11", daily_new_quota=20,
+            due_fwd_words=["dueword"], due_rev_words=[],
+            new_candidates=[], rev_new_candidates=words,
+        )
+        self.assertEqual(q3["effective_new_cap"], 20)
+        self.assertEqual(q3["effective_rev_new_cap"], 10)
+        self.assertEqual(q3["new_rev"], words)
+
+    def test_vocab_stranded_cards_act_from_current_station(self) -> None:
+        # 2026-12-11 修：评分/回炉/补例句不再硬编码 from_station。真实场次是
+        # “钉子户置顶后直接评分”，不先跑 V6 专项——卡停在 V6（锁队列置顶、
+        # 评分路由送进）或 V4（待回炉）时，硬编码 V3/V7/V4/V5 会被门卫以
+        # “站序错位”拒绝（分和事件照落、戳失败；活库实测 42 张卡滞留 V6、
+        # 14 张卡滞留 V4，V6 出站记录 0 条）。修后动作从卡的当前站出发。
+        def station_of(card_id: str) -> str | None:
+            st = self.store.latest_card_station_passed("vocab", card_id, include_synthetic=False)
+            return (st.station_to or st.station_from) if st is not None else None
+
+        def assemble(day: str, due_fwd=None, due_rev=None, nails=None) -> dict:
+            self._set_mock_today(day)
+            return self.vocab.v2_assemble_daily_queue(
+                day=day, daily_new_quota=20,
+                due_fwd_words=due_fwd or [], due_rev_words=due_rev or [],
+                new_candidates=[], rev_new_candidates=[], nails_words=nails or [],
+            )
+
+        # 先把 until 养成钉子户：3 次评 1（中间回炉+补例句走正常站）
+        self.vocab.v1_ingest_word(word="until", tier=1, meaning="直到", now=self.day0)
+        assemble("2026-12-09", due_fwd=["until"])
+        self.vocab.v3_grade_forward(word="until", rating=1, now=self.day0)
+        self.vocab.v4_complete_relearn(word="until", relearn_rating=3, now=self.day0)
+        self.vocab.v5_enrich_weak_word(
+            word="until", hook="un(不)+til(到) -> 直到那个时刻才停",
+            example="We must keep practicing daily until the final exam arrives.",
+        )
+        assemble("2026-12-10", due_fwd=["until"])
+        self.vocab.v3_grade_forward(word="until", rating=1, now=self.day0 + timedelta(days=1))
+        self.vocab.v4_complete_relearn(word="until", relearn_rating=3, now=self.day0 + timedelta(days=1))
+        assemble("2026-12-11", due_fwd=["until"])
+        self.vocab.v3_grade_forward(word="until", rating=1, now=self.day0 + timedelta(days=2))
+        self.assertEqual(station_of("card_vocab_until_fwd"), "V6")
+
+        # 锁队列置顶后直接评分（不跑 V6 专项）：钉子户优先路由，评 3 与评 1
+        # 都留 V6（评 1 不去 V4——去 V4 的是未成钉子户的词，见 culture 段）
+        assemble("2026-12-12", due_fwd=["until"], nails=["until"])
+        self.assertEqual(station_of("card_vocab_until_fwd"), "V6")
+        _, res = self.vocab.v3_grade_forward(word="until", rating=3, now=self.day0 + timedelta(days=3))
+        self.assertEqual(res["next_station"], "V6")
+        self.assertEqual(station_of("card_vocab_until_fwd"), "V6")
+        _, res = self.vocab.v3_grade_forward(word="until", rating=1, now=self.day0 + timedelta(days=3))
+        self.assertEqual(res["next_station"], "V6")
+        self.assertEqual(station_of("card_vocab_until_fwd"), "V6")
+
+        # 回炉直接从 V6 出发（soon 当晚的情形：回炉时卡仍在 V6），两次都落 V6
+        ev = self.vocab.v4_complete_relearn(word="until", relearn_rating=3, now=self.day0 + timedelta(days=3))
+        self.assertEqual(ev.station_to, "V6")
+        ev = self.vocab.v4_complete_relearn(word="until", relearn_rating=3, now=self.day0 + timedelta(days=3))
+        self.assertEqual(ev.station_to, "V6")
+        self.assertEqual(station_of("card_vocab_until_fwd"), "V6")
+
+        # 缺钩子的钉子户 culture：V4 卡连评 1 走 V4->V4 自环，第三次成
+        # 钉子户进 V6；回炉时缺钩子分流去 V5，补完例句后钉子户回 V6
+        self.vocab.v1_ingest_word(word="culture", tier=2, meaning="文化", now=self.day0)
+        assemble("2026-12-10", due_fwd=["culture"])
+        self.vocab.v3_grade_forward(word="culture", rating=1, now=self.day0 + timedelta(days=1))
+        self.assertEqual(station_of("card_vocab_culture_fwd"), "V4")
+        self.vocab.v3_grade_forward(word="culture", rating=1, now=self.day0 + timedelta(days=1))
+        self.assertEqual(station_of("card_vocab_culture_fwd"), "V4")
+        self.vocab.v3_grade_forward(word="culture", rating=1, now=self.day0 + timedelta(days=1))
+        self.assertEqual(station_of("card_vocab_culture_fwd"), "V6")
+        ev = self.vocab.v4_complete_relearn(word="culture", relearn_rating=3, now=self.day0 + timedelta(days=1))
+        self.assertEqual(ev.station_to, "V5")
+        self.assertEqual(station_of("card_vocab_culture_fwd"), "V5")
+        ev = self.vocab.v5_enrich_weak_word(
+            word="culture", hook="cult(耕)+ure -> 文化是耕出来的",
+            example="Every culture keeps its own stories and old songs alive.",
+        )
+        self.assertEqual(ev.station_to, "V6")
+        self.assertEqual(station_of("card_vocab_culture_fwd"), "V6")
+
+        # 补例句：卡在 V4 时直接 enrich（2026-12-10 的 11 次失败同款）
+        self.vocab.v1_ingest_word(word="absent", tier=3, meaning="缺席的", now=self.day0)
+        assemble("2026-12-11", due_fwd=["absent"])
+        self.vocab.v3_grade_forward(word="absent", rating=1, now=self.day0 + timedelta(days=2))
+        self.assertEqual(station_of("card_vocab_absent_fwd"), "V4")
+        ev = self.vocab.v5_enrich_weak_word(
+            word="absent", hook="ab(离开)+sent(在场) -> 不在场",
+            example="Three students were absent from class yesterday morning.",
+        )
+        self.assertEqual(ev.station_to, "V2")
+
+        # V5 卡再评 1 去 V4（补例句被跳过、次日重评的路径）
+        self.vocab.v1_ingest_word(word="bare", tier=3, meaning="光秃的", now=self.day0)
+        assemble("2026-12-12", due_fwd=["bare"])
+        self.vocab.v3_grade_forward(word="bare", rating=1, now=self.day0 + timedelta(days=3))
+        self.vocab.v4_complete_relearn(word="bare", relearn_rating=3, now=self.day0 + timedelta(days=3))
+        self.assertEqual(station_of("card_vocab_bare_fwd"), "V5")
+        self.vocab.v3_grade_forward(word="bare", rating=1, now=self.day0 + timedelta(days=3))
+        self.assertEqual(station_of("card_vocab_bare_fwd"), "V4")
+
+        # 反向卡同样：3 次评 1 成钉子户进 V6 后，直接评反向 3 分留 V6
+        for i, day in enumerate(("2026-12-13", "2026-12-14", "2026-12-15")):
+            assemble(day, due_rev=["until"])
+            self.vocab.v7_grade_reverse(
+                word="until", rating=1, twice_spelling_confirmed=True,
+                spelling_attempts_trace=["until", "until"], now=self.day0 + timedelta(days=4 + i),
+            )
+            if i < 2:
+                self.vocab.v4_complete_relearn(
+                    word="until", direction="rev", relearn_rating=3, now=self.day0 + timedelta(days=4 + i)
+                )
+        self.assertEqual(station_of("card_vocab_until_rev"), "V6")
+        assemble("2026-12-16", due_rev=["until"], nails=["until"])
+        _, res = self.vocab.v7_grade_reverse(word="until", rating=3, now=self.day0 + timedelta(days=7))
+        self.assertEqual(res["next_station"], "V6")
+        self.assertEqual(station_of("card_vocab_until_rev"), "V6")
+
+        # 防护仍在：没锁队列的 V2 卡直接评分仍被拒绝（2026-12-11 单子修法后，
+        # 单子校验比门卫更早拦住：VocabFlowError，不落分。2026-12-14 补 V2->V2
+        # 边后门卫不再是第二道防线——单子校验是唯一防线；V2->V2 谓词为空，
+        # 因回炉/补例句从 V2 出发时最新评分可能是旧的 1 分，不能按评分卡）。
+        self.vocab.v1_ingest_word(word="obscure", tier=7, meaning="模糊的", now=self.day0)
+        self.assertEqual(station_of("card_vocab_obscure_fwd"), "V2")
+        with self.assertRaises(VocabFlowError) as cm:
+            self.vocab.v3_grade_forward(word="obscure", rating=3, now=self.day0)
+        self.assertIn("不在今天", str(cm.exception))
+        self.assertEqual(
+            sum(1 for ev in self.store.iter_entity_events("vocab", "word:obscure:fwd", include_synthetic=False, upcast=False)
+                if ev.event_type == "vocab.graded"),
+            0,
+        )
+
+        # 防护仍在：迁移来的卡无任何过站记录，先锁队列（不是静默放过）
+        ghost_card = new_card_json(self.day0)
+        self.store.append(
+            flow_id="vocab", entity_id="word:ghost", card_id="card_vocab_ghost_fwd",
+            event_type="vocab.word_upserted", station_from="V1", station_to="V1",
+            actor="script", evidence_kind="verified",
+            payload={"word": "ghost", "phonetic": "", "meaning": "幽灵",
+                     "fsrs_card": ghost_card, "introduced": 0, "due": None,
+                     "example": "", "hook": "", "rev_card": ghost_card,
+                     "rev_introduced": 0, "rev_due": None, "tier": 1, "rev_eligible": True},
+        )
+        with self.assertRaises(VocabFlowError):
+            self.vocab.v3_grade_forward(word="ghost", rating=3, now=self.day0)
 
     def test_kp_flow_checklist_defer3_blind_judge_and_archive_freeze(self) -> None:
         # K1 title gate & syllabus gate
@@ -410,6 +616,7 @@ class TestBatch3LearningFlows(unittest.TestCase):
 
         # Problem 5 + 1 + 11 check: log a rating==1 vocab word with no relearn & no enrich, and NO session/metric yet
         self.vocab.v1_ingest_word(word="warm", tier=1, meaning="温暖的", now=self.day0)
+        self._set_mock_today("2026-12-09")
         self.vocab.v2_assemble_daily_queue(
             day="2026-12-09", daily_new_quota=20, due_fwd_words=["warm"], due_rev_words=[],
             new_candidates=[], rev_new_candidates=[],

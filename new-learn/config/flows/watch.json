@@ -40,6 +40,7 @@
         "weekly.leg_checked",
         "weekly.review_recorded",
         "vocab.graded",
+        "vocab.queue_locked",
         "kp.review_logged",
         "metric.logged",
         "watch.duty_report",

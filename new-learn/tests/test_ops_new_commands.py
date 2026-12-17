@@ -460,6 +460,39 @@ class TestOpsNewCommands(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(len(out["lines"]), 5)
 
+    # ------------------------------------------------- 2026-12-15 晚间场修复
+    def test_session_close_check_rest_opens_rest_session_first(self) -> None:
+        """2026-12-15 晚：--rest 的卡是现拼的、从未开场，先开休息场再跑 L5。"""
+        # 先落一条事件建库（close-check 开头 rebuild_all 要求库已存在）。
+        self.store.append(
+            flow_id="vocab", entity_id="word:seed", card_id="card_seed", event_type="vocab.word_upserted",
+            actor="script", evidence_kind="verified", payload={"word": "seed", "tier": 1, "meaning": "种子"},
+        )
+        day = ops.today_ymd()
+        rc, out, _ = _run_json(["session-close-check", "--rest", "--day", day,
+                                "--protocol", str(self.protocol)])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["passed"])
+        self.assertEqual(out["session_id"], f"rest_{day}")
+        opened = [e for e in self.store.iter_events(include_synthetic=False, upcast=False)
+                  if e.event_type == "session.opened" and e.payload.get("session_id") == f"rest_{day}"]
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0].payload.get("rest_or_power_save"), "rest")
+        stamps = [e for e in self.store.iter_events(include_synthetic=False, upcast=False)
+                  if e.event_type == "station.passed" and e.card_id == f"card_session_rest_{day}"]
+        self.assertEqual([(s.station_from, s.station_to) for s in stamps], [("L1", "L5"), ("L5", "L6")])
+
+    def test_session_close_check_never_opened_fails_clearly(self) -> None:
+        """2026-12-15 晚：场次从未开场（卡无过站记录）时报清真相，不许拿门卫报错顶。"""
+        self.store.append(
+            flow_id="vocab", entity_id="word:seed", card_id="card_seed", event_type="vocab.word_upserted",
+            actor="script", evidence_kind="verified", payload={"word": "seed", "tier": 1, "meaning": "种子"},
+        )
+        rc, out, err = _run(["session-close-check", "--id", "sess_never_opened"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("从未开场", out + err)
+        self.assertNotIn("只能从入口站", out + err)
+
     # ---------------------------------------------------------------- syschange X1-X6
     def test_syschange_chain(self) -> None:
         code_dir = self.tmp / "code"
@@ -509,6 +542,40 @@ class TestOpsNewCommands(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(out["alert_received"])
         self.assertEqual(out["business_pollution"], 0)
+
+    # ------------------------------------------------- 2026-12-15 晚间场修复
+    def test_session_open_without_id_generates_dated_id(self) -> None:
+        """2026-12-15 晚：session-open 不传 --id 时按 s_YYYYMMDDHHMMSSffffff_0001 现拼。"""
+        rc, out, _ = _run_json(["session-open", "--type", "vocab",
+                                "--protocol", str(self.protocol)])
+        self.assertEqual(rc, 0)
+        sid = out["opened"]
+        self.assertRegex(sid, r"^s_\d{20}_0001$")
+        opened = [e for e in self.store.iter_events(include_synthetic=False, upcast=False)
+                  if e.event_type == "session.opened"]
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0].payload["session_id"], sid)
+
+    def test_brief_lists_expired_owes_separately(self) -> None:
+        """2026-12-15 晚：B9——过期 owe 不许从 brief 里消失，另列 owes_expired。"""
+        from datetime import timedelta
+
+        from core.clock import now_dt
+        from flows.session_flow import SessionFlow
+        sf = SessionFlow(self.store)
+        past = now_dt() - timedelta(hours=49)
+        sf.l5_record_owe(day="2026-12-13", check_name="session-close-check",
+                         reason="session_not_held", note="过期测试", now=past)
+        rc, _, _ = _run(["session-owe", "--check", "vocab_relearn_pending",
+                         "--reason", "ben_deferred", "--day", "2026-12-15"])
+        self.assertEqual(rc, 0)
+        rc, out, _ = _run_json(["brief"])
+        self.assertEqual(rc, 0)
+        expired_keys = [o["owe_key"] for o in out["owes_expired"]]
+        self.assertIn("2026-12-13:session-close-check", expired_keys)
+        active_keys = [o["owe_key"] for o in out["owes_active"]]
+        self.assertNotIn("2026-12-13:session-close-check", active_keys)
+        self.assertIn("2026-12-15:vocab_relearn_pending", active_keys)
 
 
 if __name__ == "__main__":

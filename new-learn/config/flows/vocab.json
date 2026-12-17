@@ -96,7 +96,8 @@
       ],
       "produces_events": [
         "vocab.today_pick_recorded",
-        "vocab.queue_locked"
+        "vocab.queue_locked",
+        "vocab.manifest_closed"
       ],
       "consumes_events": [
         "vocab.word_upserted",
@@ -110,12 +111,12 @@
           "required_event_type": "vocab.queue_locked",
           "cross_checkable": false,
           "optional": true,
-          "description": "锁定事件落盘、互斥无双计、新词数<=min(quota,valve)",
+          "description": "锁定事件落盘、互斥无双计、新词数<=min(quota,valve)；锁队日期必须等于今天（2026-12-11 单子修法，昨天的锁不算）",
           "predicate": {
             "op": "event_payload_match",
             "event_type": "vocab.queue_locked",
             "field": "date",
-            "cmp": "nonempty"
+            "cmp": "today"
           }
         },
         {
@@ -124,12 +125,12 @@
           "required_event_type": "vocab.today_pick_recorded",
           "cross_checkable": false,
           "optional": false,
-          "description": "该词当日已锁定进队列（due/new/rev_due/rev_new/nail 任一 pick，逐词过站凭证）",
+          "description": "该词当日已锁定进队列（due/new/rev_due/rev_new/nail 任一 pick，逐词过站凭证）；pick 日期必须等于今天（2026-12-11 单子修法，昨天的不算）",
           "predicate": {
             "op": "event_payload_match",
             "event_type": "vocab.today_pick_recorded",
             "field": "date",
-            "cmp": "nonempty"
+            "cmp": "today"
           }
         }
       ],
@@ -153,6 +154,28 @@
           "when": "direction == 'fwd'",
           "to": "V3",
           "kind": "main"
+        },
+        {
+          "when": "back_to_pool",
+          "to": "V2",
+          "kind": "loop"
+        },
+        {
+          "when": "rating == 1",
+          "to": "V4",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "cmp": "==",
+            "value": 1
+          }
+        },
+        {
+          "when": "missing_hook_or_example -> enrich",
+          "to": "V5",
+          "kind": "branch"
         }
       ],
       "slo_reserved": {
@@ -177,7 +200,8 @@
         "评1到期日强制拉回当天"
       ],
       "produces_events": [
-        "vocab.graded"
+        "vocab.graded",
+        "vocab.grade_refused"
       ],
       "consumes_events": [
         "vocab.queue_locked"
@@ -323,8 +347,8 @@
           "kind": "verified",
           "required_event_type": "vocab.relearn_completed",
           "cross_checkable": false,
-          "optional": false,
-          "description": "当日存在评1之后的复抽事件或场次登记本轮回炉完结",
+          "optional": true,
+          "description": "2026-12-11 改为 optional：回炉动作必带此凭证（在场必验）；评分/补例句从 V4 出发时不带，不拦出站——否则待回炉卡无路可走",
           "predicate": {
             "op": "field_in_range",
             "event_type": "vocab.relearn_completed",
@@ -360,6 +384,18 @@
           }
         },
         {
+          "when": "rating == 1 -> still needs relearn",
+          "to": "V4",
+          "kind": "loop",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "cmp": "==",
+            "value": 1
+          }
+        },
+        {
           "when": "relearn_passed_or_round_done",
           "to": "V2",
           "kind": "loop"
@@ -381,7 +417,7 @@
       "is_terminal": false,
       "entry_condition": "V3/V4评1-2分且hook或example为空",
       "actions": [
-        "现场编例句与记忆钩子暂存事件队列，散场批量落盘",
+        "现场编例句与记忆钩子随编随记进事件账（vocab.enriched），收尾补齐过站；未随编随记的词散场批量落盘",
         "硬质检：hook非空、example>=5词含目标词、不含中文、不命中空壳模板(This X is good)"
       ],
       "produces_events": [
@@ -397,8 +433,8 @@
           "kind": "verified",
           "required_event_type": "vocab.enriched",
           "cross_checkable": false,
-          "optional": false,
-          "description": "质检通过且回读一致（空壳/含中文拒收）",
+          "optional": true,
+          "description": "2026-12-11 改为 optional：补例句动作必带此凭证（在场必验）；评分从 V5 出发时不带，不拦出站——否则待补例句卡无路可走",
           "predicate": {
             "op": "all",
             "predicates": [
@@ -444,6 +480,18 @@
           }
         },
         {
+          "when": "rating == 1 -> relearn",
+          "to": "V4",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "cmp": "==",
+            "value": 1
+          }
+        },
+        {
           "when": "enriched_ok",
           "to": "V2",
           "kind": "main"
@@ -483,8 +531,8 @@
           "kind": "verified",
           "required_event_type": "vocab.nail_session_logged",
           "cross_checkable": false,
-          "optional": false,
-          "description": "当场专项拆解事件+非空hook/example",
+          "optional": true,
+          "description": "专项拆解已记时必验（两字段非空）；未记时不拦出站——2026-12-11 修：锁队列与评分路由可把卡送进 V6 而不经专项，硬性要求会把卡锁死在 V6（实测 42 张卡零出站）。毕业仍由 V6->V2 的连续两次评 3 分支 predicate 把关",
           "predicate": {
             "op": "all",
             "predicates": [
@@ -515,11 +563,30 @@
           "to": "V2",
           "kind": "main",
           "predicate": {
-            "op": "consecutive_tail_count",
-            "event_type": "vocab.graded",
-            "field": "review_rating",
-            "value": 3,
-            "min_count": 2
+            "op": "any",
+            "predicates": [
+              {
+                "op": "consecutive_tail_count",
+                "event_type": "vocab.graded",
+                "field": "review_rating",
+                "value": 3,
+                "min_count": 2
+              },
+              {
+                "op": "not",
+                "predicates": [
+                  {
+                    "op": "count_since_last_reset",
+                    "event_type": "vocab.graded",
+                    "field": "review_rating",
+                    "count_value": 1,
+                    "reset_value": 3,
+                    "reset_consecutive": 2,
+                    "min_count": 3
+                  }
+                ]
+              }
+            ]
           }
         },
         {
@@ -534,6 +601,23 @@
           "predicate": {
             "op": "event_exists",
             "event_type": "vocab.nail_session_logged"
+          }
+        },
+        {
+          "when": "missing_hook_or_example -> enrich",
+          "to": "V5",
+          "kind": "branch"
+        },
+        {
+          "when": "rating == 1",
+          "to": "V4",
+          "kind": "branch",
+          "predicate": {
+            "op": "event_payload_match",
+            "event_type": "vocab.graded",
+            "field": "review_rating",
+            "cmp": "==",
+            "value": 1
           }
         }
       ],
@@ -559,6 +643,7 @@
       ],
       "produces_events": [
         "vocab.graded",
+        "vocab.grade_refused",
         "vocab.rev_twice_confirmed"
       ],
       "consumes_events": [

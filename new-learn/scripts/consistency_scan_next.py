@@ -93,12 +93,21 @@ RULES = [
     # 解释器」再出现即报（历史叙述已改写，不含此串）
     ("生产解释器旧口径 /usr/bin/python3", re.compile(
         r"生产解释器（/usr/bin/python3）|必须用 /usr/bin/python3"), None),
+    # V5 旧口径（2026-12-14 ⑧修法废除）：钩子/例句“暂存事件队列/待入库清单、
+    # 散场批量落盘”已改为随编随记进事件账（vocab.enriched）。规则文件里再出现
+    # 就是复述回潮。注：vocab-session/SKILL.md 的 L55 旧句随部署同步改，改完前
+    # 扫描会报这一处——那是预期的绊线，不是误报。
+    ("V5 旧口径 暂存事件队列/待入库清单", re.compile(r"暂存事件队列|待入库清单"), None),
     # 学习系统脚本一律用生产解释器（venv）跑；裸 python3 调 learn-system-next
     # 脚本是旧口径（2026-12-10 迁移）。只抓本系统脚本名，别的技能自家脚本不入。
     ("裸 python3 调学习系统脚本", re.compile(
         r"python3 ~/workspace/learn-system-next/scripts/"
         r"|python3 scripts/(ops|check_fsrs_prod|check_flow_graph|dashboard_export_next|"
         r"verify_dashboard_next|canary_next|judge_gate_next)\b"), None),
+    # session-close-check 旧口径（2026-12-17 修废除）：投影查不到 ≠ 当天无场次——
+    # 12-16 场次因 L4 缺失未进投影，检查须先查投影、再回落活账。旧报错串再出现即报。
+    # 注：本串原在 scripts/ops.py（代码），扫描范围是规则文档，平时不命中，仅作绊线。
+    ("session-close-check 旧口径 投影即全部", re.compile(r"在 proj_sessions 里找不到场次"), None),
 ]
 
 CANONICAL_PRIORITY = "计算机＞英语＞数学＞语文"

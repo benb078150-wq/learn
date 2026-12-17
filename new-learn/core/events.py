@@ -514,3 +514,17 @@ class EventStore:
             return int(ro.execute("SELECT COUNT(*) FROM events WHERE is_synthetic = 0").fetchone()[0])
         finally:
             ro.close()
+
+    def max_seq(self) -> int:
+        """只读：events 表当前最大 seq（空表返回 0）。
+
+        2026-12-15 原子性 ①⑤（v3 §5.5.3）：seq 区间守卫的下界读数。
+        注意：不要用 count_events() 代替 max_seq()——append-only 下两者
+        数值上恰好相等只是巧合，不是契约。
+        """
+        ro = self._connect_ro()
+        try:
+            row = ro.execute("SELECT MAX(seq) FROM events").fetchone()
+            return int(row[0]) if row is not None and row[0] is not None else 0
+        finally:
+            ro.close()

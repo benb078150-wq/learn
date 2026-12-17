@@ -314,6 +314,7 @@ CREATE TABLE proj_owes (
   reason      TEXT NOT NULL,
   note        TEXT NOT NULL DEFAULT '',
   substep     TEXT NOT NULL DEFAULT '',
+  words_json  TEXT NOT NULL DEFAULT '[]',
   expires_at  TEXT NOT NULL
 );
 
@@ -730,8 +731,8 @@ def _apply_event(con: sqlite3.Connection, ev: EventRecord) -> None:
         con.execute(
             """
             INSERT OR REPLACE INTO proj_owes
-              (owe_key, day, check_name, reason, note, substep, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+              (owe_key, day, check_name, reason, note, substep, words_json, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 p["owe_key"],
@@ -740,6 +741,7 @@ def _apply_event(con: sqlite3.Connection, ev: EventRecord) -> None:
                 p["reason"],
                 p.get("note") or "",
                 p.get("substep") or "",
+                json.dumps(p.get("words") or [], ensure_ascii=False),
                 p["expires_at"],
             ),
         )
@@ -757,6 +759,17 @@ def _apply_event(con: sqlite3.Connection, ev: EventRecord) -> None:
             "INSERT OR REPLACE INTO proj_rest_days (day, note, marked_at) VALUES (?, ?, ?)",
             (p.get("day") or ev.ts[:10], f"rest_or_power_save={mode}", ev.ts),
         )
+    elif et == "session.closed_audit" and not p.get("rest_or_power_save") and not ev.is_synthetic:
+        # 2026-12-17 修：已收尾但 L4 缺失的场次（如 12-16）没有 session.logged，
+        # 投影侧以收尾审计为准补一行 proj_sessions——只补缺行，绝不覆盖 L4 的实录
+        # （subject/summary 未知记空串；created_at 取审计时间，与 L4 行同为收尾时间口径）。
+        # 休息审计走上一分支（proj_rest_days），不进场次表；合成探针不进业务投影。
+        sid = ev.entity_id
+        if sid and not con.execute("SELECT 1 FROM proj_sessions WHERE id = ?", (sid,)).fetchone():
+            con.execute(
+                "INSERT INTO proj_sessions (id, subject, summary, created_at) VALUES (?, '', '', ?)",
+                (sid, ev.ts),
+            )
     elif et == "kp.checklist_pulled":
         # proj_checklists: driven by K2 `kp.checklist_pulled` (+ K3 deferral
         # below). SCHEMA MISMATCH (kept, not silently renamed): the table's

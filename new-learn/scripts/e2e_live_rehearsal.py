@@ -135,6 +135,15 @@ def run_rehearsal(
     ctx = get_runtime(out_dir / "sandbox_data")
     d = day or today_ymd()
     now = datetime.fromisoformat(f"{d}T20:30:00+08:00").astimezone(TZ_SHANGHAI)
+    # 2026-12-11 单子修法：V2 谓词按“今天”验 pick 日期；彩排用固定场景日时，
+    # 须把虚拟时钟拨到场景日，否则锁队 fan-out 的 V2→V3/V7/V6 会被拒。
+    # 跑完在 return 前恢复环境变量（本函数单点返回）。
+    _saved_clock = os.environ.get("STUDY_CLOCK")
+    _saved_clock_file = os.environ.get("STUDY_CLOCK_FILE")
+    _clock_file = out_dir / "clock.json"
+    _clock_file.write_text(json.dumps({"now": f"{d}T20:00:00+08:00"}), encoding="utf-8")
+    os.environ["STUDY_CLOCK"] = "mock"
+    os.environ["STUDY_CLOCK_FILE"] = str(_clock_file)
 
     # Step 1: Migrate live DB copies into sandbox events.db + rebuild projections.db
     mig = migrate(
@@ -381,6 +390,14 @@ def run_rehearsal(
         "",
     ]
     (out_dir / "rehearsal_report.md").write_text("\n".join(md_lines), encoding="utf-8")
+    if _saved_clock is None:
+        os.environ.pop("STUDY_CLOCK", None)
+    else:
+        os.environ["STUDY_CLOCK"] = _saved_clock
+    if _saved_clock_file is None:
+        os.environ.pop("STUDY_CLOCK_FILE", None)
+    else:
+        os.environ["STUDY_CLOCK_FILE"] = _saved_clock_file
     return report
 
 

@@ -402,9 +402,15 @@ class SessionFlow:
         check_name: str,
         reason: str,
         note: str = "",
+        words: list[str] | None = None,
         now: datetime | None = None,
     ) -> EventRecord:
-        """Record legal owe escape hatch (48h TTL; max 2 active non-exempt; ben_deferred exempt)."""
+        """Record legal owe escape hatch (48h TTL; max 2 active non-exempt; ben_deferred exempt).
+
+        2026-12-14 ⑦修法：新 owe 必须带词单（词+天，day 字段即天）。
+        words 为裸词名列表（与 L5 算出的 pending_relearn / unenriched 同口径，
+        不分方向）；旧 owe 无该字段，重放时按空单处理，不重建。
+        """
         if reason not in VALID_OWE_REASONS:
             raise SessionFlowError(f"L5 owe 拒收：非法原因码 {reason!r}，允许 {sorted(VALID_OWE_REASONS)}")
         cur = now or now_dt()
@@ -436,6 +442,7 @@ class SessionFlow:
                 "check_name": check_name,
                 "reason": reason,
                 "note": note,
+                "words": list(words or []),
                 "expires_at": expires,
             },
         )
@@ -487,6 +494,7 @@ class SessionFlow:
         today_weak_words: set[str] = set()
         word_he: dict[str, tuple[str, str]] = {}
         active_owes: set[str] = set()
+        existing_audit: dict | None = None
 
         if self.store.db_path.exists():
             for ev in self.store.iter_events(include_synthetic=False, upcast=False):
@@ -524,6 +532,24 @@ class SessionFlow:
                     has_session_row = True
                 elif ev.event_type == "metric.logged":
                     has_metric_row = True
+                elif ev.event_type == "session.closed_audit":
+                    # 同一场次同一天的已落账审计（最新一枚为准；扫描按 seq 升序，后见者胜）。
+                    # 休息审计不入（rest_or_power_save 在 L5 入口已另行处理）。
+                    if ev.entity_id == session_id and p.get("day") == d and not p.get("rest_or_power_save"):
+                        existing_audit = p
+
+        # 2026-12-17 修：收尾审计幂等——同一场次同一天已落过审计，直接回放已落账的
+        # verdict，不再追加重复审计、不再重复进门卫（卡在 L2 等非 L5 站时重跑会被
+        # 站序错位拒绝，见 12-16：审计已落账、门卫 L5->L6 照样拒）。
+        # 回放前重核覆盖：已落账缺项须仍被活 owe 覆盖，否则按未覆盖缺项拦截（与正常路径同语义）。
+        if existing_audit is not None:
+            stored_gaps = list(existing_audit.get("gaps") or [])
+            uncovered_now = [g for g in stored_gaps if g not in active_owes]
+            if uncovered_now:
+                raise SessionFlowError(
+                    f"L5 收尾对账拦截 ({d})：已落账审计的缺项 {uncovered_now} 不再被 owe 覆盖"
+                )
+            return {"passed": True, "gaps": stored_gaps, "next_station": "L6", "replayed": True}
 
         # Problem 5 fix: activity today MUST have BOTH session AND metric!
         if has_activity and (not has_session_row or not has_metric_row):

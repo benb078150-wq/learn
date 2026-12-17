@@ -70,6 +70,8 @@ class TestShellProjectionTables(unittest.TestCase):
                 "check_name": "activity_no_session_or_metric",
                 "reason": "source_unavailable",
                 "note": "test note",
+                # 2026-12-14 ⑦修法：新 owe 带词单。
+                "words": ["exercise", "immediately"],
                 "expires_at": "2026-12-11T22:03:03+08:00",
             },
             entity_id="owe:2026-12-09:activity_no_session_or_metric",
@@ -86,6 +88,7 @@ class TestShellProjectionTables(unittest.TestCase):
             self.assertEqual(row["note"], "test note")
             self.assertEqual(row["expires_at"], "2026-12-11T22:03:03+08:00")
             self.assertEqual(row["substep"], "")  # no event field; default ''
+            self.assertEqual(json.loads(row["words_json"]), ["exercise", "immediately"])
         finally:
             con.close()
 
@@ -105,6 +108,33 @@ class TestShellProjectionTables(unittest.TestCase):
         con = _ro(self.proj_db)
         try:
             self.assertEqual(con.execute("SELECT note FROM proj_owes").fetchone()["note"], "updated")
+            # 2026-12-14 ⑦修法：旧 owe 无词单字段，重放后 words_json 为空单，不炸。
+            self.assertEqual(con.execute("SELECT words_json FROM proj_owes").fetchone()["words_json"], "[]")
+        finally:
+            con.close()
+
+    def test_owe_with_words_round_trips_through_flow_and_projection(self) -> None:
+        # 2026-12-14 ⑦修法（流层）：l5_record_owe(words=[...]) 落的事件 payload
+        # 带词单，重放后投影 words_json 一致；day 字段即天，expires_at 仍为 +48h。
+        from datetime import datetime
+
+        from core.clock import TZ_SHANGHAI
+        from flows.session_flow import SessionFlow
+
+        sf = SessionFlow(self.store)
+        rec = sf.l5_record_owe(
+            day="2026-12-14", check_name="vocab_relearn_pending", reason="ben_deferred",
+            note="test", words=["fill", "meet"],
+            now=datetime(2026, 12, 14, 20, 0, tzinfo=TZ_SHANGHAI),
+        )
+        self.assertEqual(rec.payload["words"], ["fill", "meet"])
+        self.assertEqual(rec.payload["day"], "2026-12-14")
+        counts = self._rebuild()
+        self.assertEqual(counts["proj_owes"], 1)
+        con = _ro(self.proj_db)
+        try:
+            row = con.execute("SELECT * FROM proj_owes").fetchone()
+            self.assertEqual(json.loads(row["words_json"]), ["fill", "meet"])
         finally:
             con.close()
 

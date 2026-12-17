@@ -262,19 +262,19 @@ class TestBatch4ServiceFlows(unittest.TestCase):
         self.assertTrue(b5["hash_matched"])
         self.assertTrue(b5["synthetic_probe_passed"])
 
-    def test_watch_flow_21_crons_single_heartbeat_silence_sm_and_drill_rules(self) -> None:
+    def test_watch_flow_24_crons_single_heartbeat_silence_sm_and_drill_rules(self) -> None:
         sched_cfg = json.loads((CONFIG_DIR / "schedules.json").read_text(encoding="utf-8"))
-        all_21_ids = [s["id"] for s in sched_cfg["schedules"]]
-        self.assertEqual(len(all_21_ids), 21)
-        self.assertIn("weekly-muse-backup", all_21_ids)
+        all_registered_ids = [s["id"] for s in sched_cfg["schedules"]]
+        self.assertEqual(len(all_registered_ids), 24)
+        self.assertIn("weekly-muse-backup", all_registered_ids)
 
         # D1 rejects unregistered cron!
         with self.assertRaises(WatchFlowError):
-            self.watch.d1_audit_and_probe(run_id="w_bad", observed_cron_ids=all_21_ids + ["rogue-unregistered-cron"], now=self.day0)
+            self.watch.d1_audit_and_probe(run_id="w_bad", observed_cron_ids=all_registered_ids + ["rogue-unregistered-cron"], now=self.day0)
 
-        # D1 passes with all 21 crons + daily synthetic probe (0 leakage across all 19 business tables)
-        d1 = self.watch.d1_audit_and_probe(run_id="w_01", observed_cron_ids=all_21_ids, now=self.day0)
-        self.assertEqual(d1["registered_crons"], 21)
+        # D1 passes with all 24 crons + daily synthetic probe (0 leakage across all 19 business tables)
+        d1 = self.watch.d1_audit_and_probe(run_id="w_01", observed_cron_ids=all_registered_ids, now=self.day0)
+        self.assertEqual(d1["registered_crons"], 24)
         self.assertTrue(d1["synthetic_probe_ok"])
         self.assertIn("exp_cond_fsrs_param_fit", d1["expected_report"]["skipped_condition_unmet"])
 

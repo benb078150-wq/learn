@@ -1,7 +1,8 @@
 """Batch 2 (Disease 1) tests: whitelist predicates, schema_ver=3 upcaster, direct Gate enforcement & parity.
 
 Verifies:
-1. All 13 whitelisted operators in `core/predicates.py` (zero eval()) + schema validation rejects unknown ops/events.
+1. All 14 whitelisted operators in `core/predicates.py` (zero eval()) + schema validation rejects unknown ops/events.
+   (2026-12-14 ④修法：13→14，新增 "not" 算子。)
 2. `station.passed` writes `schema_ver == 3` with populated `predicates_evaluated` trace; v1 -> v2 -> v3 chained upcast.
 3. Direct `TransitionGate.try_advance()` spoofing rejection (without calling `*_flow.py`) across K4, V3/V6, S5, R2/R3, L4, M2/M3.
 4. Before/after parity test: deterministic event sequences evaluated by frozen legacy Python oracle vs. new JSON-predicate Gate
@@ -23,7 +24,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from core.clock import TZ_SHANGHAI
+from core.clock import TZ_SHANGHAI, today_ymd
 from core.events import EventRecord, EventStore
 from core.gate import GateRejectedError, TransitionGate
 from core.predicates import SUPPORTED_PREDICATE_OPS, evaluate_predicate, validate_predicate_schema
@@ -99,8 +100,8 @@ class TestPredicatesAndGateParity(unittest.TestCase):
                 ev("vocab.word_upserted", {"tier": 1, "meaning": "x", "fsrs_card": {"s": 1.0}})
                 adv("V1", "V2")
             if target in ("V3", "V6"):
-                ev("vocab.queue_locked", {"date": "2026-12-09"})
-                ev("vocab.today_pick_recorded", {"date": "2026-12-09", "kind": "due"})
+                ev("vocab.queue_locked", {"date": today_ymd()})
+                ev("vocab.today_pick_recorded", {"date": today_ymd(), "kind": "due"})
                 adv("V2", "V3")
             if target == "V6":
                 for _ in range(3):
@@ -147,8 +148,10 @@ class TestPredicatesAndGateParity(unittest.TestCase):
                 ev("session.unit_executed", {"session_id": entity_id})
                 adv("L3", "L4")
 
-    def test_all_13_whitelisted_predicate_operators_and_schema_validation(self) -> None:
-        self.assertEqual(len(SUPPORTED_PREDICATE_OPS), 13)
+    def test_all_14_whitelisted_predicate_operators_and_schema_validation(self) -> None:
+        # 2026-12-14 ④修法：白名单 13→14，新增 "not" 算子（V6→V2 需表达“已不是钉子户”）。
+        self.assertEqual(len(SUPPORTED_PREDICATE_OPS), 14)
+        self.assertIn("not", SUPPORTED_PREDICATE_OPS)
 
         # Schema validator rejects unknown op, unknown event, invalid cmp
         errs_bad_op = validate_predicate_schema({"op": "python_eval", "code": "1+1"}, {"vocab.graded"}, context="t")
@@ -256,6 +259,30 @@ class TestPredicatesAndGateParity(unittest.TestCase):
                 all_events_loader=lambda: [],
             )[0]
         )
+        # 2026-12-14 ④修法："not" 算子正反断言。同一批 vocab.graded 历史：
+        # [1,1,3,3,1,3,3] 重置后只剩 1 个评 1，count_since_last_reset(>=3) 为假，
+        # 故 not(...) 为真；min_count=1 时计数臂为真，故 not(...) 为假。
+        self.assertTrue(
+            evaluate_predicate(
+                {"op": "not", "predicates": [{"op": "count_since_last_reset", "event_type": "vocab.graded", "field": "review_rating", "count_value": 1, "reset_value": 3, "reset_consecutive": 2, "min_count": 3}]},
+                ev_by_type=ev_map,
+                entity_id="w1",
+            )[0]
+        )
+        self.assertFalse(
+            evaluate_predicate(
+                {"op": "not", "predicates": [{"op": "event_exists", "event_type": "attempt.logged"}]},
+                ev_by_type=ev_map,
+                entity_id="k1",
+            )[0]
+        )
+        # "not" 的 schema 校验与 all/any 同款：空 predicates 数组应报错。
+        errs_not_empty = validate_predicate_schema({"op": "not", "predicates": []}, {"vocab.graded"}, context="t")
+        self.assertTrue(any("缺子项" in e for e in errs_not_empty))
+        errs_not_bad_sub = validate_predicate_schema(
+            {"op": "not", "predicates": [{"op": "python_eval", "code": "1"}]}, {"vocab.graded"}, context="t"
+        )
+        self.assertTrue(any("未注册算子" in e for e in errs_not_bad_sub))
 
     def test_station_passed_schema_ver_3_and_v1_v2_v3_upcaster_chain(self) -> None:
         self.assertEqual(LATEST_SCHEMA_VER["station.passed"], 3)
@@ -422,9 +449,16 @@ class TestPredicatesAndGateParity(unittest.TestCase):
                 True,
             ),
             (
+                # 2026-12-14 ④修法：fixture 由 [3,2,3] 改为真钉子户历史 [1,1,1,3,2,3]
+                #（fail=3，尾部 1）。旧谓词（仅尾部≥2）与新谓词（any(尾部≥2,
+                # not(钉子户))）在此历史下皆拒——旧 [3,2,3] 的 fail=0，新谓词
+                # 的 not 臂为真会放行，那正是本次修掉的“滞留卡无路可走”。
                 "vocab_v6_broken_streak_reject", "vocab", "V6", "V2",
                 [
                     ("vocab", "e6", "vocab.nail_session_logged", {"root_breakdown": "r", "confusable_contrast": "c"}, "2026-12-09T20:00:00+08:00"),
+                    ("vocab", "e6", "vocab.graded", {"direction": "fwd", "review_rating": 1}, "2026-12-09T19:55:00+08:00"),
+                    ("vocab", "e6", "vocab.graded", {"direction": "fwd", "review_rating": 1}, "2026-12-09T19:57:00+08:00"),
+                    ("vocab", "e6", "vocab.graded", {"direction": "fwd", "review_rating": 1}, "2026-12-09T19:59:00+08:00"),
                     ("vocab", "e6", "vocab.graded", {"direction": "fwd", "review_rating": 3}, "2026-12-09T20:01:00+08:00"),
                     ("vocab", "e6", "vocab.graded", {"direction": "fwd", "review_rating": 2}, "2026-12-09T20:02:00+08:00"),
                     ("vocab", "e6", "vocab.graded", {"direction": "fwd", "review_rating": 3}, "2026-12-09T20:03:00+08:00"),

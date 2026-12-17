@@ -27,6 +27,7 @@ PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
+from core.clock import today_ymd
 from core.events import EventStore
 from core.gate import GateRejectedError, TransitionGate
 from core.runtime import get_runtime
@@ -435,7 +436,10 @@ class TestGateCurrentStationCheck(unittest.TestCase):
         self.assertEqual(self._nev(), n1)
 
     def test_idempotent_replay_still_validates_predicates(self) -> None:
-        # V6->V2 完成后尾巴断了（再评 1 分），重入仍被 predicate 拒绝，不是站序问题。
+        # V6->V2 完成后尾巴断了（再评 3 分评 1），重入仍被 predicate 拒绝，不是站序问题。
+        # 2026-12-14 ④修法：末尾补的 1 分由 1 个改为 3 个（fail=3，V6→V2 新谓词
+        # 的 not 臂为假、尾部 0，仍按谓词拒绝）。只补 1 个时 fail=1，not 臂为真，
+        # 重入会通过并返回旧戳——那正是修法要放行的滞留卡情形，不是本用例要测的。
         ent, cid = "word:nailx:fwd", "c_vx"
         self.store.append(
             flow_id="vocab", entity_id=ent, card_id=cid,
@@ -460,12 +464,12 @@ class TestGateCurrentStationCheck(unittest.TestCase):
         self.store.append(
             flow_id="vocab", entity_id=ent, card_id=cid,
             event_type="vocab.queue_locked", actor="script", evidence_kind="verified",
-            payload={"date": "2026-12-09"},
+            payload={"date": today_ymd()},
         )
         self.store.append(
             flow_id="vocab", entity_id=ent, card_id=cid,
             event_type="vocab.today_pick_recorded", actor="script", evidence_kind="verified",
-            payload={"date": "2026-12-09", "kind": "due"},
+            payload={"date": today_ymd(), "kind": "due"},
         )
         self.gate.try_advance(
             flow_id="vocab", entity_id=ent, card_id=cid,
@@ -491,11 +495,12 @@ class TestGateCurrentStationCheck(unittest.TestCase):
             flow_id="vocab", entity_id=ent, card_id=cid,
             from_station="V6", to_station="V2",
         )
-        self.store.append(
-            flow_id="vocab", entity_id=ent, card_id=cid,
-            event_type="vocab.graded", actor="script", evidence_kind="verified",
-            payload={"direction": "fwd", "review_rating": 1},
-        )
+        for _ in range(3):
+            self.store.append(
+                flow_id="vocab", entity_id=ent, card_id=cid,
+                event_type="vocab.graded", actor="script", evidence_kind="verified",
+                payload={"direction": "fwd", "review_rating": 1},
+            )
         with self.assertRaises(GateRejectedError) as cm:
             self.gate.try_advance(
                 flow_id="vocab", entity_id=ent, card_id=cid,
@@ -540,12 +545,12 @@ class TestGateCurrentStationCheck(unittest.TestCase):
         self.store.append(
             flow_id="vocab", entity_id=ent, card_id=cid,
             event_type="vocab.queue_locked", actor="script", evidence_kind="verified",
-            payload={"date": "2026-12-09"},
+            payload={"date": today_ymd()},
         )
         self.store.append(
             flow_id="vocab", entity_id=ent, card_id=cid,
             event_type="vocab.today_pick_recorded", actor="script", evidence_kind="verified",
-            payload={"date": "2026-12-09", "kind": "due"},
+            payload={"date": today_ymd(), "kind": "due"},
         )
         self.gate.try_advance(
             flow_id="vocab", entity_id=ent, card_id=cid,
@@ -598,12 +603,12 @@ class TestGateCurrentStationCheck(unittest.TestCase):
         self.store.append(
             flow_id="vocab", entity_id=ent, card_id="c_z2",
             event_type="vocab.queue_locked", actor="script", evidence_kind="verified",
-            payload={"date": "2026-12-09"},
+            payload={"date": today_ymd()},
         )
         self.store.append(
             flow_id="vocab", entity_id=ent, card_id="c_z2",
             event_type="vocab.today_pick_recorded", actor="script", evidence_kind="verified",
-            payload={"date": "2026-12-09", "kind": "due"},
+            payload={"date": today_ymd(), "kind": "due"},
         )
         self.gate.try_advance(
             flow_id="vocab", entity_id=ent, card_id="c_z2",
