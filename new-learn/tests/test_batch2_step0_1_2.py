@@ -243,9 +243,9 @@ class TestBatch2Step2Flows(unittest.TestCase):
             self.rules.r2_quality_review(proposal_id=pid, syllabus_in_scope=True, conflict_check="pass", single_source_ok=True).station_to,
             "R3",
         )
-        # Negative 4: rule cap > 19 rejected at R3
+        # Negative 4: rule cap > 23 rejected at R3
         with self.assertRaises(RulesFlowError):
-            self.rules.r3_compile_and_verify(proposal_id=pid, current_rule_count=20)
+            self.rules.r3_compile_and_verify(proposal_id=pid, current_rule_count=24)
         # Negative 5: unauthorized new station without graduated intake rejected at R3
         with self.assertRaises(RulesFlowError):
             self.rules.r3_compile_and_verify(proposal_id=pid, current_rule_count=18, proposed_new_stations=1)

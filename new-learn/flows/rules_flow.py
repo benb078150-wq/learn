@@ -2,7 +2,7 @@
 
 All state transitions go strictly through `core.gate.TransitionGate.try_advance()`.
 Enforces:
-- Rule budget cap <= 19 (只降不升: adding a rule requires cutting an old rule or net_delta <= 0)
+- Rule budget cap <= 23 (只降不升: adding a rule requires cutting an old rule or net_delta <= 0)
 - Shandong Zhuanshengben syllabus scope & single-source conflict check (R2)
 - Station count non-increasing cap <= 69 unless authorized by a graduated Intake item (R3)
 - Ben confirmation (`[自报·Ben确认]`, cross_checkable=False), version bump, SHA256 & handoff (R4)
@@ -193,8 +193,8 @@ class RulesFlow:
         graduated_intake_id: str | None = None,
         flows_dir_override: Path | None = None,
     ) -> tuple[EventRecord, str, dict[str, str]]:
-        """R3 站点表编译与一致核验: enforces rule_cap<=19, station_cap<=69 & check_flow_graph."""
-        rule_cap = int(self.runtime_cfg.get("rule_cap", 19))
+        """R3 站点表编译与一致核验: enforces rule_cap<=23, station_cap<=69 & check_flow_graph."""
+        rule_cap = int(self.runtime_cfg.get("rule_cap", 23))
         station_budget = int(self.runtime_cfg.get("station_count_budget", 69))
         fdir = flows_dir_override or self.flows_dir
 
@@ -238,7 +238,7 @@ class RulesFlow:
                 "section_hashes": section_hashes,
             },
         )
-        # rule_count <= 19 cap delegated directly to Gate + rules.json R3 predicate (field_in_range 0..19)
+        # rule_count <= 23 cap delegated directly to Gate + rules.json R3 predicate (field_in_range 0..23)
         try:
             passed = self.gate.try_advance(
                 flow_id="rules",

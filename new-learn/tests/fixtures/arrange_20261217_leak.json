@@ -1,0 +1,201 @@
+{
+ "day": "2026-12-17",
+ "session_id": "s_2026121718183200000000_0001",
+ "estimated_minutes": 150,
+ "items": [
+  {
+   "kind": "kp_due",
+   "ref": "kp_48b6cf564c",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_af029451e6",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5a3ffd2977",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_ac16023159",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_c384d48604",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_a147b320d3",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_7e27146342",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_8427f6d935",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_f5c4e13a0b",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_c713b70cab",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_04630bd798",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_0ef2e120f6",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_108f2d4e77",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_2491587875",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_2d7f89f635",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_34d49f80c3",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_360de2e9d1",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_3e31655bbb",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_3f16a125c8",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_492633761f",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5654e0f753",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5a32f97be9",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5b6181617b",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5ebb0b95bd",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_6726d1c6f1",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_7861695477",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_8a1411c29c",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_952a69e33b",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_991e12a9c0",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_9a60c38fdc",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_caa50e0d51",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_e2aa61c55d",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_e73c4f2946",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_f860a458aa",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_85012fb975",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_acf5bad209",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_540994fd20",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_d3892036c3",
+   "subject": "chinese"
+  },
+  {
+   "kind": "stuck_recheck",
+   "ref": "stk_20261208192051432338_0001"
+  }
+ ]
+}

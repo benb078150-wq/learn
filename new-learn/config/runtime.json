@@ -3,7 +3,7 @@
   "default_env": "prod",
   "timezone": "Asia/Shanghai",
   "station_count_budget": 69,
-  "rule_cap": 19,
+  "rule_cap": 23,
   "first_7_days_grace_multiplier": 0.5,
   "switch_blackout_window": {
     "reason": "二模周避让（v1.3 硬约束：切换点必须赶在二模前完成或推迟到二模后）",

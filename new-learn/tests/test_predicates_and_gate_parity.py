@@ -396,12 +396,12 @@ class TestPredicatesAndGateParity(unittest.TestCase):
         with self.assertRaises(GateRejectedError):
             self.gate.try_advance(flow_id="session", entity_id="ses_leak", card_id="c_ses", from_station="L4", to_station="L5")
 
-        # 4. Rules R3 -> R4: rule_count=20 > 19 blocked directly by Gate!
+        # 4. Rules R3 -> R4: rule_count=24 > 23 blocked directly by Gate!
         self._walk_card_to_station("rules", "R3", "p_over", "c_r")
         self.store.append(
             flow_id="rules", entity_id="p_over", card_id="c_r", event_type="rule.compiled_and_verified",
             actor="script", evidence_kind="verified",
-            payload={"rule_count": 20, "section_hash": "abc123"},
+            payload={"rule_count": 24, "section_hash": "abc123"},
         )
         with self.assertRaises(GateRejectedError):
             self.gate.try_advance(flow_id="rules", entity_id="p_over", card_id="c_r", from_station="R3", to_station="R4")

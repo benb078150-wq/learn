@@ -17,6 +17,7 @@
   session-close-log --id S --subject X --summary T --metric-name N --metric-value V   L4 收尾落账
   session-close-check [--day D] [--rest]         L5 收尾对账（缺项退出码 1；--rest 走休息日/省电绿灯）
   session-owe --check C --reason R [--day D] [--note T]   L5 owe 逃生口（须 Ben 拍板后才许调）
+  session-arrange-check --day D --session-id S --arrangement F   晚间场开场清单覆盖门禁（只查覆盖不查顺序；缺项非零退出并列缺项；只读不写事件）
   brief                            全局概览 JSON（KP/卡点/owe/词/周定额），供每日待办与复盘取数
   watch-audit                      D1 审计 + 单聚合 Healthchecks 成功心跳（canary-watch 改线入口）
   backup-verify                    B1→B2→B4→B5 全链真跑（本地裸仓真推真拉回校验）
@@ -34,7 +35,7 @@
   weekly-exam-score --exam-id E --exam-name N --scores JSON   W6 模考体检与阶段切换（只记分、不自动改定额）
   rules-propose --proposal-id P --target-flow F --reason R   R1 提案立项（规则总量只降不升）
   rules-review --proposal-id P --conflict-check pass|fail   R2 内容质量与大纲审查
-  rules-compile --proposal-id P --current-rule-count N   R3 站点表编译与一致核验（站数 cap 69、规则 cap 19）
+  rules-compile --proposal-id P --current-rule-count N   R3 站点表编译与一致核验（站数 cap 69、规则 cap 23）
   rules-decide --proposal-id P --approve|--reject --ben-note T   R4 Ben 拍板生效（批准→发交接单进 R5；拒绝→END）
   rules-verify --proposal-id P --handoff-id H --first-evidence-event-id E   R5 专场签收与首例激活（须先有 handoff.acked）
   rules-regression-check --proposal-id P --consecutive-failures N   R5 回归探针（连续失败 ≥2 才记 rule.regressed 并转 W5）
@@ -82,6 +83,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -649,6 +651,399 @@ def cmd_brief(args) -> int:
     }
     print(json.dumps(out, ensure_ascii=False, indent=1))
     return 0
+
+
+# ---------------------------------------------------------------- session-arrange-check
+# 2026-12-17 第③步：晚间场开场清单覆盖门禁（Ben 2026-12-17 18:35 批四步方案）。
+# 只查覆盖、不查顺序；空类别（无过期 owe、无某科目到期 KP）不误拦；只读不写事件
+# （取数前 rebuild_all 沿用 brief 的做法；不写任何事件——S4 的逐卡复验查询会写
+# stuck.recheck_due 事件，故 #9 直接读 proj_stuck，不调 S4）。
+# 13 项清单规格唯一原文在两条腿协议第二节（开场 8 步 + 清单固定/排序按情况 +
+# 预计时长「估算｜不作排课依据」）；本命令只做核对，不复述规则。
+# 账上可验 vs 只能认排场单自报（2026-12-17 实测区分）：
+#   账上可验：#1 开单（session.opened）、#2 重读戳（同事件 reread_stamp）、
+#     #4 过期 owe（proj_owes）、#9 复验逾期（proj_stuck）、#10 到期 KP（_kp_due）、
+#     #11 默图（session.mindmap_checked 事件，或当日默图格计时）、#13 卡点状态（proj_stuck）。
+#   只能认自报：#3 brief 五项（其中卡点池/复验逾期两项可与活账交叉核对，其余三项
+#     brief 无活账来源，只验出现）、#5 昨天深拆点（账上从无 stuck.deep_done 事件，
+#     2026-12-17 查全库为 0 条）、#6 今天讲了啥、#7 抽问、#8 本周本月落点。
+# 60% 排课闸：本门禁绝不执行 60% 截断（协议 §12①(4)：2026-12-14 出校准报告报 Ben
+# 拍板后才启用；2026-12-17 核实：校准报告未出，闸未启用——见第③步回报）。
+ARRANGE_ESTIMATE_LABEL = "估算｜不作排课依据"
+ARRANGE_BRIEF_KEYS = ("stuck_pool", "recheck_overdue", "block_deferral",
+                      "weekly_quota_progress", "learned_chapters")
+ARRANGE_MONTHLY_STATUSES = ("today", "this_week", "later", "done")
+
+
+def _rebuild_with_retry(ctx) -> None:
+    """取数前 rebuild_all（沿用 brief 的做法）；瞬时锁/IO 失败只重试一次，不 hammer。"""
+    try:
+        rebuild_all(ctx.events_db, ctx.projections_db)
+    except sqlite3.OperationalError:
+        time.sleep(2)
+        rebuild_all(ctx.events_db, ctx.projections_db)
+
+
+def _arrange_session_record(ctx, day: str, session_id: str) -> dict:
+    """#1/#2 的账上证据：先查投影 proj_sessions，投影滞后时回落活账 session.opened
+    （与 _latest_session_id 同源的回落逻辑；2026-12-16/17 两场均未进投影）。"""
+    con = _ro(ctx.projections_db)
+    try:
+        row = con.execute("SELECT id, created_at FROM proj_sessions WHERE id=?", (session_id,)).fetchone()
+        if row and (row["created_at"] or "")[:10] == day:
+            return {"found": True, "source": "proj_sessions", "session_type": "evening",
+                    "reread_stamp": None}
+    finally:
+        con.close()
+    econ = _ro(ctx.events_db)
+    try:
+        row = econ.execute(
+            "SELECT payload_json FROM events WHERE event_type='session.opened' AND entity_id=? "
+            "ORDER BY ts DESC LIMIT 1", (session_id,)).fetchone()
+        if not row:
+            return {"found": False, "source": None, "session_type": None, "reread_stamp": None}
+        try:
+            p = json.loads(row["payload_json"])
+        except (ValueError, TypeError):
+            p = {}
+        if (p.get("day") or "") != day:
+            return {"found": False, "source": None, "session_type": None, "reread_stamp": None}
+        return {"found": True, "source": "events.session.opened",
+                "session_type": p.get("session_type"), "reread_stamp": p.get("reread_stamp")}
+    finally:
+        econ.close()
+
+
+def _arrange_mindmap_evidence(ctx, day: str, session_id: str) -> dict:
+    """#11 的账上证据：L2 的 session.mindmap_checked 事件优先；该事件全库极少
+    （2026-12-17 查仅 2026-12-10 一条），实务中默图常走 L3 格计时落账，
+    故当日 grid='mindmap' 的格计时行亦算证据（注明来源）。"""
+    econ = _ro(ctx.events_db)
+    try:
+        row = econ.execute(
+            "SELECT 1 FROM events WHERE event_type='session.mindmap_checked' AND entity_id=? "
+            "AND substr(ts,1,10)=? LIMIT 1", (session_id, day)).fetchone()
+        if row:
+            return {"found": True, "source": "events.session.mindmap_checked"}
+    finally:
+        econ.close()
+    con = _ro(ctx.projections_db)
+    try:
+        row = con.execute(
+            "SELECT minutes FROM proj_grid_timings WHERE day=? AND grid='mindmap' LIMIT 1",
+            (day,)).fetchone()
+        if row:
+            return {"found": True, "source": "proj_grid_timings(mindmap)"}
+    finally:
+        con.close()
+    return {"found": False, "source": None}
+
+
+def _arrange_live(ctx, day: str) -> dict:
+    """门禁对照用的实测数据：与 brief / _kp_due 同口径取数。"""
+    now_iso = now_dt().isoformat()
+    con = _ro(ctx.projections_db)
+    try:
+        stuck = [dict(r) for r in con.execute(
+            "SELECT id, title, subject, status, recheck_at FROM proj_stuck "
+            "WHERE status IN ('open','rechecking') ORDER BY created_at")]
+        owes_expired = [dict(r) for r in con.execute(
+            "SELECT owe_key, day, check_name, reason, expires_at FROM proj_owes "
+            "WHERE expires_at<=? ORDER BY expires_at", (now_iso,))]
+        stuck_by_id = {s["id"]: s for s in stuck}
+        recheck_overdue = [s for s in stuck
+                           if s["status"] == "rechecking" and (s.get("recheck_at") or "")[:10]
+                           and (s["recheck_at"] or "")[:10] < day]
+    finally:
+        con.close()
+    due = _kp_due(day)
+    by_subject: dict[str, int] = {}
+    for k in due:
+        by_subject[k["subject"]] = by_subject.get(k["subject"], 0) + 1
+    return {"stuck": stuck, "stuck_by_id": stuck_by_id, "owes_expired": owes_expired,
+            "recheck_overdue": recheck_overdue, "kp_due": due, "kp_due_by_subject": by_subject}
+
+
+def cmd_session_arrange_check(args) -> int:
+    day = args.day or today_ymd()
+    ctx = _ctx()
+    try:
+        arr_path = Path(args.arrangement)
+        raw = arr_path.read_text(encoding="utf-8")
+    except OSError as e:
+        return fail(f"排场单读不到：{args.arrangement}（{e}）")
+    try:
+        arr = json.loads(raw)
+    except ValueError as e:
+        return fail(f"排场单不是合法 JSON：{args.arrangement}（{e}）")
+    if not isinstance(arr, dict):
+        return fail("排场单顶层须为 JSON 对象")
+    if (arr.get("day") or day) != day:
+        return fail(f"排场单 day={arr.get('day')!r} 与 --day {day} 不一致")
+    if (arr.get("session_id") or "") != args.session_id:
+        return fail(f"排场单 session_id={arr.get('session_id')!r} 与 --session-id {args.session_id} 不一致")
+
+    try:
+        _rebuild_with_retry(ctx)
+    except Exception as e:
+        return fail(f"rebuild 失败（已重试一次）：{type(e).__name__}: {e}")
+    try:
+        live = _arrange_live(ctx, day)
+        session_rec = _arrange_session_record(ctx, day, args.session_id)
+        mindmap_ev = _arrange_mindmap_evidence(ctx, day, args.session_id)
+    except Exception as e:
+        return fail(f"取数失败：{type(e).__name__}: {e}")
+
+    gaps: list[dict] = []
+    noted: list[str] = []
+    evidence: dict[str, str] = {}
+
+    def gap(item: str, category: str, detail: str, ids: list | None = None) -> None:
+        g: dict = {"item": item, "category": category, "detail": detail}
+        if ids:
+            g["ids"] = ids
+        gaps.append(g)
+
+    items = arr.get("items")
+    if not isinstance(items, list):
+        gap("#12 报完整清单＋预计时长", "missing", "排场单缺 items 清单（须为数组）")
+        items = []
+    refs_by_kind: dict[str, list[dict]] = {}
+    for it in items:
+        if isinstance(it, dict) and isinstance(it.get("kind"), str):
+            refs_by_kind.setdefault(it["kind"], []).append(it)
+
+    def _refs(kind: str) -> set:
+        return {str(it.get("ref") or "") for it in refs_by_kind.get(kind, []) if it.get("ref")}
+
+    # #1 开单：场次记录里已有当日 evening 场次号（账上可验）
+    if not session_rec["found"]:
+        gap("#1 开单", "missing", f"场次号 {args.session_id} 在投影与活账里都找不到 session.opened 记录")
+        evidence["#1"] = "not_found"
+    elif session_rec["session_type"] not in (None, "evening"):
+        gap("#1 开单", "mismatch", f"场次 {args.session_id} 类型为 {session_rec['session_type']!r}，不是 evening 场")
+        evidence["#1"] = f"ledger:{session_rec['source']}"
+    else:
+        evidence["#1"] = f"ledger:{session_rec['source']}"
+
+    # #2 开场重读凭证：排场单须报「已重读：<文件·节>」一行（自报）；账上只验 L1 重读戳存在
+    reread_line = arr.get("reread_line")
+    if not isinstance(reread_line, str) or "已重读：" not in reread_line or "·" not in reread_line.split("已重读：", 1)[-1]:
+        gap("#2 开场重读凭证", "missing", "开场白缺「已重读：<文件·节>」一行")
+        evidence["#2"] = "self_report:missing"
+    else:
+        evidence["#2"] = "self_report:line_present"
+        if session_rec["found"] and not session_rec.get("reread_stamp"):
+            gap("#2 开场重读凭证", "mismatch", "排场单报了重读行，但账上 session.opened 无 reread_stamp")
+        elif session_rec["found"]:
+            evidence["#2"] = "self_report:line_present+ledger:reread_stamp"
+
+    # #3 brief 跑通：五项均出现；卡点池/复验逾期两项与活账交叉核对
+    brief = arr.get("brief")
+    if not isinstance(brief, dict):
+        gap("#3 brief 跑通", "missing", "排场单缺 brief 一节（须含卡点池、复验逾期、块清单顺延到期/三选一、周定额进度、已学章节五项）")
+        evidence["#3"] = "self_report:missing"
+    else:
+        evidence["#3"] = "self_report:present"
+        for key in ARRANGE_BRIEF_KEYS:
+            if key not in brief or not isinstance(brief.get(key), list):
+                gap("#3 brief 跑通", "missing", f"brief 缺 {key} 一项")
+        if isinstance(brief.get("stuck_pool"), list):
+            pool = {str(x) for x in brief["stuck_pool"]}
+            missing_stuck = [s["id"] for s in live["stuck"]
+                             if s["id"] not in pool and s["title"] not in pool]
+            if live["stuck"] and not pool:
+                gap("#3 brief 跑通", "missing", f"卡点池为空，但账上在池卡点 {len(live['stuck'])} 条", missing_stuck)
+            elif missing_stuck:
+                gap("#3 brief 跑通", "missing", "卡点池未覆盖账上在池卡点", missing_stuck)
+        if isinstance(brief.get("recheck_overdue"), list):
+            pool = {str(x) for x in brief["recheck_overdue"]}
+            missing_re = [s["id"] for s in live["recheck_overdue"]
+                          if s["id"] not in pool and s["title"] not in pool]
+            if live["recheck_overdue"] and not pool:
+                gap("#3 brief 跑通", "missing", f"复验逾期为空，但账上逾期 {len(live['recheck_overdue'])} 条", missing_re)
+            elif missing_re:
+                gap("#3 brief 跑通", "missing", "复验逾期未覆盖账上逾期卡点", missing_re)
+
+    # #4 过期 owe 置顶：brief owes_expired 全在清单首位
+    expired = live["owes_expired"]
+    if expired:
+        owe_refs = _refs("owe_expired")
+        for i, o in enumerate(expired):
+            key = o["owe_key"]
+            if i < len(items) and isinstance(items[i], dict) \
+                    and items[i].get("kind") == "owe_expired" and str(items[i].get("ref")) == key:
+                continue
+            if key in owe_refs:
+                gap("#4 过期 owe 置顶", "not_on_top",
+                    f"过期 owe {key}（{o['day']} {o['check_name']}）在清单里但不在首位", [key])
+            else:
+                gap("#4 过期 owe 置顶", "missing",
+                    f"过期 owe {key}（{o['day']} {o['check_name']}，{o['expires_at']} 过期）未进清单首位", [key])
+    evidence["#4"] = f"ledger:owes_expired={len(expired)}"
+
+    # #5 验收昨天深拆点：只认自报（账上无 stuck.deep_done 事件可核）；没过则为今晚第一个深做名额
+    ydr = arr.get("yesterday_deep_review")
+    if not isinstance(ydr, dict):
+        gap("#5 验收昨天深拆点", "missing", "排场单缺 yesterday_deep_review（开场先验收昨天深拆点）")
+        evidence["#5"] = "self_report:missing"
+    elif ydr.get("none") is True:
+        noted.append("#5 昨天深拆点自报无（账上无 stuck.deep_done 事件可核，纯自报）")
+        evidence["#5"] = "self_report:none"
+    elif isinstance(ydr.get("stuck_id"), str) and ydr.get("stuck_id"):
+        sid = ydr["stuck_id"]
+        if sid not in live["stuck_by_id"]:
+            gap("#5 验收昨天深拆点", "mismatch", f"昨天深拆点 {sid} 在账上卡点池里找不到", [sid])
+            evidence["#5"] = "self_report:unknown_id"
+        else:
+            evidence["#5"] = "self_report:stuck_exists"
+            if ydr.get("passed") is False:
+                deep_dives = refs_by_kind.get("stuck_deep_dive", [])
+                if not deep_dives or str(deep_dives[0].get("ref")) != sid:
+                    gap("#5 验收昨天深拆点", "missing",
+                        f"昨天深拆点 {sid} 没过，但今晚第一个深做名额不是它", [sid])
+    else:
+        gap("#5 验收昨天深拆点", "missing", "yesterday_deep_review 须给 stuck_id+passed，或 none=true 加原因")
+        evidence["#5"] = "self_report:malformed"
+
+    # #6 Ben 报今天讲了啥（英语除外）：只认自报；未报须有原因才放行
+    tsr = arr.get("today_school_report")
+    if not isinstance(tsr, dict):
+        gap("#6 Ben 报今天讲了啥", "missing", "排场单缺 today_school_report")
+        evidence["#6"] = "self_report:missing"
+    elif tsr.get("reported") is True:
+        evidence["#6"] = "self_report:reported"
+    elif tsr.get("reported") is False and isinstance(tsr.get("reason"), str) and tsr["reason"].strip():
+        noted.append(f"#6 今天学校讲了啥自报未报，原因：{tsr['reason']}")
+        evidence["#6"] = "self_report:not_reported_with_reason"
+    else:
+        gap("#6 Ben 报今天讲了啥", "missing", "today_school_report 须报 reported=true，或 reported=false 加非空 reason")
+        evidence["#6"] = "self_report:malformed"
+
+    # #7 抽问 1 个点：只认自报；答不上须记卡点（卡点 id 须在账上存在）
+    sq = arr.get("spot_quiz")
+    if not isinstance(sq, dict):
+        gap("#7 抽问 1 个点", "missing", "排场单缺 spot_quiz（按课本目录抽问 1 个点）")
+        evidence["#7"] = "self_report:missing"
+    elif not isinstance(sq.get("topic"), str) or not sq["topic"].strip() \
+            or sq.get("result") not in ("answered", "missed"):
+        gap("#7 抽问 1 个点", "missing", "spot_quiz 须给非空 topic 与 result=answered|missed")
+        evidence["#7"] = "self_report:malformed"
+    elif sq.get("result") == "missed":
+        skid = sq.get("stuck_id")
+        if not isinstance(skid, str) or not skid:
+            gap("#7 抽问 1 个点", "missing", "抽问答不上，但未记卡点（须给 stuck_id）")
+        elif skid not in live["stuck_by_id"]:
+            gap("#7 抽问 1 个点", "mismatch", f"抽问答不上记的卡点 {skid} 在账上卡点池里找不到", [skid])
+        evidence["#7"] = "self_report:missed"
+    else:
+        evidence["#7"] = "self_report:answered"
+
+    # #8 查本周本月任务落点：只认自报；周定额剩余＋本月两件（单词冷测、大作文整篇限时）均须出现
+    wml = arr.get("weekly_monthly_landing")
+    if not isinstance(wml, dict):
+        gap("#8 查本周本月任务落点", "missing", "排场单缺 weekly_monthly_landing")
+        evidence["#8"] = "self_report:missing"
+    else:
+        evidence["#8"] = "self_report:present"
+        if not isinstance(wml.get("weekly_quota_remaining"), list):
+            gap("#8 查本周本月任务落点", "missing", "缺 weekly_quota_remaining（本周定额还剩哪些）")
+        for key, name in (("cold_test", "单词冷测"), ("full_essay", "大作文整篇限时")):
+            sub = wml.get(key)
+            if not isinstance(sub, dict) or sub.get("status") not in ARRANGE_MONTHLY_STATUSES:
+                gap("#8 查本周本月任务落点", "missing",
+                    f"缺本月两件之一：{name}（{key}.status 须为 today|this_week|later|done）")
+
+    # #9 复验逾期先清：账上 rechecking 且 recheck_at < 今日的卡点全进清单
+    overdue = live["recheck_overdue"]
+    recheck_refs = _refs("stuck_recheck")
+    for s in overdue:
+        if s["id"] not in recheck_refs:
+            gap("#9 复验逾期先清", "missing",
+                f"复验逾期卡点 {s['id']}「{s['title']}」（recheck_at {s['recheck_at']}）未进清单", [s["id"]])
+    evidence["#9"] = f"ledger:recheck_overdue={len(overdue)}"
+
+    # #10 到期 KP 按科目进清单：kp-due 全量；空科目不拦
+    due = live["kp_due"]
+    kp_refs = _refs("kp_due")
+    missing_by_subject: dict[str, list[str]] = {}
+    for k in due:
+        if k["kp_id"] not in kp_refs:
+            missing_by_subject.setdefault(k["subject"], []).append(k["kp_id"])
+    for subject, ids in sorted(missing_by_subject.items()):
+        titles = {k["kp_id"]: k["title"] for k in due}
+        gap("#10 到期 KP 按科目进清单", "missing",
+            f"{subject} 到期 KP {len(ids)} 条未进清单（{'; '.join(titles[i] for i in ids[:3])}"
+            f"{' 等' if len(ids) > 3 else ''}）", ids)
+    evidence["#10"] = f"ledger:kp_due={len(due)} by_subject={live['kp_due_by_subject']}"
+
+    # #11 默图：自报 done=true 时账上须有默图证据（L2 事件或当日默图格计时）
+    mm = arr.get("mindmap")
+    if not isinstance(mm, dict) or mm.get("done") is not True:
+        reason = ""
+        if isinstance(mm, dict) and isinstance(mm.get("reason"), str) and mm["reason"].strip():
+            reason = f"（自报原因：{mm['reason']}）"
+        gap("#11 默图", "missing", f"开场前默图未做{reason}（主图＋旧章一支并查漏）")
+        evidence["#11"] = "self_report:not_done"
+    elif not mindmap_ev["found"]:
+        gap("#11 默图", "mismatch", "排场单称默图已做，但账上无 session.mindmap_checked 事件、无当日默图格计时")
+        evidence["#11"] = "self_report:done_no_ledger"
+    else:
+        evidence["#11"] = f"ledger:{mindmap_ev['source']}"
+
+    # #12 报完整清单＋预计时长：预计时长须带「估算｜不作排课依据」，否则算口径违规（标签缺失，非漏排）
+    minutes = arr.get("estimated_minutes")
+    label = arr.get("estimate_label")
+    if not isinstance(minutes, (int, float)) or isinstance(minutes, bool) or minutes <= 0:
+        gap("#12 报完整清单＋预计时长", "missing", "未报预计总时长（estimated_minutes 须为正数）")
+    if not isinstance(label, str) or ARRANGE_ESTIMATE_LABEL not in label:
+        gap("#12 报完整清单＋预计时长", "label_violation",
+            "预计时长未标「估算｜不作排课依据」（口径违规：标签缺失，非漏排）")
+    evidence["#12"] = "self_report:label_checked"
+
+    # #13 卡点“声称复测”账实判定：称“复测销账”的卡点，账上须为 rechecking 且 recheck_at 非空；
+    # open 卡点只能按“拆透”排，不得按“复测销账”排
+    for it in refs_by_kind.get("stuck_recheck", []):
+        ref = it.get("ref")
+        if not isinstance(ref, str) or not ref:
+            gap("#13 卡点“声称复测”账实判定", "mismatch", "清单中有 stuck_recheck 项未给卡点 id")
+            continue
+        st = live["stuck_by_id"].get(ref)
+        if st is None:
+            gap("#13 卡点“声称复测”账实判定", "mismatch", f"卡点 {ref} 在账上卡点池里找不到", [ref])
+        elif st["status"] == "open":
+            gap("#13 卡点“声称复测”账实判定", "mismatch",
+                f"卡点 {ref}「{st['title']}」账上是 open 且 recheck_at 为空，"
+                f"不得按“复测销账”排，只能按“拆透”排", [ref])
+        elif st["status"] == "rechecking" and not (st.get("recheck_at") or "").strip():
+            gap("#13 卡点“声称复测”账实判定", "mismatch",
+                f"卡点 {ref}「{st['title']}」账上是 rechecking 但 recheck_at 为空，不能算复测销账", [ref])
+        elif st["status"] not in ("rechecking",):
+            gap("#13 卡点“声称复测”账实判定", "mismatch",
+                f"卡点 {ref}「{st['title']}」账上状态为 {st['status']}，不是待复验", [ref])
+
+    out = {
+        "day": day,
+        "session_id": args.session_id,
+        "passed": not gaps,
+        "gap_count": len(gaps),
+        "gaps": gaps,
+        "noted": noted,
+        "evidence": evidence,
+        "live": {
+            "expired_owes": [o["owe_key"] for o in expired],
+            "recheck_overdue": [s["id"] for s in overdue],
+            "kp_due_total": len(due),
+            "kp_due_by_subject": live["kp_due_by_subject"],
+            "stuck_open_count": len(live["stuck"]),
+        },
+        # 60% 排课闸：本门禁只查覆盖，永不执行 60% 截断（协议 §12①(4)：
+        # 校准报告出、Ben 拍板后才启用；2026-12-17 核实校准报告未出，闸未启用）。
+        "scheduling_gate_60pct": {"enforced": False,
+                                  "note": "60% 闸未启用（校准报告未出）；本门禁只查覆盖，不做截断"},
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    return 0 if not gaps else 1
 
 
 def _load_observed_crons(observed_file: str | None) -> tuple[list[str], str]:
@@ -1567,6 +1962,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("session-owe"); p.add_argument("--check", required=True); p.add_argument("--reason", required=True)
     p.add_argument("--day"); p.add_argument("--note"); p.add_argument("--words", help="逗号分隔的词单，如 exercise,immediately")
     p.set_defaults(fn=cmd_session_owe)
+    p = sub.add_parser("session-arrange-check"); p.add_argument("--day"); p.add_argument("--session-id", required=True)
+    p.add_argument("--arrangement", required=True); p.set_defaults(fn=cmd_session_arrange_check)
     p = sub.add_parser("brief"); p.set_defaults(fn=cmd_brief)
     p = sub.add_parser("watch-audit"); p.add_argument("--observed-crons-file"); p.set_defaults(fn=cmd_watch_audit)
     p = sub.add_parser("watch-duty"); p.set_defaults(fn=cmd_watch_duty)

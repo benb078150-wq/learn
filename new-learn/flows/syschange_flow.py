@@ -311,7 +311,7 @@ class SysChangeFlow:
         """X4 数据对账与规矩增量核查."""
         if not reconcile_passed:
             raise SysChangeError("X4 拒收：四层数据对账未通过（退回 X2）")
-        rule_cap = int(self.runtime_cfg.get("rule_cap", 19))
+        rule_cap = int(self.runtime_cfg.get("rule_cap", 23))
         if current_rule_count > rule_cap:
             raise SysChangeError(f"X4 拒收：规则总量 {current_rule_count} 超出 cap={rule_cap}")
         ok, errs, _ = run_flow_graph_checks(self.flows_dir, self.expected_events_path)

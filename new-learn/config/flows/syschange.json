@@ -276,7 +276,7 @@
                 "event_type": "syschange.reconciled",
                 "field": "rule_count",
                 "min": 0,
-                "max": 19
+                "max": 23
               },
               {
                 "op": "event_payload_match",

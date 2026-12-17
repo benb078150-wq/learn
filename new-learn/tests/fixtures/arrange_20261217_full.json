@@ -1,0 +1,392 @@
+{
+ "day": "2026-12-17",
+ "session_id": "s_2026121718183200000000_0001",
+ "reread_line": "已重读：两条腿协议·第二节",
+ "brief": {
+  "stuck_pool": [
+   "stk_18b617faa9",
+   "stk_3ab1f9d179",
+   "stk_20261208192051432338_0001"
+  ],
+  "recheck_overdue": [
+   "stk_18b617faa9",
+   "stk_3ab1f9d179"
+  ],
+  "block_deferral": [
+   "kp_af029451e6 不定积分换元法与分部积分法：块清单未勾完，顺延到 2026-12-18"
+  ],
+  "weekly_quota_progress": [
+   "计算机题量 30/60",
+   "英语翻译 1/2 小段",
+   "语文作文一段未做"
+  ],
+  "learned_chapters": [
+   "定积分比大小",
+   "不定积分换元法与分部积分法"
+  ]
+ },
+ "yesterday_deep_review": {
+  "none": true,
+  "reason": "昨日深拆走英语语法线 KP，未建卡点"
+ },
+ "today_school_report": {
+  "reported": true,
+  "summary": "高数二轮第 19 课后半、计算机第三章、语文基础盘"
+ },
+ "spot_quiz": {
+  "topic": "定积分比大小",
+  "result": "answered"
+ },
+ "weekly_monthly_landing": {
+  "weekly_quota_remaining": [
+   "计算机 30 题",
+   "英语翻译 1 小段",
+   "语文作文一段"
+  ],
+  "cold_test": {
+   "status": "this_week",
+   "note": "排周四"
+  },
+  "full_essay": {
+   "status": "later",
+   "note": "本月未排进本周"
+  }
+ },
+ "mindmap": {
+  "done": true,
+  "main_chapter": "定积分比大小",
+  "old_chapter": "不定积分换元法"
+ },
+ "estimated_minutes": 180,
+ "estimate_label": "估算｜不作排课依据",
+ "items": [
+  {
+   "kind": "owe_expired",
+   "ref": "2026-12-09:activity_no_session_or_metric"
+  },
+  {
+   "kind": "owe_expired",
+   "ref": "2026-12-10:vocab_relearn_pending"
+  },
+  {
+   "kind": "owe_expired",
+   "ref": "2026-12-12:session-close-check"
+  },
+  {
+   "kind": "owe_expired",
+   "ref": "2026-12-13:session-close-check"
+  },
+  {
+   "kind": "stuck_recheck",
+   "ref": "stk_18b617faa9"
+  },
+  {
+   "kind": "stuck_recheck",
+   "ref": "stk_3ab1f9d179"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_48b6cf564c",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_af029451e6",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_e89cf74749",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5a3ffd2977",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_ac16023159",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_4a58bdb514",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_4cc8930d8f",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_c384d48604",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_d8ac142a22",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_83e08f8b3b",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_a147b320d3",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_7e27146342",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_8427f6d935",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_f5c4e13a0b",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_fb095b9395",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_c713b70cab",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_7b1b550485",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_04630bd798",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_0ef2e120f6",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_108f2d4e77",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_1221d16c9d",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_1367b54133",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_214a68b38b",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_2491587875",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_283b522174",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_2d7f89f635",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_34d49f80c3",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_360de2e9d1",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_3e31655bbb",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_3f16a125c8",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_492633761f",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5654e0f753",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5a32f97be9",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5b6181617b",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_5ebb0b95bd",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_6726d1c6f1",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_6ceca85c4c",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_77857cd119",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_7861695477",
+   "subject": "english"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_7e00e2402a",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_8a1411c29c",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_8d2ee28b34",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_913420a412",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_952a69e33b",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_991e12a9c0",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_9a60c38fdc",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_9c2ef0b077",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_b1ece69143",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_caa50e0d51",
+   "subject": "math"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_dbc1df16db",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_e2aa61c55d",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_e4a3c60594",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_e73c4f2946",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_f0e2c29dab",
+   "subject": "computer"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_f860a458aa",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_85012fb975",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_acf5bad209",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_540994fd20",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_d3892036c3",
+   "subject": "chinese"
+  },
+  {
+   "kind": "kp_due",
+   "ref": "kp_0f3a99bf51",
+   "subject": "computer"
+  },
+  {
+   "kind": "stuck_deep_dive",
+   "ref": "stk_20261208192051432338_0001"
+  }
+ ]
+}

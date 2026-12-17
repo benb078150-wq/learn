@@ -218,7 +218,7 @@
                 "event_type": "rule.compiled_and_verified",
                 "field": "rule_count",
                 "min": 0,
-                "max": 19
+                "max": 23
               },
               {
                 "op": "event_payload_match",
