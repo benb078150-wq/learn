@@ -310,6 +310,38 @@ class SessionFlow:
         now: datetime | None = None,
     ) -> dict:
         """L4 收尾落账汇总: prefills ONLY digital-trace activities; REJECTS instant closing self-eval!"""
+        # F3 (2026-12-18 收尾跳 L4 修复)：先查卡当前过站，不在 L4 不许收尾。
+        # 12-16/12-17 两晚卡停 L2，旧 l4 先落了 session.logged/metric.logged/
+        # session.draft_prefilled 三件 L4 事件、末尾 try_advance 才被拒——站还是 L2，
+        # 账上却多了三件 L4 站事件。绝不伪造没发生过的 L2/L3 过站：缺什么就明说
+        # 缺什么，先补再收尾。
+        last_stamp = self.store.latest_card_station_passed("session", self._card_id(session_id))
+        current = (last_stamp.station_to or last_stamp.station_from) if last_stamp is not None else None
+        if current != "L4":
+            if current is None:
+                raise SessionFlowError(
+                    f"L4 收尾拒收：场次 {session_id} 的卡无任何过站记录——先跑 ops.py session-open 开场，再收尾"
+                )
+            if current in ("L5", "L6"):
+                raise SessionFlowError(
+                    f"L4 收尾拒收：场次 {session_id} 已在 {current}（已收尾），不可重复收尾"
+                )
+            if current in ("L1", "L2"):
+                fix = (f"先补 L2 默图：ops.py session-mindmap --id {session_id} --minutes <分钟>；"
+                       f"再补 L3 记格：ops.py session-grid --id {session_id} --grid <格代号> --minutes <分钟>")
+                missing = "L2 默图与 L3 记格"
+            elif current == "L3":
+                fix = f"先补 L3 记格：ops.py session-grid --id {session_id} --grid <格代号> --minutes <分钟>"
+                missing = "L3 记格"
+            else:
+                fix = ("按站序补前置过站：ops.py session-mindmap --id "
+                       f"{session_id} --minutes <分钟>（L2）与 ops.py session-grid（L3）")
+                missing = "走到 L4 的前置过站"
+            raise SessionFlowError(
+                f"L4 收尾拒收：场次 {session_id} 当前卡在 {current}，缺{missing}，未到 L4。"
+                f"{fix}，然后重跑 ops.py session-close-log（不许伪造未发生的过站）"
+            )
+
         extra = extra_closing_fields or {}
         forbidden_found = sorted(set(extra.keys()) & FORBIDDEN_CLOSING_SELF_EVAL_KEYS)
         if forbidden_found:

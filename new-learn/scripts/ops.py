@@ -21,6 +21,7 @@
   brief                            全局概览 JSON（KP/卡点/owe/词/周定额），供每日待办与复盘取数
   watch-audit                      D1 审计 + 单聚合 Healthchecks 成功心跳（canary-watch 改线入口）
   backup-verify                    B1→B2→B4→B5 全链真跑（本地裸仓真推真拉回校验）
+  backup-record-push --backup-id B --release R --release-url U --sha256 S --size N --parts P [--ts T]   记一次真实远程推送（backup.remote_pushed，重跑幂等；只记账不推数据）
   backup-offline-pack --out PATH   B3 离线单词包（JSON 落备份目录 + 渲染 Markdown 到 --out）
   vocab-ingest --word W --tier N --meaning M   V1 词表入库（tier 1..7 原值保真）
   vocab-nail-session --word W --root-breakdown T --confusable-contrast T   V6 钉子户专项拆解（须先过 V5 钩子/例句）
@@ -495,13 +496,30 @@ def cmd_session_close_log(args) -> int:
     ctx = _ctx()
     store = EventStore(ctx.events_db)
     sf = SessionFlow(store)
-    res = sf.l4_prefill_and_log_closing(session_id=args.id, subject=args.subject, summary=args.summary,
-                                        metric_name=args.metric_name, metric_value=args.metric_value)
-    # 2026-12-11 单子修法：收场去掉当天单子（退役记录，审计用；评分校验
-    # 不查它，日期才是真正的过期——避免误收场后当天余下评分无路可走）。
-    manifest = VocabFlow(store).v2_close_manifest()
+    l4_error: Exception | None = None
+    res = None
+    try:
+        res = sf.l4_prefill_and_log_closing(session_id=args.id, subject=args.subject, summary=args.summary,
+                                            metric_name=args.metric_name, metric_value=args.metric_value)
+    except Exception as exc:  # noqa: BLE001 — F2：先记下 l4 的错，收尾动作跑完后再原样上抛
+        l4_error = exc
+    # F2 (2026-12-18 收尾跳 L4 修复)：finally 式路径——即使 l4 的 try_advance 被拒，
+    # 也要跑 rebuild_all 与 v2_close_manifest（2026-12-16/17 两晚 l4 abort 后这两步全丢，
+    # 才有“收尾本身跳 L4”）；被拒的错误不吞：两步跑完后原样上抛，main() 转 fail()，退出 1。
+    manifest_error: Exception | None = None
+    manifest = None
+    try:
+        # 2026-12-11 单子修法：收场去掉当天单子（退役记录，审计用；评分校验
+        # 不查它，日期才是真正的过期——避免误收场后当天余下评分无路可走）。
+        manifest = VocabFlow(store).v2_close_manifest()
+    except Exception as exc:  # noqa: BLE001 — manifest 的错也先记下，rebuild 跑完再按序上抛
+        manifest_error = exc
     rebuild_all(ctx.events_db, ctx.projections_db)
-    print(json.dumps({"closed_log": args.id, "draft": res.get("draft"), "manifest_closed": manifest}, ensure_ascii=False))
+    if l4_error is not None:
+        raise l4_error
+    if manifest_error is not None:
+        raise manifest_error
+    print(json.dumps({"closed_log": args.id, "draft": (res or {}).get("draft"), "manifest_closed": manifest}, ensure_ascii=False))
     return 0
 
 
@@ -1242,6 +1260,53 @@ def cmd_backup_verify(args) -> int:
     b5 = bf.b5_restore_drill_and_probe(backup_id=bid, online_projections_db=ctx.projections_db)
     print(json.dumps({"backup_id": bid, "b1_path": str(b1["backup_path"]), "b2": b2, "b4_remotes": b4["remotes"],
                       "b5": b5}, ensure_ascii=False, indent=1, default=str))
+    return 0
+
+
+def cmd_backup_record_push(args) -> int:
+    """记录一次真实远程备份推送（2026-12-18 三件前向修复）。
+
+    只记账、不推数据：推送本身由 backup_run.py（GitHub Release）完成，
+    本命令只为那次已完成的真实推送落一条 backup.remote_pushed。
+    event_id 固定为 evt_backup_<backup_id>_remote_pushed，重跑幂等
+    （已存在返回 inserted=False，不重复落账）。不走 gate 过站：
+    muse-backup 的 Release 推送不经过本地 B1→B5 链，卡上无站可推。
+    """
+    if args.size <= 0:
+        return fail(f"--size 须为正整数（字节），实得 {args.size}")
+    if args.parts < 1:
+        return fail(f"--parts 须 ≥1，实得 {args.parts}")
+    ctx = _ctx()
+    store = EventStore(ctx.events_db)
+    backup_id = args.backup_id
+    rec, inserted = store.append(
+        flow_id="backup",
+        entity_id=backup_id,
+        card_id=f"card_backup_{backup_id}",
+        event_type="backup.remote_pushed",
+        station_from="B4",
+        station_to="B4",
+        actor="script",
+        evidence_kind="verified",
+        event_id=f"evt_backup_{backup_id}_remote_pushed",
+        ts=args.ts or None,
+        payload={
+            "backup_id": backup_id,
+            "remotes": {
+                "github": "benb078150-wq/muse-backup",
+                "release": args.release,
+                "release_url": args.release_url,
+                "sha256": args.sha256,
+                "size_bytes": int(args.size),
+                "parts": int(args.parts),
+            },
+            "source": "backup_run.py",
+            "backfilled": False,
+        },
+    )
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"recorded": backup_id, "inserted": inserted, "event_id": rec.event_id,
+                      "release": args.release}, ensure_ascii=False))
     return 0
 
 
@@ -2099,6 +2164,11 @@ def main(argv=None) -> int:
     p = sub.add_parser("stuck-recheck"); p.add_argument("--stuck-id", required=True); p.add_argument("--rating", type=int, required=True)
     p.add_argument("--no-kp-override-reason"); p.set_defaults(fn=cmd_stuck_recheck)
     p = sub.add_parser("backup-verify"); p.set_defaults(fn=cmd_backup_verify)
+    p = sub.add_parser("backup-record-push"); p.add_argument("--backup-id", required=True)
+    p.add_argument("--release", required=True); p.add_argument("--release-url", required=True)
+    p.add_argument("--sha256", required=True); p.add_argument("--size", type=int, required=True)
+    p.add_argument("--parts", type=int, required=True); p.add_argument("--ts")
+    p.set_defaults(fn=cmd_backup_record_push)
     p = sub.add_parser("backup-offline-pack"); p.add_argument("--out", required=True); p.set_defaults(fn=cmd_backup_offline_pack)
     p = sub.add_parser("outbox-drain"); p.set_defaults(fn=cmd_outbox_drain)
 
