@@ -20,6 +20,8 @@ Kills Problems 3, 5, 11, 14 permanently:
       * `recheck_overdue`, `verdict_gap`, `grid_timing_gap` (legal skipped_* does NOT consume owe)
       Cross-checks ONLY `cross_checkable=True` self-reports; supports legal `owe` escape
       (`checker_bug/source_unavailable/ben_deferred/session_not_held`, 48h TTL, max 2 non-exempt).
+      2026-12-18 新增销账：`owe.cleared`（原因码 ben_decision/completed，须显式传入），
+      只按 owe_key 定位，事件日志两条都保留，投影删行。
 - L6: Projection-derived 5-line real-number summary + handoff to `sync.Y1`.
 """
 from __future__ import annotations
@@ -38,6 +40,27 @@ from core.runtime import FLOWS_DIR
 VALID_SESSION_TYPES = frozenset({"evening", "vocab", "exercise", "english"})
 VALID_SKIP_REASONS = frozenset({"not_due", "cut", "sleep_gate"})
 VALID_OWE_REASONS = frozenset({"checker_bug", "source_unavailable", "ben_deferred", "session_not_held"})
+# 2026-12-18 销账（owe-clear）：销账原因码须显式传入，不许默认编造。
+# ben_decision = Ben 裁定销账（如 2026-12-18 批的 4 笔过期 owe 全销账）；
+# completed = 该缺项已补做完成。销账不删事件，只追加 owe.cleared。
+VALID_OWE_CLEAR_REASONS = frozenset({"ben_decision", "completed"})
+
+
+def _live_owes(store: EventStore) -> dict[str, dict]:
+    """按 seq 升序重放 owe.recorded / owe.cleared，返回仍活着的 owe_key -> 最新 recorded payload。
+
+    销账后重记同一 owe_key 会重新活过来（最新 recorded 胜过此前的 cleared）。
+    """
+    live: dict[str, dict] = {}
+    if not store.db_path.exists():
+        return live
+    for ev in store.iter_events(include_synthetic=False, upcast=False):
+        if ev.event_type == "owe.recorded":
+            live[ev.payload.get("owe_key") or ""] = ev.payload
+        elif ev.event_type == "owe.cleared":
+            live.pop(ev.payload.get("owe_key") or "", None)
+    live.pop("", None)
+    return live
 FORBIDDEN_CLOSING_SELF_EVAL_KEYS = frozenset({
     "instant_self_eval",
     "self_eval",
@@ -446,14 +469,12 @@ class SessionFlow:
         if reason not in VALID_OWE_REASONS:
             raise SessionFlowError(f"L5 owe 拒收：非法原因码 {reason!r}，允许 {sorted(VALID_OWE_REASONS)}")
         cur = now or now_dt()
-        # Count active non-exempt owes
-        active_non_exempt = 0
-        if self.store.db_path.exists():
-            for ev in self.store.iter_events(include_synthetic=False, upcast=False):
-                if ev.event_type == "owe.recorded":
-                    p = ev.payload
-                    if p.get("reason") != "ben_deferred" and p.get("expires_at", "") > cur.isoformat():
-                        active_non_exempt += 1
+        # Count active non-exempt owes（2026-12-18 销账修：已销账的不计数）。
+        active_non_exempt = sum(
+            1
+            for p in _live_owes(self.store).values()
+            if p.get("reason") != "ben_deferred" and p.get("expires_at", "") > cur.isoformat()
+        )
         if reason != "ben_deferred" and active_non_exempt >= 2:
             raise SessionFlowError("L5 owe 拒收：非豁免活 owe 已达上限 2 条（ben_deferred 豁免上限）")
 
@@ -476,6 +497,55 @@ class SessionFlow:
                 "note": note,
                 "words": list(words or []),
                 "expires_at": expires,
+            },
+        )
+        return rec
+
+    def l5_clear_owe(
+        self,
+        *,
+        day: str,
+        check_name: str,
+        reason: str,
+        now: datetime | None = None,
+    ) -> EventRecord:
+        """销账（2026-12-18 新增，Ben 2026-12-18 18:51 批）。
+
+        只按 owe_key（day+check）定位，不许模糊匹配批量清。owe 不存在或
+        已销账时拒收（SessionFlowError，非零退出）；reason 须显式传入原因码，
+        不许默认。只追加 `owe.cleared` 事件，事件日志里 recorded 与 cleared
+        两条都保留可审计；投影侧由 owe.cleared 删行。
+        """
+        if reason not in VALID_OWE_CLEAR_REASONS:
+            raise SessionFlowError(f"L5 owe 销账拒收：非法原因码 {reason!r}，允许 {sorted(VALID_OWE_CLEAR_REASONS)}")
+        owe_key = f"{day}:{check_name}"
+        live = _live_owes(self.store)
+        if owe_key not in live:
+            recorded_any = False
+            if self.store.db_path.exists():
+                for ev in self.store.iter_events(include_synthetic=False, upcast=False):
+                    if ev.event_type == "owe.recorded" and ev.payload.get("owe_key") == owe_key:
+                        recorded_any = True
+                        break
+            if recorded_any:
+                raise SessionFlowError(f"L5 owe 销账拒收：{owe_key} 已销账，不许重复销账")
+            raise SessionFlowError(f"L5 owe 销账拒收：owe 不存在 {owe_key}")
+        cur = now or now_dt()
+        rec, _ = self.store.append(
+            flow_id="session",
+            entity_id=f"owe:{day}:{check_name}",
+            card_id=f"card_owe_{day}_{check_name}",
+            event_type="owe.cleared",
+            station_from="L5",
+            station_to="L5",
+            actor="ben",
+            evidence_kind="verified",
+            ts=cur.isoformat(),
+            payload={
+                "owe_key": owe_key,
+                "day": day,
+                "check_name": check_name,
+                "reason": reason,
             },
         )
         return rec
@@ -528,6 +598,8 @@ class SessionFlow:
         active_owes: set[str] = set()
         existing_audit: dict | None = None
 
+        # 2026-12-18 销账修：已销账的 owe 不再覆盖缺项（重放审计时同理）。
+        live_owes = _live_owes(self.store)
         if self.store.db_path.exists():
             for ev in self.store.iter_events(include_synthetic=False, upcast=False):
                 p = ev.payload
@@ -537,7 +609,8 @@ class SessionFlow:
                 elif ev.event_type == "vocab.enriched":
                     word_he[p["word"]] = ((p.get("hook") or "").strip(), (p.get("example") or "").strip())
                 elif ev.event_type == "owe.recorded" and p.get("day") == d and p.get("expires_at", "") > cur.isoformat():
-                    active_owes.add(p["check_name"])
+                    if (p.get("owe_key") or "") in live_owes:
+                        active_owes.add(p["check_name"])
 
                 if ev_day != d and p.get("day") != d:
                     continue

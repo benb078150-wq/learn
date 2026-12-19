@@ -1,7 +1,7 @@
 """Projection handlers for the three former shell tables + the two zero-row tables.
 
 Covers (write event -> rebuild_all -> assert table rows/fields):
-- proj_owes            <- owe.recorded
+- proj_owes            <- owe.recorded / owe.cleared（2026-12-18 销账：cleared 删行）
 - proj_rest_days       <- session.opened / session.closed_audit with rest flag
 - proj_checklists      <- kp.checklist_pulled / kp.checklist_deferred
 - proj_calibration / proj_capability_attempts: handlers already exist; these
@@ -155,6 +155,59 @@ class TestShellProjectionTables(unittest.TestCase):
         counts = self._rebuild()
         self.assertEqual(counts["proj_owes"], 0)
         self.assertEqual(counts["proj_synthetic_probes"], 1)
+
+    # --- proj_owes <- owe.cleared（2026-12-18 销账新增）---
+    def test_owe_cleared_deletes_row_but_keeps_both_events(self) -> None:
+        base = {
+            "owe_key": "2026-12-09:gap_clear",
+            "day": "2026-12-09",
+            "check_name": "gap_clear",
+            "reason": "ben_deferred",
+            "note": "",
+            "expires_at": "2026-12-11T07:00:00+08:00",
+        }
+        self._append("evt_owe_c1", "owe.recorded", dict(base))
+        self.assertEqual(self._rebuild()["proj_owes"], 1)
+        self._append(
+            "evt_owe_c2", "owe.cleared",
+            {"owe_key": "2026-12-09:gap_clear", "day": "2026-12-09",
+             "check_name": "gap_clear", "reason": "ben_decision"},
+        )
+        self.assertEqual(self._rebuild()["proj_owes"], 0)
+        # 事件日志里两条都保留，可审计。
+        types = [e.event_type for e in self.store.iter_events(include_synthetic=False, upcast=False)]
+        self.assertEqual(types, ["owe.recorded", "owe.cleared"])
+
+    def test_owe_re_record_after_clear_revives_row(self) -> None:
+        base = {
+            "owe_key": "2026-12-09:gap_re",
+            "day": "2026-12-09",
+            "check_name": "gap_re",
+            "reason": "ben_deferred",
+            "note": "",
+            "expires_at": "2026-12-11T07:00:00+08:00",
+        }
+        self._append("evt_owe_r1", "owe.recorded", dict(base))
+        self._append(
+            "evt_owe_r2", "owe.cleared",
+            {"owe_key": "2026-12-09:gap_re", "day": "2026-12-09",
+             "check_name": "gap_re", "reason": "completed"},
+        )
+        self._append("evt_owe_r3", "owe.recorded", dict(base, note="re-recorded"))
+        self.assertEqual(self._rebuild()["proj_owes"], 1)
+        con = _ro(self.proj_db)
+        try:
+            self.assertEqual(con.execute("SELECT note FROM proj_owes").fetchone()["note"], "re-recorded")
+        finally:
+            con.close()
+
+    def test_owe_cleared_without_record_deletes_nothing(self) -> None:
+        self._append(
+            "evt_owe_n1", "owe.cleared",
+            {"owe_key": "2026-12-09:gap_none", "day": "2026-12-09",
+             "check_name": "gap_none", "reason": "ben_decision"},
+        )
+        self.assertEqual(self._rebuild()["proj_owes"], 0)
 
     # --- proj_rest_days <- session rest signals ---
     def test_session_opened_rest_marks_rest_day(self) -> None:

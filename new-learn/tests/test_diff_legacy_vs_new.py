@@ -173,6 +173,19 @@ con.close()
 '''
 
 
+def _live_new_quota_base() -> int:
+    """新系统当前新词基线定额（与 ops.py _quota_base 同源：config/ops_settings.json）。
+
+    2026-12-18 双周复盘 Ben 定阶梯 16→20→24→26，定额是活配置不是常量；
+    读实测值，不写死，否则下次阶梯步进又红。
+    """
+    cfg_path = PACKAGE_ROOT / "config" / "ops_settings.json"
+    try:
+        return int(json.loads(cfg_path.read_text(encoding="utf-8"))["daily_new_quota"])
+    except (OSError, ValueError, KeyError):
+        return 12
+
+
 def _build_fixture_dbs(base_dir: Path, today_str: str) -> tuple[Path, Path]:
     base_dir.mkdir(parents=True, exist_ok=True)
     l_db = base_dir / "learning.db"
@@ -182,6 +195,7 @@ def _build_fixture_dbs(base_dir: Path, today_str: str) -> tuple[Path, Path]:
     lc = sqlite3.connect(l_db)
     lc.executescript(
         """
+        CREATE TABLE subjects (id TEXT PRIMARY KEY, name TEXT);
         CREATE TABLE knowledge_points (kp_id TEXT PRIMARY KEY, title TEXT, subject TEXT, description TEXT, status TEXT, evidence TEXT, created_at TEXT, updated_at TEXT);
         CREATE TABLE reviews (kp_id TEXT PRIMARY KEY, next_due_at TEXT, streak_ok INTEGER, streak_fail INTEGER, last_result TEXT, last_reviewed_at TEXT, fsrs_card TEXT);
         CREATE TABLE review_events (id INTEGER PRIMARY KEY, kp_id TEXT, rating INTEGER, result TEXT, hint_level INTEGER, created_at TEXT);
@@ -194,16 +208,35 @@ def _build_fixture_dbs(base_dir: Path, today_str: str) -> tuple[Path, Path]:
         CREATE TABLE grid_timings (event_id TEXT PRIMARY KEY, day TEXT, grid TEXT, started_at TEXT, ended_at TEXT, minutes REAL, created_at TEXT);
         """
     )
+    lc.execute("INSERT INTO subjects VALUES ('math','高等数学')")
     lc.execute("INSERT INTO knowledge_points VALUES ('kp_1','洛必达','math','','练习中','','2026-12-01','2026-12-09')")
     lc.execute("INSERT INTO knowledge_points VALUES ('kp_2','中值定理','math','','已讲解','','2026-12-01','2026-12-09')")
     lc.execute("INSERT INTO knowledge_points VALUES ('kp_rev_a','分部积分','math','','练习中','','2026-12-01','2026-12-09')")
     lc.execute("INSERT INTO knowledge_points VALUES ('kp_rev_b','定积分','math','','练习中','','2026-12-01','2026-12-09')")
     lc.execute("INSERT INTO knowledge_points VALUES ('kp_arch','旧点','math','','已归档','','2026-12-01','2026-12-09')")
     # Two reviewed KPs with fractional-hour gap inside the same integer elapsed_days bucket (tests FSRS-6 int days!)
+    # Include full py-fsrs Card schema fields so legacy learn.py's Card.from_json() parses them cleanly.
     from datetime import timedelta as _td
     now_ref = datetime.now(TZ_SHANGHAI)
-    card_a = json.dumps({"stability": 1.5, "last_review": (now_ref - _td(days=1, hours=20)).isoformat()})
-    card_b = json.dumps({"stability": 1.3, "last_review": (now_ref - _td(days=1, hours=2)).isoformat()})
+    due_ref = f"{today_str}T00:00:00+08:00"
+    card_a = json.dumps({
+        "card_id": 1,
+        "state": 2,
+        "step": None,
+        "stability": 1.5,
+        "difficulty": 5.0,
+        "due": due_ref,
+        "last_review": (now_ref - _td(days=1, hours=20)).isoformat(),
+    })
+    card_b = json.dumps({
+        "card_id": 2,
+        "state": 2,
+        "step": None,
+        "stability": 1.3,
+        "difficulty": 5.0,
+        "due": due_ref,
+        "last_review": (now_ref - _td(days=1, hours=2)).isoformat(),
+    })
     lc.execute("INSERT INTO reviews VALUES ('kp_1', ?, 1, 0, 'right', NULL, '')", (today_str,))
     lc.execute("INSERT INTO reviews VALUES ('kp_2', '2026-12-08', 0, 0, NULL, NULL, '')")
     lc.execute("INSERT INTO reviews VALUES ('kp_rev_a', ?, 1, 0, 'right', ?, ?)", (today_str, (now_ref - _td(days=1, hours=20)).isoformat(), card_a))
@@ -272,6 +305,13 @@ class TestDiffLegacyVsNew(unittest.TestCase):
         _rmtree_force(self.tmp)
 
     def test_archive_unpack_readonly_and_true_subprocess_diff_pass(self) -> None:
+        # 定额对齐：legacy 副本默认 12（历史值），新系统读 config/ops_settings.json
+        # 的活定额（2026-12-18 Ben 定 16，阶梯往 26 走）。diff 脚本在定额不同时
+        # 按设计标 SKIPPED（不硬比凑绿），所以真比阀逻辑前，先把两边输入对齐
+        # 到同一个定额；定额不同→SKIPPED 的分支由
+        # test_incomparable_quota_and_missing_fsrs_marked_skipped_never_forced_pass
+        # 单独覆盖。setUp/tearDown 会恢复 TEST_LEGACY_QUOTA。
+        os.environ["TEST_LEGACY_QUOTA"] = str(_live_new_quota_base())
         work_dir = self.tmp / "work_pass"
         rep = run_diff(
             learning_db=self.l_db,

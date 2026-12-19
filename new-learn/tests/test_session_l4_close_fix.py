@@ -312,6 +312,9 @@ class TestBackupRecordPush(unittest.TestCase):
 
     # -- backup_run.py 钩子：成功调 ops 记账（STUDY_ENV=prod），失败只 WARNING
     def test_backup_run_hook_records_push_and_warns_on_failure(self) -> None:
+        backup_run_path = Path.home() / "workspace" / "muse-backup" / "backup_run.py"
+        if not backup_run_path.exists():
+            self.skipTest(f"仓外脚本缺失：{backup_run_path}")
         mod = _load_backup_run()
         release = {"html_url": "https://github.com/benb078150-wq/muse-backup/releases/tag/backup-2026-12-18"}
         fake_ok = mock.Mock(returncode=0, stdout='{"recorded": "backup-2026-12-18"}', stderr="")
@@ -341,6 +344,8 @@ class TestEveningSessionSkillCarriesFix(unittest.TestCase):
 
     def test_skill_text_has_mindmap_command_and_close_precheck(self) -> None:
         skill = Path.home() / "workspace" / "custom-skills" / "evening-session" / "SKILL.md"
+        if not skill.exists():
+            self.skipTest(f"仓外技能文件缺失：{skill}")
         text = skill.read_text(encoding="utf-8")
         self.assertIn("session-mindmap --id", text)
         self.assertIn("session.mindmap_checked", text)

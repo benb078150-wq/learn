@@ -170,6 +170,18 @@ class VocabFlow:
             f"（最新 pick 日期 {latest_date!r}），先跑 vocab-today --lock 锁队再评分"
         )
 
+    def _has_today_pick(self, word: str, direction: str, *, day: str) -> bool:
+        """纯读：该词是否在 day 的单子上（与 _require_on_today_manifest、
+        门卫 V2 凭证 word_picked_for_today 同源：最新一枚
+        vocab.today_pick_recorded 的 date == day；门卫谓词同样取
+        hits[-1] 比对今天）。零写账，供 v4/v5 在 V2 时写前预检——
+        无 pick 即拒收，不落孤儿事件；有 pick 的 V2（当日重答回池）放行。"""
+        latest_date = None
+        for ev in self.store.iter_entity_events("vocab", f"word:{word}:{direction}", include_synthetic=False, upcast=False):
+            if ev.event_type == "vocab.today_pick_recorded":
+                latest_date = ev.payload.get("date")
+        return latest_date == day
+
     def _card_current_station(self, entity_id: str, card_id: str) -> str | None:
         """该卡在该实体下的当前站：最近一条 station.passed 的去向；无记录返回 None。
 
@@ -658,10 +670,39 @@ class VocabFlow:
             raise VocabFlowError(f"V4 拒收：未知词 {word!r}")
 
         cur = now or now_dt()
+        card_id = self._card_id(word, direction)
+        missing_he = (not (st.get("hook") or "").strip()) or (not (st.get("example") or "").strip())
+        nails = self.compute_nails_stats(word, direction)
+        if missing_he:
+            to_st = "V5"
+        elif nails["is_nail"]:
+            to_st = "V6"
+        else:
+            to_st = "V2"
+        cur_station = self._current_station_for_card(card_id)
+        if cur_station not in ("V2", "V4", "V6"):
+            raise VocabFlowError(
+                f"V4 拒收 ({word})：卡在 {cur_station}，不在 V2/V4/V6，未写入回炉事件"
+            )
+        if cur_station == "V2" and not self._has_today_pick(word, direction, day=cur.date().isoformat()):
+            # 2026-12-19 返工：V2 出站硬凭证 word_picked_for_today 缺失时
+            # 写前拒收，不落孤儿 vocab.relearn_completed；有当日 pick 的
+            # V2（当日重答回池）放行。纯读预检，零写账。
+            raise VocabFlowError(
+                f"V4 拒收 ({word})：卡在 V2 且当日无 pick，未写入回炉事件"
+            )
+        # 写账前先验路由与当前站，避免门卫拒收时留下孤儿 vocab.relearn_completed
+        self.gate.precheck_route(
+            flow_id="vocab",
+            entity_id=f"word:{word}:{direction}",
+            card_id=card_id,
+            from_station=cur_station,
+            to_station=to_st,
+        )
         self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}:{direction}",
-            card_id=self._card_id(word, direction),
+            card_id=card_id,
             event_type="vocab.relearn_completed",
             station_from="V4",
             station_to="V4",
@@ -671,19 +712,11 @@ class VocabFlow:
             ts=cur.isoformat(),
             payload={"word": word, "direction": direction, "relearn_rating": int(relearn_rating), "day": cur.date().isoformat(), **({"origin": source_tag} if source_tag else {})},
         )
-        missing_he = (not (st.get("hook") or "").strip()) or (not (st.get("example") or "").strip())
-        nails = self.compute_nails_stats(word, direction)
-        if missing_he:
-            to_st = "V5"
-        elif nails["is_nail"]:
-            to_st = "V6"
-        else:
-            to_st = "V2"
         return self.gate.try_advance(
             flow_id="vocab",
             entity_id=f"word:{word}:{direction}",
-            card_id=self._card_id(word, direction),
-            from_station=self._current_station_for_card(self._card_id(word, direction)),
+            card_id=card_id,
+            from_station=cur_station,
             to_station=to_st,
         )
 
@@ -694,10 +727,33 @@ class VocabFlow:
         if st is None:
             raise VocabFlowError(f"V5 拒收：未知词 {word!r}")
 
+        card_id = self._card_id(word, direction)
+        nails = self.compute_nails_stats(word, direction)
+        to_st = "V6" if nails["is_nail"] else "V2"
+        cur_station = self._current_station_for_card(card_id)
+        if cur_station not in ("V2", "V4", "V5", "V6"):
+            raise VocabFlowError(
+                f"V5 拒收 ({word})：卡在 {cur_station}，不在 V2/V4/V5/V6，未写入例句/钩子事件"
+            )
+        if cur_station == "V2" and not self._has_today_pick(word, direction, day=now_dt().date().isoformat()):
+            # 2026-12-19 返工：V2 出站硬凭证 word_picked_for_today 缺失时
+            # 写前拒收，不落孤儿 vocab.enriched / word_upserted；有当日
+            # pick 的 V2（当日重答回池）放行。纯读预检，零写账。
+            raise VocabFlowError(
+                f"V5 拒收 ({word})：卡在 V2 且当日无 pick，未写入例句/钩子事件"
+            )
+        # 写账前先验路由与当前站，避免门卫拒收时留下孤儿 vocab.enriched / word_upserted
+        self.gate.precheck_route(
+            flow_id="vocab",
+            entity_id=f"word:{word}:{direction}",
+            card_id=card_id,
+            from_station=cur_station,
+            to_station=to_st,
+        )
         self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}:{direction}",
-            card_id=self._card_id(word, direction),
+            card_id=card_id,
             event_type="vocab.enriched",
             station_from="V5",
             station_to="V5",
@@ -719,13 +775,11 @@ class VocabFlow:
             evidence_kind="verified",
             payload=updated,
         )
-        nails = self.compute_nails_stats(word, direction)
-        to_st = "V6" if nails["is_nail"] else "V2"
         return self.gate.try_advance(
             flow_id="vocab",
             entity_id=f"word:{word}:{direction}",
-            card_id=self._card_id(word, direction),
-            from_station=self._current_station_for_card(self._card_id(word, direction)),
+            card_id=card_id,
+            from_station=cur_station,
             to_station=to_st,
         )
 
@@ -841,10 +895,24 @@ class VocabFlow:
         if not root_breakdown.strip() or not confusable_contrast.strip():
             raise VocabFlowError(f"V6 拒收 ({word})：专项拆解必须含词根拆解与易混词对照")
 
+        card_id = self._card_id(word, direction)
+        cur_station = self._current_station_for_card(card_id)
+        if cur_station != "V6":
+            raise VocabFlowError(
+                f"V6 拒收 ({word})：卡在 {cur_station}，不在 V6，未写入钉子户专项事件"
+            )
+        # 写账前先验路由，避免门卫拒收时留下孤儿 vocab.nail_session_logged
+        self.gate.precheck_route(
+            flow_id="vocab",
+            entity_id=f"word:{word}:{direction}",
+            card_id=card_id,
+            from_station=cur_station,
+            to_station="V2",
+        )
         self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}:{direction}",
-            card_id=self._card_id(word, direction),
+            card_id=card_id,
             event_type="vocab.nail_session_logged",
             station_from="V6",
             station_to="V6",
@@ -863,7 +931,7 @@ class VocabFlow:
             ev = self.gate.try_advance(
                 flow_id="vocab",
                 entity_id=f"word:{word}:{direction}",
-                card_id=self._card_id(word, direction),
+                card_id=card_id,
                 from_station="V6",
                 to_station="V2",
             )
@@ -876,7 +944,7 @@ class VocabFlow:
                 self.gate.try_advance(
                     flow_id="vocab",
                     entity_id=f"word:{word}:{direction}",
-                    card_id=self._card_id(word, direction),
+                    card_id=card_id,
                     from_station="V6",
                     to_station="V3",
                 )
@@ -887,7 +955,7 @@ class VocabFlow:
         self.store.append(
             flow_id="vocab",
             entity_id=f"word:{word}:{direction}",
-            card_id=self._card_id(word, direction),
+            card_id=card_id,
             event_type="vocab.nail_graduated",
             station_from="V6",
             station_to="V2",

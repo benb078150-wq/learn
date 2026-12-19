@@ -17,6 +17,7 @@
   session-close-log --id S --subject X --summary T --metric-name N --metric-value V   L4 收尾落账
   session-close-check [--day D] [--rest]         L5 收尾对账（缺项退出码 1；--rest 走休息日/省电绿灯）
   session-owe --check C --reason R [--day D] [--note T]   L5 owe 逃生口（须 Ben 拍板后才许调）
+  session-owe-clear --check C --reason R [--day D]   L5 owe 销账（2026-12-18 新增；reason 须显式传入 ben_decision|completed；owe 不存在/已销账时非零退出）
   session-arrange-check --day D --session-id S --arrangement F   晚间场开场清单覆盖门禁（只查覆盖不查顺序；缺项非零退出并列缺项；只读不写事件）
   brief                            全局概览 JSON（KP/卡点/owe/词/周定额），供每日待办与复盘取数
   watch-audit                      D1 审计 + 单聚合 Healthchecks 成功心跳（canary-watch 改线入口）
@@ -606,6 +607,18 @@ def cmd_session_owe(args) -> int:
     rec = sf.l5_record_owe(day=args.day or today_ymd(), check_name=args.check, reason=args.reason, note=args.note or "", words=words)
     rebuild_all(ctx.events_db, ctx.projections_db)
     print(json.dumps({"owe_recorded": args.check, "reason": args.reason, "words": words, "event_id": rec.event_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_session_owe_clear(args) -> int:
+    """2026-12-18 新增：销账。只按 owe_key（day+check）定位；不存在/已销账
+    时流层拒收，main() 统一捕获转非零退出并报原因。"""
+    ctx = _ctx()
+    sf = SessionFlow(EventStore(ctx.events_db))
+    rec = sf.l5_clear_owe(day=args.day or today_ymd(), check_name=args.check, reason=args.reason)
+    rebuild_all(ctx.events_db, ctx.projections_db)
+    print(json.dumps({"owe_cleared": args.check, "day": args.day or today_ymd(),
+                      "reason": args.reason, "event_id": rec.event_id}, ensure_ascii=False))
     return 0
 
 
@@ -2027,6 +2040,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("session-owe"); p.add_argument("--check", required=True); p.add_argument("--reason", required=True)
     p.add_argument("--day"); p.add_argument("--note"); p.add_argument("--words", help="逗号分隔的词单，如 exercise,immediately")
     p.set_defaults(fn=cmd_session_owe)
+    p = sub.add_parser("session-owe-clear"); p.add_argument("--check", required=True); p.add_argument("--reason", required=True)
+    p.add_argument("--day"); p.set_defaults(fn=cmd_session_owe_clear)
     p = sub.add_parser("session-arrange-check"); p.add_argument("--day"); p.add_argument("--session-id", required=True)
     p.add_argument("--arrangement", required=True); p.set_defaults(fn=cmd_session_arrange_check)
     p = sub.add_parser("brief"); p.set_defaults(fn=cmd_brief)

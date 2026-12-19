@@ -724,10 +724,10 @@ def _apply_event(con: sqlite3.Connection, ev: EventRecord) -> None:
             (ev.event_id, p["material_id"], p.get("session_id") or "", p.get("kp_id") or "", ev.ts),
         )
     elif et == "owe.recorded":
-        # proj_owes: single driving event. No owe-cleared/expired event exists
-        # anywhere in the codebase; expiry is enforced by the reader
-        # (ops brief filters `expires_at > now`). `substep` has no event
-        # field and stays ''.
+        # proj_owes: owe.recorded 插行，owe.cleared 删行（2026-12-18 销账新增）。
+        # 事件日志里两条事件都保留，可审计；expiry 仍由读者执行
+        #（ops brief 按 `expires_at > now` 分 active/expired）。
+        # `substep` has no event field and stays ''.
         con.execute(
             """
             INSERT OR REPLACE INTO proj_owes
@@ -745,6 +745,11 @@ def _apply_event(con: sqlite3.Connection, ev: EventRecord) -> None:
                 p["expires_at"],
             ),
         )
+    elif et == "owe.cleared":
+        # 2026-12-18 销账：只删投影行，不动事件日志。重放顺序即追加顺序，
+        # cleared 恒在 recorded 之后；若同一 owe_key 之后又重记，recorded
+        # 分支会重新插行。
+        con.execute("DELETE FROM proj_owes WHERE owe_key = ?", (p["owe_key"],))
     elif et in ("session.opened", "session.closed_audit") and p.get("rest_or_power_save"):
         # proj_rest_days: NO dedicated rest-day marking event exists in the
         # codebase (no `rest_day.marked` producer). The only rest signals in

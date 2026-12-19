@@ -296,21 +296,28 @@ def compute_silence_inputs(
 
     prev_state = "normal"
     last_ben_ts: datetime | None = None
+    earliest_ts: datetime | None = None
     if edb.exists():
         store = EventStore(edb)
         for ev in store.iter_events(include_synthetic=False, upcast=False):
+            dt = _parse_iso(ev.ts)
+            if earliest_ts is None or dt < earliest_ts:
+                earliest_ts = dt
             if ev.event_type == "watch.silence_state_updated":
                 prev_state = str(ev.payload.get("next_state") or "normal")
             if ev.actor == "ben":
-                dt = _parse_iso(ev.ts)
                 if last_ben_ts is None or dt > last_ben_ts:
                     last_ben_ts = dt
 
-    days_without_ben = int((cur - last_ben_ts).total_seconds() // 86400) if last_ben_ts else 0
+    # 若账本已有非合成事件但从未记录过 actor="ben"，不静默返回 0（fail-open 盲区），
+    # 而是以最早事件时间起算无 Ben 输入天数；同时透出 has_ben_input 标记。
+    ref_ts = last_ben_ts or earliest_ts
+    days_without_ben = int((cur - ref_ts).total_seconds() // 86400) if ref_ts else 0
     return {
         "prev_state": prev_state,
         "is_planned_pause_or_rest": _is_planned_pause_or_rest(edb, pdb, day),
         "days_without_ben_input": max(0, days_without_ben),
+        "has_ben_input": last_ben_ts is not None,
     }
 
 

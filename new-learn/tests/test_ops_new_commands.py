@@ -577,6 +577,76 @@ class TestOpsNewCommands(unittest.TestCase):
         self.assertNotIn("2026-12-13:session-close-check", active_keys)
         self.assertIn("2026-12-15:vocab_relearn_pending", active_keys)
 
+    # ---------------------------------------------------------------- owe-clear（2026-12-18 销账新增）
+    def test_session_owe_clear_removes_from_brief_active_and_expired(self) -> None:
+        """record → clear：brief 的 active 与 expired 里都不再出现该笔；
+        事件日志里 recorded 与 cleared 两条都保留。"""
+        from datetime import timedelta
+
+        from core.clock import now_dt
+        from flows.session_flow import SessionFlow
+        sf = SessionFlow(self.store)
+        past = now_dt() - timedelta(hours=49)
+        sf.l5_record_owe(day="2026-12-13", check_name="session-close-check",
+                         reason="session_not_held", note="过期测试", now=past)
+        rc, _, _ = _run(["session-owe", "--check", "vocab_relearn_pending",
+                         "--reason", "ben_deferred", "--day", "2026-12-15"])
+        self.assertEqual(rc, 0)
+        rc, out, err = _run_json(["session-owe-clear", "--check", "session-close-check",
+                                  "--reason", "ben_decision", "--day", "2026-12-13"])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out["owe_cleared"], "session-close-check")
+        rc, out, _ = _run_json(["brief"])
+        self.assertEqual(rc, 0)
+        all_keys = [o["owe_key"] for o in out["owes_active"] + out["owes_expired"]]
+        self.assertNotIn("2026-12-13:session-close-check", all_keys)
+        # 另一笔活 owe 原样不动。
+        self.assertIn("2026-12-15:vocab_relearn_pending",
+                      [o["owe_key"] for o in out["owes_active"]])
+        types = [e.event_type for e in self.store.iter_events(include_synthetic=False, upcast=False)
+                 if e.event_type.startswith("owe.")]
+        self.assertEqual(types, ["owe.recorded", "owe.recorded", "owe.cleared"])
+
+    def test_session_owe_clear_missing_owe_fails_nonzero(self) -> None:
+        rc, _, err = _run(["session-owe-clear", "--check", "no_such_check",
+                           "--reason", "ben_decision", "--day", "2026-12-13"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("不存在", err)
+
+    def test_session_owe_clear_twice_fails_nonzero(self) -> None:
+        from flows.session_flow import SessionFlow
+        SessionFlow(self.store).l5_record_owe(
+            day="2026-12-13", check_name="session-close-check", reason="ben_deferred")
+        rc, _, err = _run(["session-owe-clear", "--check", "session-close-check",
+                           "--reason", "ben_decision", "--day", "2026-12-13"])
+        self.assertEqual(rc, 0, err)
+        rc, _, err = _run(["session-owe-clear", "--check", "session-close-check",
+                           "--reason", "ben_decision", "--day", "2026-12-13"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("已销账", err)
+
+    def test_session_owe_clear_bad_reason_fails_nonzero(self) -> None:
+        from flows.session_flow import SessionFlow
+        SessionFlow(self.store).l5_record_owe(
+            day="2026-12-13", check_name="session-close-check", reason="ben_deferred")
+        rc, _, err = _run(["session-owe-clear", "--check", "session-close-check",
+                           "--reason", "made_up_reason", "--day", "2026-12-13"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("非法原因码", err)
+
+    def test_session_owe_clear_frees_active_cap(self) -> None:
+        """销账后活 owe 上限腾出来：已清的活 owe 不再占 2 条上限。"""
+        from flows.session_flow import SessionFlow
+        sf = SessionFlow(self.store)
+        sf.l5_record_owe(day="2026-12-15", check_name="check_a", reason="checker_bug")
+        sf.l5_record_owe(day="2026-12-15", check_name="check_b", reason="checker_bug")
+        rc, _, err = _run(["session-owe-clear", "--check", "check_a",
+                           "--reason", "completed", "--day", "2026-12-15"])
+        self.assertEqual(rc, 0, err)
+        rc, _, err = _run(["session-owe", "--check", "check_c",
+                           "--reason", "checker_bug", "--day", "2026-12-15"])
+        self.assertEqual(rc, 0, err)
+
 
 if __name__ == "__main__":
     unittest.main()
